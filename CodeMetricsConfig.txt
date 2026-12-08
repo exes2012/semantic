@@ -1,0 +1,6 @@
+# Thresholds tightened from the SDK defaults.
+# Build action is AdditionalFiles (wired in Directory.Build.props).
+CA1501: 3
+CA1502(Method): 15
+CA1506(Type): 40
+CA1506(Method): 20

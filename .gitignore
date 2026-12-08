@@ -1,0 +1,22 @@
+# .NET build outputs
+bin/
+obj/
+*.user
+.vs/
+TestResults/
+*.log
+testdiag*.log
+
+# Rust build outputs
+target/
+rust/target/
+rust/**/target/
+
+# Local runtime & worktree caches
+.semantic/
+.worktrees/
+.artifacts/
+
+# Python tooling
+__pycache__/
+*.pyc

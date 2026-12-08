@@ -1,0 +1,1120 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::process::Command;
+
+use crate::build_log::store_build_log;
+use crate::process_exec::{
+    resolve_build_timeout, resolve_pipe_grace, run_bounded_command, BoundedOutput,
+};
+use crate::uri::{enumerate_workspace_files, normalize_path, relative_path};
+use crate::AgentResult;
+
+/// Strict clippy lint flags applied to production code when `lintProfile: "strict"` is requested.
+pub const STRICT_CLIPPY_LINTS: &[&str] = &[
+    "clippy::unwrap_used",
+    "clippy::expect_used",
+    "clippy::panic",
+    "clippy::await_holding_lock",
+];
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Metadata for one Cargo workspace package/crate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RustCrateInfo {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edition: Option<String>,
+    pub root_dir: PathBuf,
+    pub manifest_path: PathBuf,
+    #[serde(default)]
+    pub targets: Vec<String>,
+}
+
+/// Discovers Cargo workspace crates via `cargo metadata --no-deps --format-version 1`,
+/// falling back to direct `Cargo.toml` manifest scanning if `cargo metadata` fails.
+pub async fn discover_crates_via_metadata(workspace_root: &Path) -> Vec<RustCrateInfo> {
+    if let Ok(crates) = run_cargo_metadata(workspace_root).await {
+        if !crates.is_empty() {
+            return crates;
+        }
+    }
+    discover_crates_fallback(workspace_root)
+}
+
+/// Fast synchronous `Cargo.toml` scan used for non-blocking `new()` initialization and fallback.
+pub fn discover_crates_fallback(workspace_root: &Path) -> Vec<RustCrateInfo> {
+    let manifests = enumerate_workspace_files(workspace_root, workspace_root, &["toml"]);
+    let mut crates = Vec::new();
+    for manifest in manifests {
+        if !manifest
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("Cargo.toml"))
+        {
+            continue;
+        }
+        if let Some((name, version, edition)) = parse_cargo_toml_package(&manifest) {
+            let root_dir = manifest
+                .parent()
+                .map(normalize_path)
+                .unwrap_or_else(|| workspace_root.to_path_buf());
+            crates.push(RustCrateInfo {
+                name,
+                version,
+                edition,
+                root_dir,
+                manifest_path: normalize_path(&manifest),
+                targets: Vec::new(),
+            });
+        }
+    }
+    crates.sort_by_key(|a| a.name.to_ascii_lowercase());
+    crates
+}
+
+async fn run_cargo_metadata(workspace_root: &Path) -> Result<Vec<RustCrateInfo>, String> {
+    let mut cmd = Command::new(cargo_binary());
+    cmd.current_dir(workspace_root)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("Failed to launch cargo metadata: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+
+    let root: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("Invalid cargo metadata JSON: {e}"))?;
+
+    let member_ids: HashSet<String> = root
+        .get("workspace_members")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let packages = root
+        .get("packages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut crates = Vec::new();
+    for pkg in packages {
+        let id = pkg.get("id").and_then(Value::as_str).unwrap_or("");
+        if !member_ids.is_empty() && !member_ids.contains(id) {
+            continue;
+        }
+        let Some(name) = pkg.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(manifest_str) = pkg.get("manifest_path").and_then(Value::as_str) else {
+            continue;
+        };
+        let manifest_path = normalize_path(Path::new(manifest_str));
+        let root_dir = manifest_path
+            .parent()
+            .map(normalize_path)
+            .unwrap_or_else(|| workspace_root.to_path_buf());
+        let version = pkg
+            .get("version")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let edition = pkg
+            .get("edition")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let targets = pkg
+            .get("targets")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| {
+                        let tname = t.get("name")?.as_str()?;
+                        let kind = t
+                            .get("kind")
+                            .and_then(Value::as_array)
+                            .and_then(|k| k.first())
+                            .and_then(Value::as_str)
+                            .unwrap_or("target");
+                        Some(format!("{kind}:{tname}"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        crates.push(RustCrateInfo {
+            name: name.to_string(),
+            version,
+            edition,
+            root_dir,
+            manifest_path,
+            targets,
+        });
+    }
+
+    crates.sort_by_key(|a| a.name.to_ascii_lowercase());
+    Ok(crates)
+}
+
+fn parse_cargo_toml_package(path: &Path) -> Option<(String, Option<String>, Option<String>)> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut in_package = false;
+    let mut name = None;
+    let mut version = None;
+    let mut edition = None;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_package = trimmed.eq_ignore_ascii_case("[package]");
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            let val = v
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            if val.is_empty() {
+                continue;
+            }
+            match key {
+                "name" if name.is_none() => name = Some(val.to_string()),
+                "version" if version.is_none() => version = Some(val.to_string()),
+                "edition" if edition.is_none() => edition = Some(val.to_string()),
+                _ => {}
+            }
+        }
+    }
+    name.map(|n| (n, version, edition))
+}
+
+/// Options for executing a `cargo check | build | test | clippy` command.
+pub struct CargoRunOptions<'a> {
+    pub action: &'a str,
+    pub crate_info: Option<&'a RustCrateInfo>,
+    pub test_filter: Option<&'a str>,
+    pub test_target: Option<&'a str>,
+    pub bin_target: Option<&'a str>,
+    pub doc_tests: bool,
+    pub extra_filters: &'a [String],
+    pub test_args: &'a [String],
+    pub target_triple: Option<&'a str>,
+    pub exclude: &'a [String],
+    pub no_fail_fast: bool,
+    pub env_vars: &'a [(String, String)],
+    pub offset: usize,
+    pub limit: usize,
+    pub severity_filter: Option<&'a str>,
+    pub code_filter: Option<&'a str>,
+    pub is_verify: bool,
+    pub all_targets: bool,
+    pub deny_warnings: bool,
+    pub strict_lints: bool,
+    pub lib_only: bool,
+    pub timeout_secs: Option<u64>,
+}
+
+/// Builds the exact `cargo` CLI arguments for `opts` (extracted for deterministic unit tests).
+pub fn build_cargo_args(opts: &CargoRunOptions<'_>) -> Vec<String> {
+    let mut args: Vec<String> = vec![opts.action.to_string()];
+    if let Some(c) = opts.crate_info {
+        args.push("-p".to_string());
+        args.push(c.name.clone());
+    }
+    for ex in opts.exclude {
+        let trimmed = ex.trim();
+        if !trimmed.is_empty() {
+            args.push("--exclude".to_string());
+            args.push(trimmed.to_string());
+        }
+    }
+    if let Some(triple) = opts.target_triple.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--target".to_string());
+        args.push(triple.to_string());
+    }
+    if opts.action == "test" {
+        if opts.no_fail_fast {
+            args.push("--no-fail-fast".to_string());
+        }
+        if opts.lib_only {
+            args.push("--lib".to_string());
+        }
+        if opts.doc_tests {
+            args.push("--doc".to_string());
+        }
+        if let Some(t) = opts.test_target.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--test".to_string());
+            args.push(t.to_string());
+        }
+        if let Some(b) = opts.bin_target.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--bin".to_string());
+            args.push(b.to_string());
+        }
+        if opts.all_targets
+            && !opts.lib_only
+            && !opts.doc_tests
+            && opts.test_target.is_none()
+            && opts.bin_target.is_none()
+        {
+            args.push("--all-targets".to_string());
+        }
+
+        let mut filters: Vec<String> = Vec::new();
+        if let Some(f) = opts.test_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            for part in f.split_whitespace() {
+                if !part.is_empty() {
+                    filters.push(part.to_string());
+                }
+            }
+        }
+        for f in opts.extra_filters {
+            let trimmed = f.trim();
+            if !trimmed.is_empty() {
+                filters.push(trimmed.to_string());
+            }
+        }
+        let extra_test_args: Vec<String> = opts
+            .test_args
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        if filters.len() == 1 && extra_test_args.is_empty() {
+            args.push(filters.remove(0));
+        } else if !filters.is_empty() || !extra_test_args.is_empty() {
+            args.push("--".to_string());
+            args.extend(filters);
+            args.extend(extra_test_args);
+        }
+    }
+    if matches!(opts.action, "check" | "build" | "clippy") && opts.all_targets {
+        args.push("--all-targets".to_string());
+    }
+    if matches!(opts.action, "check" | "build" | "clippy") {
+        args.push("--message-format=json".to_string());
+    }
+    if opts.action == "clippy" && (opts.deny_warnings || opts.strict_lints) {
+        args.push("--".to_string());
+        if opts.deny_warnings || opts.strict_lints {
+            args.push("-D".to_string());
+            args.push("warnings".to_string());
+        }
+        if opts.strict_lints {
+            for lint in STRICT_CLIPPY_LINTS {
+                args.push("-D".to_string());
+                args.push((*lint).to_string());
+            }
+        }
+    }
+    args
+}
+
+/// Runs `cargo check | build | test | clippy` and returns a compact, explicitly paginated `AgentResult`.
+pub async fn run_cargo(workspace_root: &Path, opts: CargoRunOptions<'_>) -> AgentResult {
+    let args = build_cargo_args(&opts);
+    let CargoRunOptions {
+        action,
+        crate_info,
+        test_filter,
+        test_target,
+        bin_target,
+        doc_tests,
+        extra_filters,
+        test_args: _,
+        target_triple,
+        exclude,
+        no_fail_fast: _,
+        env_vars,
+        offset,
+        limit,
+        severity_filter,
+        code_filter,
+        is_verify,
+        all_targets: _,
+        deny_warnings: _,
+        strict_lints,
+        lib_only: _,
+        timeout_secs,
+    } = opts;
+    let active_filter = if action == "test" {
+        test_filter.map(str::trim).filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let timeout = resolve_build_timeout(timeout_secs);
+    let pipe_grace = resolve_pipe_grace();
+    let mut cmd = Command::new(cargo_binary());
+    cmd.current_dir(workspace_root).args(&args);
+    for (k, v) in env_vars {
+        cmd.env(k, v);
+    }
+
+    let output = match run_bounded_command(cmd, timeout, pipe_grace).await {
+        Ok(out) => out,
+        Err(e) => {
+            let missing = e.kind() == std::io::ErrorKind::NotFound;
+            let mut res = AgentResult::error(format!("Failed to execute cargo {action}: {e}"));
+            if missing {
+                res.degraded = true;
+                res.data = Some(json!({
+                    "degradedReasons": [format!("Required tool '{}' not found on PATH", cargo_binary())],
+                    "checksSkipped": [format!("cargo {action}")],
+                }));
+            }
+            return res;
+        }
+    };
+
+    let duration_seconds = output.duration_seconds;
+    let exit_code = output.exit_code;
+    let stdout = &output.stdout;
+    let stderr = &output.stderr;
+    let mut scope_label = crate_info
+        .map(|c| format!(" -p {}", c.name))
+        .unwrap_or_default();
+    for ex in exclude {
+        let trimmed = ex.trim();
+        if !trimmed.is_empty() {
+            scope_label.push_str(&format!(" --exclude {trimmed}"));
+        }
+    }
+    if let Some(triple) = target_triple.map(str::trim).filter(|s| !s.is_empty()) {
+        scope_label.push_str(&format!(" --target {triple}"));
+    }
+    if action == "test" {
+        if let Some(t) = test_target.map(str::trim).filter(|s| !s.is_empty()) {
+            scope_label.push_str(&format!(" --test {t}"));
+        }
+        if let Some(b) = bin_target.map(str::trim).filter(|s| !s.is_empty()) {
+            scope_label.push_str(&format!(" --bin {b}"));
+        }
+        if doc_tests {
+            scope_label.push_str(" --doc");
+        }
+    }
+    if let Some(f) = active_filter {
+        scope_label.push(' ');
+        scope_label.push_str(f);
+    }
+    if action == "test" && !extra_filters.is_empty() {
+        scope_label.push_str(" -- ");
+        scope_label.push_str(&extra_filters.join(" "));
+    }
+
+    if action == "test" {
+        let mut res = build_cargo_test_result(&scope_label, &output, timeout);
+        if let (Some(f), Some(Value::Object(ref mut map))) = (active_filter, res.data.as_mut()) {
+            map.insert("filter".to_string(), json!(f));
+        }
+        return res;
+    }
+
+    let mut diags = parse_cargo_json_diagnostics(stdout);
+    if let Some(sev) = severity_filter {
+        diags.retain(|d| {
+            d.get("severity")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case(sev))
+        });
+    }
+    if let Some(code) = code_filter {
+        let needle = code.to_ascii_lowercase();
+        diags.retain(|d| {
+            d.get("code")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.to_ascii_lowercase().contains(&needle))
+        });
+    }
+
+    diags.sort_by(|a, b| {
+        let rank = |v: &Value| {
+            if v.get("severity")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+            {
+                0
+            } else {
+                1
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| {
+                a.get("file")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .cmp(b.get("file").and_then(Value::as_str).unwrap_or(""))
+            })
+            .then_with(|| {
+                a.get("line")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .cmp(&b.get("line").and_then(Value::as_u64).unwrap_or(0))
+            })
+    });
+
+    let errors = diags
+        .iter()
+        .filter(|d| {
+            d.get("severity")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+        })
+        .count();
+    let warnings = diags
+        .iter()
+        .filter(|d| {
+            d.get("severity")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("warning"))
+        })
+        .count();
+
+    let total = diags.len();
+    let page_items: Vec<Value> = diags.into_iter().skip(offset).take(limit).collect();
+    let returned = page_items.len();
+    let truncated = offset + returned < total;
+
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    let mut checks_skipped: Vec<String> = Vec::new();
+    if output.timed_out {
+        degraded_reasons.push(format!(
+            "cargo {action} timed out after {}s (process tree terminated)",
+            timeout.as_secs()
+        ));
+        checks_skipped.push(format!("cargo {action}"));
+    }
+    if action == "clippy" && exit_code != 0 && looks_like_missing_clippy(stderr) {
+        degraded_reasons.push("cargo-clippy is not installed for the active Rust toolchain".to_string());
+        checks_skipped.push("clippy".to_string());
+    }
+    let degraded = !degraded_reasons.is_empty();
+
+    let mut data = json!({
+        "exitCode": exit_code,
+        "durationSeconds": duration_seconds,
+        "errors": errors,
+        "warnings": warnings,
+        "total": total,
+        "returned": returned,
+        "truncated": truncated,
+        "items": page_items,
+    });
+    if strict_lints && action == "clippy" {
+        data["lintProfile"] = json!("strict");
+        data["strictLints"] = json!(STRICT_CLIPPY_LINTS);
+    }
+    if output.timed_out {
+        data["timedOut"] = json!(true);
+    }
+    if output.pipe_force_closed {
+        data["pipeForceClosed"] = json!(true);
+    }
+    if truncated {
+        data["nextOffset"] = json!(offset + returned);
+    }
+    if exit_code != 0 && errors == 0 && !stderr.trim().is_empty() {
+        let tail: Vec<&str> = stderr.lines().rev().take(20).collect();
+        let tail_joined: String = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+        data["stderrTail"] = json!(tail_joined);
+    }
+    if degraded {
+        data["degradedReasons"] = json!(degraded_reasons);
+        data["checksSkipped"] = json!(checks_skipped);
+    }
+
+    let mut artifact: Option<String> = None;
+    if (exit_code != 0 || output.timed_out || truncated) && (!stderr.trim().is_empty() || !stdout.trim().is_empty()) {
+        let raw_log = build_cargo_raw_log(stdout, stderr);
+        if let Some(stored) = store_build_log(&raw_log) {
+            data["totalLines"] = json!(stored.total_lines);
+            if !stored.toc.is_empty() {
+                data["logToc"] = json!(stored.toc);
+            }
+            artifact = Some(stored.handle);
+        }
+    }
+
+    let summary = if output.timed_out {
+        format!(
+            "cargo {action}{scope_label} TIMED OUT after {}s ({errors} error(s), {warnings} warning(s) captured).",
+            timeout.as_secs()
+        )
+    } else {
+        format!(
+            "cargo {action}{scope_label} finished in {duration_seconds:.1}s (exit {exit_code}): {errors} error(s), {warnings} warning(s)."
+        )
+    };
+    // For verify(level="cargo"), collecting diagnostics succeeded even when code has compile errors
+    // (unless the command itself timed out).
+    let status = if !output.timed_out && (is_verify || exit_code == 0) {
+        "ok"
+    } else {
+        "error"
+    };
+    AgentResult {
+        status: status.to_string(),
+        summary,
+        data: Some(data),
+        version: None,
+        artifact,
+        next: None,
+        degraded,
+    }
+}
+
+fn build_cargo_raw_log(stdout: &str, stderr: &str) -> String {
+    let mut raw = String::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('{') {
+            if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(rendered) = obj
+                    .get("message")
+                    .and_then(|m| m.get("rendered"))
+                    .and_then(Value::as_str)
+                {
+                    raw.push_str(rendered);
+                    if !rendered.ends_with('\n') {
+                        raw.push('\n');
+                    }
+                    continue;
+                }
+            }
+        }
+        if !trimmed.is_empty() {
+            raw.push_str(line);
+            raw.push('\n');
+        }
+    }
+    if !stderr.trim().is_empty() {
+        if !raw.is_empty() {
+            raw.push_str("--- stderr ---\n");
+        }
+        raw.push_str(stderr);
+    }
+    raw
+}
+
+fn looks_like_missing_clippy(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no such command: `clippy`")
+        || lower.contains("no such subcommand: `clippy`")
+        || (lower.contains("clippy") && lower.contains("is not installed for the toolchain"))
+}
+
+fn build_cargo_test_result(
+    scope_label: &str,
+    output: &BoundedOutput,
+    timeout: Duration,
+) -> AgentResult {
+    let exit_code = output.exit_code;
+    let duration_seconds = output.duration_seconds;
+    let stdout = output.stdout.as_str();
+    let stderr = output.stderr.as_str();
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut ignored = 0usize;
+    let mut failed_tests = Vec::new();
+    let mut summary_lines = Vec::new();
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("test ") && trimmed.ends_with("... FAILED") {
+            failed_tests.push(trimmed.to_string());
+        } else if trimmed.starts_with("test result:") {
+            summary_lines.push(trimmed.to_string());
+            if let Some((p, f, ig)) = parse_test_result_counts(trimmed) {
+                passed += p;
+                failed += f;
+                ignored += ig;
+            }
+        }
+    }
+
+    let combined: Vec<&str> = stdout
+        .lines()
+        .chain(stderr.lines())
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let max_tail = 40usize;
+    let output_truncated = combined.len() > max_tail;
+    let tail_start = combined.len().saturating_sub(max_tail);
+    let tail = combined[tail_start..].join("\n");
+
+    let summary = if output.timed_out {
+        format!(
+            "cargo test{scope_label} TIMED OUT after {}s ({passed} passed, {failed} failed before kill).",
+            timeout.as_secs()
+        )
+    } else {
+        format!(
+            "cargo test{scope_label} exited {exit_code} in {duration_seconds:.1}s: {passed} passed, {failed} failed, {ignored} ignored."
+        )
+    };
+    let mut data = json!({
+        "exitCode": exit_code,
+        "durationSeconds": duration_seconds,
+        "passed": passed,
+        "failed": failed,
+        "ignored": ignored,
+        "failedTests": failed_tests,
+        "resultLines": summary_lines,
+        "outputTruncated": output_truncated,
+        "output": tail,
+    });
+    if output.timed_out {
+        data["timedOut"] = json!(true);
+        data["degradedReasons"] = json!([format!(
+            "cargo test timed out after {}s (process tree terminated)",
+            timeout.as_secs()
+        )]);
+        data["checksSkipped"] = json!(["cargo test (incomplete)"]);
+    }
+    if output.pipe_force_closed {
+        data["pipeForceClosed"] = json!(true);
+    }
+
+    let mut artifact: Option<String> = None;
+    let should_store = exit_code != 0 || output.timed_out || output_truncated;
+    if should_store && (!stdout.trim().is_empty() || !stderr.trim().is_empty()) {
+        let full_log = if stderr.trim().is_empty() {
+            stdout.to_string()
+        } else if stdout.trim().is_empty() {
+            stderr.to_string()
+        } else {
+            format!("{stdout}\n--- stderr ---\n{stderr}")
+        };
+        if let Some(stored) = store_build_log(&full_log) {
+            data["totalLines"] = json!(stored.total_lines);
+            if !stored.toc.is_empty() {
+                data["logToc"] = json!(stored.toc);
+            }
+            artifact = Some(stored.handle);
+        }
+    }
+
+    AgentResult {
+        status: if exit_code == 0 && !output.timed_out { "ok" } else { "error" }.to_string(),
+        summary,
+        data: Some(data),
+        version: None,
+        artifact,
+        next: None,
+        degraded: output.timed_out,
+    }
+}
+
+fn parse_test_result_counts(line: &str) -> Option<(usize, usize, usize)> {
+    // Format: "test result: ok. 12 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; ..."
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut ignored = 0usize;
+    let mut saw_any = false;
+    for part in line.split([';', '.']) {
+        let tokens: Vec<&str> = part.split_whitespace().collect();
+        if tokens.len() >= 2 {
+            if let Ok(n) = tokens[0].parse::<usize>() {
+                match tokens[1] {
+                    "passed" => {
+                        passed = n;
+                        saw_any = true;
+                    }
+                    "failed" => {
+                        failed = n;
+                        saw_any = true;
+                    }
+                    "ignored" => {
+                        ignored = n;
+                        saw_any = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    saw_any.then_some((passed, failed, ignored))
+}
+
+/// Parses `cargo --message-format=json` stdout lines into compact diagnostic JSON objects.
+pub fn parse_cargo_json_diagnostics(stdout: &str) -> Vec<Value> {
+    let mut items = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if obj.get("reason").and_then(Value::as_str) != Some("compiler-message") {
+            continue;
+        }
+        let Some(msg) = obj.get("message") else {
+            continue;
+        };
+        let level = msg.get("level").and_then(Value::as_str).unwrap_or("note");
+        if level != "error" && level != "warning" {
+            continue;
+        }
+        let severity = if level == "error" { "Error" } else { "Warning" };
+        let span = select_primary_span(msg.get("spans").and_then(Value::as_array));
+        let file = span
+            .and_then(|s| s.get("file_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .replace('\\', "/");
+        let line_num = span
+            .and_then(|s| s.get("line_start"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let col_num = span
+            .and_then(|s| s.get("column_start"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let code = msg
+            .get("code")
+            .and_then(|c| c.get("code"))
+            .and_then(Value::as_str);
+        let message = msg
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        let mut diag = json!({
+            "file": file,
+            "line": line_num,
+            "col": col_num,
+            "severity": severity,
+            "message": message,
+        });
+        if let Some(c) = code {
+            diag["code"] = json!(c);
+        }
+        items.push(diag);
+    }
+    items
+}
+
+fn select_primary_span(spans: Option<&Vec<Value>>) -> Option<&Value> {
+    let spans = spans?;
+    spans
+        .iter()
+        .find(|s| s.get("is_primary").and_then(Value::as_bool) == Some(true))
+        .or_else(|| spans.first())
+}
+
+/// Runs `rustfmt` on `full_path` (either `--check` for preview or in-place for apply/commit).
+pub async fn run_rustfmt(
+    workspace_root: &Path,
+    full_path: &Path,
+    mode: &str,
+) -> AgentResult {
+    let is_preview = mode != "apply" && mode != "commit";
+    let mut cmd = Command::new(rustfmt_binary());
+    cmd.current_dir(workspace_root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if is_preview {
+        cmd.arg("--check");
+    }
+    cmd.arg(full_path);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = match cmd.output().await {
+        Ok(out) => out,
+        Err(e) => {
+            let mut res = AgentResult::error(format!("Failed to execute rustfmt: {e}"));
+            if e.kind() == std::io::ErrorKind::NotFound {
+                res.degraded = true;
+                res.data = Some(json!({
+                    "degradedReasons": ["rustfmt is not installed or not on PATH"],
+                    "checksSkipped": ["rustfmt"],
+                }));
+            }
+            return res;
+        }
+    };
+
+    let rel = relative_path(workspace_root, full_path);
+    let exit_code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = format!("{stdout}{stderr}").trim().to_string();
+
+    if is_preview {
+        let needs_format = exit_code != 0;
+        let status = if needs_format { "ok" } else { "unchanged" };
+        let summary = if needs_format {
+            format!("rustfmt preview on '{rel}': formatting changes needed.")
+        } else {
+            format!("rustfmt preview on '{rel}': already formatted.")
+        };
+        return AgentResult {
+            status: status.to_string(),
+            summary,
+            data: Some(json!({
+                "mode": "preview",
+                "file": rel,
+                "needsFormat": needs_format,
+                "exitCode": exit_code,
+                "detail": detail,
+            })),
+            version: None,
+            artifact: None,
+            next: needs_format
+                .then(|| vec![format!("cleanup(target=\"{rel}\", profile=\"format\", mode=\"apply\")")]),
+            degraded: false,
+        };
+    }
+
+    if exit_code == 0 {
+        AgentResult::ok(
+            format!("Formatted '{rel}' with rustfmt."),
+            json!({
+                "mode": "applied",
+                "file": rel,
+                "exitCode": 0,
+            }),
+        )
+    } else {
+        AgentResult {
+            status: "error".to_string(),
+            summary: format!("rustfmt failed on '{rel}' (exit {exit_code})."),
+            data: Some(json!({
+                "mode": "applied",
+                "file": rel,
+                "exitCode": exit_code,
+                "detail": detail,
+            })),
+            version: None,
+            artifact: None,
+            next: None,
+            degraded: false,
+        }
+    }
+}
+
+/// Returns git-modified `.rs` files inside `workspace_root` (best effort, never fails).
+pub async fn git_modified_rust_files(workspace_root: &Path) -> Vec<PathBuf> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(workspace_root)
+        .args(["status", "--porcelain"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let Ok(Ok(output)) = tokio::time::timeout(std::time::Duration::from_secs(3), cmd.output()).await
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut files = Vec::new();
+    for line in stdout.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let mut rel = line[3..].trim();
+        // Handle rename format "old -> new"
+        if let Some((_, rhs)) = rel.split_once(" -> ") {
+            rel = rhs.trim();
+        }
+        let rel = rel.trim_matches('"');
+        if !rel.to_ascii_lowercase().ends_with(".rs") {
+            continue;
+        }
+        let full = normalize_path(&workspace_root.join(rel));
+        if full.is_file() {
+            files.push(full);
+        }
+    }
+    files
+}
+
+fn cargo_binary() -> &'static str {
+    if cfg!(windows) {
+        "cargo.exe"
+    } else {
+        "cargo"
+    }
+}
+
+fn rustfmt_binary() -> &'static str {
+    if cfg!(windows) {
+        "rustfmt.exe"
+    } else {
+        "rustfmt"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_opts<'a>(action: &'a str) -> CargoRunOptions<'a> {
+        CargoRunOptions {
+            action,
+            crate_info: None,
+            test_filter: None,
+            test_target: None,
+            bin_target: None,
+            doc_tests: false,
+            extra_filters: &[],
+            test_args: &[],
+            target_triple: None,
+            exclude: &[],
+            no_fail_fast: false,
+            env_vars: &[],
+            offset: 0,
+            limit: 50,
+            severity_filter: None,
+            code_filter: None,
+            is_verify: false,
+            all_targets: false,
+            deny_warnings: false,
+            strict_lints: false,
+            lib_only: false,
+            timeout_secs: None,
+        }
+    }
+
+    #[test]
+    fn build_cargo_args_supports_integration_test_target_multiple_filters_and_test_args() {
+        let cr = RustCrateInfo {
+            name: "dxf-plan".to_string(),
+            version: None,
+            edition: None,
+            root_dir: PathBuf::from("crates/dxf-plan"),
+            manifest_path: PathBuf::from("crates/dxf-plan/Cargo.toml"),
+            targets: vec![],
+        };
+        let filters = vec!["arch_guard_a".to_string(), "arch_guard_b".to_string()];
+        let test_args = vec!["--nocapture".to_string()];
+        let mut opts = base_opts("test");
+        opts.crate_info = Some(&cr);
+        opts.test_target = Some("it");
+        opts.extra_filters = &filters;
+        opts.test_args = &test_args;
+
+        assert_eq!(
+            build_cargo_args(&opts),
+            vec![
+                "test",
+                "-p",
+                "dxf-plan",
+                "--test",
+                "it",
+                "--",
+                "arch_guard_a",
+                "arch_guard_b",
+                "--nocapture",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_cargo_args_splits_multi_token_filter_after_double_dash_and_keeps_single_filter_positional() {
+        let mut single = base_opts("test");
+        single.test_filter = Some("smoke_test");
+        assert_eq!(build_cargo_args(&single), vec!["test", "smoke_test"]);
+
+        let mut multi = base_opts("test");
+        multi.test_filter = Some("guard_one guard_two");
+        assert_eq!(
+            build_cargo_args(&multi),
+            vec!["test", "--", "guard_one", "guard_two"]
+        );
+
+        let mut doc_bin = base_opts("test");
+        doc_bin.bin_target = Some("my_cli");
+        doc_bin.doc_tests = true;
+        assert_eq!(
+            build_cargo_args(&doc_bin),
+            vec!["test", "--doc", "--bin", "my_cli"]
+        );
+
+        let excludes = vec!["dxf-viewer".to_string()];
+        let mut wasm_check = base_opts("check");
+        wasm_check.target_triple = Some("wasm32-unknown-unknown");
+        wasm_check.exclude = &excludes;
+        wasm_check.all_targets = true;
+        assert_eq!(
+            build_cargo_args(&wasm_check),
+            vec![
+                "check",
+                "--exclude",
+                "dxf-viewer",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--all-targets",
+                "--message-format=json",
+            ]
+        );
+
+        let mut nff = base_opts("test");
+        nff.no_fail_fast = true;
+        nff.exclude = &excludes;
+        assert_eq!(
+            build_cargo_args(&nff),
+            vec!["test", "--exclude", "dxf-viewer", "--no-fail-fast"]
+        );
+    }
+
+    #[test]
+    fn build_cargo_args_strict_lint_profile_enables_production_clippy_rules() {
+        let mut strict = base_opts("clippy");
+        strict.strict_lints = true;
+        strict.all_targets = false;
+        let args = build_cargo_args(&strict);
+        assert!(!args.contains(&"--all-targets".to_string()));
+        assert!(args.contains(&"clippy::unwrap_used".to_string()));
+        assert!(args.contains(&"clippy::expect_used".to_string()));
+        assert!(args.contains(&"clippy::panic".to_string()));
+        assert!(args.contains(&"clippy::await_holding_lock".to_string()));
+        assert!(args.contains(&"warnings".to_string()));
+    }
+
+    #[test]
+    fn looks_like_missing_clippy_detects_missing_subcommand() {
+        assert!(looks_like_missing_clippy("error: no such command: `clippy`"));
+        assert!(looks_like_missing_clippy(
+            "error: the component 'clippy' is not installed for the toolchain 'stable'"
+        ));
+        assert!(!looks_like_missing_clippy("error[E0308]: mismatched types"));
+    }
+}

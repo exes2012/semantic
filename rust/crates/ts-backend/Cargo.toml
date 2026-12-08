@@ -1,0 +1,18 @@
+[package]
+name = "ts-backend"
+version = "0.1.0"
+edition = "2021"
+description = "Embedded async TypeScript / Angular LSP + tree-sitter + ngc/tsc workspace backend for semantic"
+
+[dependencies]
+rust-backend = { path = "../rust-backend" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "net", "sync", "time", "process", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ignore = "0.4"
+regex = "1"
+tree-sitter = "0.25"
+tree-sitter-typescript = "0.23"
+
+[dev-dependencies]
+tempfile = "3"

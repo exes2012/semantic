@@ -1,0 +1,26 @@
+global using System.Collections.Concurrent;
+global using System.Collections.Immutable;
+global using System.Diagnostics;
+global using System.Reflection;
+global using System.Runtime.Loader;
+global using System.Security.Cryptography;
+global using System.Text;
+global using System.Text.Json;
+global using System.Text.RegularExpressions;
+global using System.Xml.Linq;
+global using Microsoft.CodeAnalysis;
+global using Microsoft.CodeAnalysis.CodeActions;
+global using Microsoft.CodeAnalysis.CodeFixes;
+global using Microsoft.CodeAnalysis.CSharp;
+global using Microsoft.CodeAnalysis.CSharp.Syntax;
+global using Microsoft.CodeAnalysis.Diagnostics;
+global using Microsoft.CodeAnalysis.Editing;
+global using Microsoft.CodeAnalysis.FindSymbols;
+global using Microsoft.CodeAnalysis.Formatting;
+global using Microsoft.CodeAnalysis.Host.Mef;
+global using Microsoft.CodeAnalysis.MSBuild;
+global using Microsoft.CodeAnalysis.Operations;
+global using Microsoft.CodeAnalysis.Rename;
+global using Microsoft.CodeAnalysis.Simplification;
+global using Microsoft.CodeAnalysis.Text;
+
