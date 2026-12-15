@@ -417,10 +417,12 @@ fn handle_telemetry_report_in_dir(dir: &Path, params: &Value) -> AgentResult {
 
     let friction_path = dir.join("friction.jsonl");
     let feedback_path = dir.join("feedback.jsonl");
+    let audit_path = dir.join("transcript_audit.jsonl");
 
     if clear {
         let _ = fs::remove_file(&friction_path);
         let _ = fs::remove_file(&feedback_path);
+        let _ = fs::remove_file(&audit_path);
         return AgentResult::ok(
             "Cleared semantic telemetry and feedback logs.",
             json!({ "cleared": true, "dir": dir.display().to_string() }),
@@ -504,6 +506,25 @@ fn handle_telemetry_report_in_dir(dir: &Path, params: &Value) -> AgentResult {
         .take(limit)
         .cloned()
         .collect();
+    let recent_audits: Vec<Value> = read_recent_jsonl(&audit_path, 200)
+        .into_iter()
+        .rev()
+        .take(5)
+        .collect();
+
+    let mut payload = json!({
+        "telemetry": true,
+        "dir": dir.display().to_string(),
+        "totalAnomalies": friction_rows.len(),
+        "totalFeedback": feedback_rows.len(),
+        "byReason": reason_counts,
+        "topErrors": top_errors_json,
+        "slowestCalls": slowest_json,
+        "recentFeedback": recent_feedback,
+    });
+    if !recent_audits.is_empty() {
+        payload["transcriptAudit"] = json!(recent_audits);
+    }
 
     AgentResult::ok(
         format!(
@@ -511,16 +532,7 @@ fn handle_telemetry_report_in_dir(dir: &Path, params: &Value) -> AgentResult {
             friction_rows.len(),
             feedback_rows.len()
         ),
-        json!({
-            "telemetry": true,
-            "dir": dir.display().to_string(),
-            "totalAnomalies": friction_rows.len(),
-            "totalFeedback": feedback_rows.len(),
-            "byReason": reason_counts,
-            "topErrors": top_errors_json,
-            "slowestCalls": slowest_json,
-            "recentFeedback": recent_feedback,
-        }),
+        payload,
     )
 }
 
@@ -652,5 +664,69 @@ mod tests {
         assert_eq!(cleared.status, "ok");
         assert!(!dir.path().join("friction.jsonl").exists());
         assert!(!dir.path().join("feedback.jsonl").exists());
+    }
+
+    #[test]
+    fn append_jsonl_lockfile_prevents_line_corruption_under_parallel_writers() {
+        let dir = tempdir().unwrap();
+        let log_path = dir.path().join("concurrent.jsonl");
+
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let p = log_path.clone();
+            handles.push(std::thread::spawn(move || {
+                for seq in 0..25usize {
+                    let row = json!({
+                        "thread": tid,
+                        "seq": seq,
+                        "msg": "concurrent-append-payload-integrity-check"
+                    });
+                    append_jsonl(&p, &row).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread panicked");
+        }
+
+        let raw = fs::read_to_string(&log_path).expect("log file must exist");
+        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+        // DERIVATION: 8 writer threads * 25 rows each = 200 intact JSON lines.
+        assert_eq!(lines.len(), 200, "expected 200 lines without dropped/interleaved writes");
+        for (idx, line) in lines.iter().enumerate() {
+            let parsed: Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("corrupted JSONL at line {}: {e} -> {line}", idx + 1));
+            assert_eq!(parsed["msg"], "concurrent-append-payload-integrity-check");
+        }
+    }
+
+    #[test]
+    fn telemetry_report_surfaces_transcript_audit_entries() {
+        let dir = tempdir().unwrap();
+        let audit_path = dir.path().join("transcript_audit.jsonl");
+        append_jsonl(
+            &audit_path,
+            &json!({
+                "ts": "2026-12-15T10:00:00Z",
+                "sessions": 12,
+                "mcpCalls": 420,
+                "mcpErrors": 5,
+                "mcpTruncated": 44,
+                "spills": 7,
+                "pagingChains": 9,
+                "codeReadFile": 18,
+                "codeWriteFile": 4,
+                "codeEditFile": 2,
+                "shellBuildBypasses": 6
+            }),
+        )
+        .unwrap();
+        let report = handle_telemetry_report_in_dir(dir.path(), &json!({ "action": "telemetry" }));
+        assert_eq!(report.status, "ok");
+        let compact = render_compact("workspace", &report);
+        assert!(
+            compact.contains("transcriptAudit:") && compact.contains("sessions=12") && compact.contains("shellBypass=6"),
+            "expected transcriptAudit block in compact telemetry:\n{compact}"
+        );
     }
 }

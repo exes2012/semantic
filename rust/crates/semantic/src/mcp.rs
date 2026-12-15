@@ -16,7 +16,7 @@ use crate::types::AgentResultExt;
 const SERVER_NAME: &str = "semantic";
 const SERVER_VERSION: &str = "2.0.0";
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
-const SERVER_INSTRUCTIONS: &str = "\
+pub const SERVER_INSTRUCTIONS: &str = "\
 semantic provides compiler-exact navigation, refactoring, and fast verification for C#/.NET (Roslyn), Rust (rust-analyzer), and TypeScript/Angular (TS LSP + ngc/tsc).
 - Always pass `workspace` (repo/worktree root path) in parallel/multi-agent sessions instead of `workspace(action='open')`.
 - Use `context(task='...')` for hybrid BM25 + graph intent mapping, `context(target='changed')` for semantic git diff, or `context(targets=['Sym1','Sym2'])` to fetch definitions + implementations/callers/callees in 1 bounded call.
@@ -28,7 +28,7 @@ semantic provides compiler-exact navigation, refactoring, and fast verification 
 - Use `refactor(operation='safe_delete', target, mode='apply')` to safely remove dead C#, Rust, or TypeScript/Angular symbols after verifying zero external references (including Angular `.html` template bindings).
 - Parallel `refactor` calls on the same workspace are safely serialized server-side (e.g., two `rename` calls in one turn work cleanly without races).
 - Use `refactor(operation='rename', target, mode='apply', arguments={newName})` — automatically reports residualTextMatches and compact diff.
-- If a semantic call fails, returns noisy/incomplete results, or forces a fallback to read_file/edit_file, report it in 1 line via `workspace(action='feedback', target='bug|missing_feature|ergonomics|fallback|slow', arguments={tool, message, suggestion})` (errors/slow/degraded calls are also auto-logged; inspect with `workspace(action='telemetry')`).
+- If a semantic call fails, returns incomplete results, or you work around it with read_file/edit_file/fastsh, log why in 1 line via `workspace(action='feedback', target='bug|missing_feature|ergonomics|fallback|slow', arguments={tool, message, suggestion})`.
 - Responses default to compact text; pass `format='json'` if structured JSON is needed.";
 
 /// Runs the newline-delimited JSON-RPC 2.0 MCP server over stdin/stdout.
@@ -258,12 +258,36 @@ pub async fn handle_tool_call_with_cache(
     };
 
     let is_error = result.is_error();
-    let text = if use_json {
-        serde_json::to_string(&result)
-            .unwrap_or_else(|e| format!("{{\"status\":\"error\",\"summary\":\"Serialize error: {e}\"}}"))
+    let is_feedback_call = name.eq_ignore_ascii_case("workspace")
+        && telemetry_params
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("feedback"));
+    let needs_feedback_hint = (is_error || result.degraded) && !is_feedback_call;
+    let feedback_hint_line = format!(
+        "If you work around this, note why: workspace(action=\"feedback\", target=\"fallback\", arguments={{tool: \"{}\", message: \"...\"}})",
+        name.to_ascii_lowercase()
+    );
+
+    let mut text = if use_json {
+        if needs_feedback_hint {
+            let mut val = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
+            if let Value::Object(ref mut map) = val {
+                map.insert("feedbackHint".to_string(), Value::String(feedback_hint_line.clone()));
+            }
+            serde_json::to_string(&val)
+                .unwrap_or_else(|e| format!("{{\"status\":\"error\",\"summary\":\"Serialize error: {e}\"}}"))
+        } else {
+            serde_json::to_string(&result)
+                .unwrap_or_else(|e| format!("{{\"status\":\"error\",\"summary\":\"Serialize error: {e}\"}}"))
+        }
     } else {
         render_compact(&name.to_ascii_lowercase(), &result)
     };
+    if needs_feedback_hint && !use_json {
+        text.push('\n');
+        text.push_str(&feedback_hint_line);
+    }
 
     let telemetry_ws = result
         .data

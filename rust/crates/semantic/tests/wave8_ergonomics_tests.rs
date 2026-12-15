@@ -430,5 +430,52 @@ async fn wave9_unread_symbol_map_large_content_and_honest_macro_zero() {
         "rendered cold search must expose macro candidate:\n{rendered_search}"
     );
 
+    // D) MCP inline feedback hint appears ONLY on error / degraded responses, never on clean calls,
+    //    and server instructions do not discourage feedback with "auto-logged".
+    assert!(
+        !semantic::mcp::SERVER_INSTRUCTIONS.contains("auto-logged"),
+        "instructions must not say auto-logged: {}",
+        semantic::mcp::SERVER_INSTRUCTIONS
+    );
+
+    let err_rpc = handle_tool_call_with_cache(
+        &hub,
+        None,
+        json!(1),
+        json!({ "name": "read", "arguments": { "target": "src/does_not_exist.rs" } }),
+    )
+    .await;
+    let err_text = err_rpc["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        err_text.contains("If you work around this, note why: workspace(action=\"feedback\""),
+        "error response must include inline feedback prompt: {err_text}"
+    );
+
+    let deg_rpc = handle_tool_call_with_cache(
+        &hub,
+        None,
+        json!(2),
+        json!({ "name": "search", "arguments": { "query": "TrackId", "kind": "symbol" } }),
+    )
+    .await;
+    let deg_text = deg_rpc["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        deg_text.contains("If you work around this, note why: workspace(action=\"feedback\""),
+        "degraded response must include inline feedback prompt: {deg_text}"
+    );
+
+    let ok_rpc = handle_tool_call_with_cache(
+        &hub,
+        None,
+        json!(3),
+        json!({ "name": "read", "arguments": { "target": "src/lib.rs:1-3" } }),
+    )
+    .await;
+    let ok_text = ok_rpc["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        !ok_text.contains("If you work around this"),
+        "clean response must not append feedback noise: {ok_text}"
+    );
+
     hub.shutdown().await;
 }

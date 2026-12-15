@@ -1035,6 +1035,27 @@ fn render_workspace(data: &Value, out: &mut String) {
                 }
             }
         }
+        if let Some(audits) = data.get("transcriptAudit").and_then(Value::as_array) {
+            if !audits.is_empty() {
+                out.push_str("\ntranscriptAudit:");
+                for a in audits {
+                    let ts = a.get("ts").and_then(Value::as_str).unwrap_or("");
+                    let sess = a.get("sessions").and_then(Value::as_u64).unwrap_or(0);
+                    let mcp = a.get("mcpCalls").and_then(Value::as_u64).unwrap_or(0);
+                    let errs = a.get("mcpErrors").and_then(Value::as_u64).unwrap_or(0);
+                    let trunc = a.get("mcpTruncated").and_then(Value::as_u64).unwrap_or(0);
+                    let spills = a.get("spills").and_then(Value::as_u64).unwrap_or(0);
+                    let chains = a.get("pagingChains").and_then(Value::as_u64).unwrap_or(0);
+                    let rf = a.get("codeReadFile").and_then(Value::as_u64).unwrap_or(0);
+                    let wf = a.get("codeWriteFile").and_then(Value::as_u64).unwrap_or(0);
+                    let ef = a.get("codeEditFile").and_then(Value::as_u64).unwrap_or(0);
+                    let sh = a.get("shellBuildBypasses").and_then(Value::as_u64).unwrap_or(0);
+                    out.push_str(&format!(
+                        "\n  [{ts}] sessions={sess} mcp={mcp} (err={errs}, trunc={trunc}, spills={spills}, paging={chains}) | workarounds: read_file={rf}, write_file={wf}, edit_file={ef}, shellBypass={sh}"
+                    ));
+                }
+            }
+        }
         return;
     }
     if let Some(tree) = data.as_str() {
