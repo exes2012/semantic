@@ -616,10 +616,28 @@ impl RustWorkspaceBackend {
     // -------------------------------------------------------------------------
     pub(crate) async fn handle_refactor(&self, params: &Value) -> AgentResult {
         let _mutation_guard = self.inner.mutation_lock.lock().await;
-        let op = get_str(params, "operation")
+        let mut op = get_str(params, "operation")
+            .or_else(|| get_str(params, "action"))
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
+        if op.is_empty() {
+            let has_edit_payload = params.get("edits").is_some()
+                || params
+                    .get("arguments")
+                    .and_then(Value::as_object)
+                    .is_some_and(|a| {
+                        a.contains_key("edits")
+                            || a.contains_key("oldText")
+                            || a.contains_key("old_text")
+                            || a.contains_key("code")
+                            || a.contains_key("newText")
+                            || a.contains_key("new_text")
+                    });
+            if has_edit_payload {
+                op = "edit".to_string();
+            }
+        }
         let target = get_str(params, "target").unwrap_or("").trim();
         let mode = get_str(params, "mode")
             .unwrap_or("preview")

@@ -960,29 +960,38 @@ fn parse_semantic_edit_specs(
         .and_then(Value::as_array)
     {
         if edits_arr.is_empty() {
-            return Err("arguments.edits must not be empty.".to_string());
-        }
-        let mut specs = Vec::with_capacity(edits_arr.len());
-        for (idx, item) in edits_arr.iter().enumerate() {
-            if !item.is_object() {
-                return Err(format!("arguments.edits[{idx}] must be an object."));
+            let has_single_payload = get_arg_str(params, "oldText").is_some()
+                || get_arg_str(params, "old_text").is_some()
+                || get_arg_str(params, "code").is_some()
+                || get_arg_str(params, "newText").is_some()
+                || get_arg_str(params, "new_text").is_some()
+                || get_arg_str(params, "content").is_some();
+            if !has_single_payload {
+                return Err("arguments.edits must not be empty.".to_string());
             }
-            let item_target = item
-                .get("target")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(default_target);
-            if item_target.is_empty() {
-                return Err(format!(
-                    "arguments.edits[{idx}] requires a target (or top-level target)."
-                ));
+        } else {
+            let mut specs = Vec::with_capacity(edits_arr.len());
+            for (idx, item) in edits_arr.iter().enumerate() {
+                if !item.is_object() {
+                    return Err(format!("arguments.edits[{idx}] must be an object."));
+                }
+                let item_target = item
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_target);
+                if item_target.is_empty() {
+                    return Err(format!(
+                        "arguments.edits[{idx}] requires a target (or top-level target)."
+                    ));
+                }
+                let spec = parse_single_edit_spec(op, item_target, item)
+                    .map_err(|e| format!("arguments.edits[{idx}] ({item_target}): {e}"))?;
+                specs.push(spec);
             }
-            let spec = parse_single_edit_spec(op, item_target, item)
-                .map_err(|e| format!("arguments.edits[{idx}] ({item_target}): {e}"))?;
-            specs.push(spec);
+            return Ok(specs);
         }
-        return Ok(specs);
     }
 
     if default_target.is_empty() {
@@ -1991,5 +2000,28 @@ mod tests {
         assert!(diags_str.contains("E0308"), "expected E0308 in diagnostics: {diags_str}");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn empty_edits_array_falls_through_when_single_payload_present() {
+        let params = json!({
+            "arguments": {
+                "edits": [],
+                "oldText": "fn a() {}",
+                "newText": "fn b() {}"
+            }
+        });
+        let specs = parse_semantic_edit_specs("edit", "src/lib.rs", &params)
+            .expect("empty edits array with oldText/newText must fall through");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].target, "src/lib.rs");
+        assert_eq!(specs[0].old_text.as_deref(), Some("fn a() {}"));
+        assert_eq!(specs[0].code.as_deref(), Some("fn b() {}"));
+
+        let empty_only = json!({ "arguments": { "edits": [] } });
+        let err = parse_semantic_edit_specs("edit", "src/lib.rs", &empty_only)
+            .err()
+            .expect("empty edits array without single payload must fail");
+        assert!(err.contains("must not be empty"), "unexpected error: {err}");
     }
 }

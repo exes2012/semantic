@@ -3312,3 +3312,120 @@ mod tests {
         );
     }
 }
+
+#[tokio::test]
+async fn efficiency_batch_read_uneven_slices_uses_budget_without_premature_truncation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"batch_budget_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    // 3 short files (~450 chars each) + 1 medium file (70 lines ~3000 chars): total ~4.5KB < 9KB anti-spill cap.
+    // Under rigid `9000 / 4 = 2250`, the medium file was truncated even though half the batch budget went unused.
+    let mut targets = Vec::new();
+    for idx in 0..3 {
+        let rel = format!("src/short_{idx}.rs");
+        let mut body = String::new();
+        for ln in 1..=10 {
+            body.push_str(&format!("pub fn s_{idx}_{ln}() -> usize {{ {ln} }}\n"));
+        }
+        fs::write(root.join(&rel), body).unwrap();
+        targets.push(format!("{rel}:1-10"));
+    }
+    let med_rel = "src/medium.rs";
+    let mut med_body = String::new();
+    for ln in 1..=70 {
+        med_body.push_str(&format!("pub fn medium_item_{ln:02}() -> usize {{ {ln} }}\n"));
+    }
+    fs::write(root.join(med_rel), med_body).unwrap();
+    targets.push(format!("{med_rel}:1-70"));
+
+    let hub = Hub::discover(Some(root), None).expect("hub");
+    let res = hub
+        .dispatch(
+            "read",
+            json!({
+                "targets": targets,
+            }),
+        )
+        .await;
+    assert_eq!(res.status, "ok", "batch read failed: {}", res.summary);
+    let rendered = render_compact("read", &res);
+    assert!(
+        rendered.len() < 9_800,
+        "batch read must still honor <10KB anti-spill cap, got {} chars",
+        rendered.len()
+    );
+    let data = res.data.expect("data");
+    assert_eq!(data["truncated"], json!(false), "4.5KB uneven batch must not truncate: {data}");
+    let items = data["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[3]["data"]["endLine"], json!(70), "medium file must not truncate prematurely: {}", items[3]);
+}
+
+#[tokio::test]
+async fn efficiency_mixed_rust_and_frontend_build_test_routes_to_rust_unit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("cloud/src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"mixed_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "#[test]\nfn mixed_smoke() { assert_eq!(2 + 2, 4); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("cloud/package.json"),
+        "{\"name\":\"cloud\",\"devDependencies\":{\"typescript\":\"5.0.0\"}}",
+    )
+    .unwrap();
+    fs::write(root.join("cloud/tsconfig.json"), "{\"compilerOptions\":{}}").unwrap();
+    fs::write(root.join("cloud/src/index.ts"), "export const x = 1;\n").unwrap();
+
+    let hub = Hub::discover(Some(root), None).expect("hub");
+    let res = hub
+        .dispatch(
+            "build",
+            json!({
+                "action": "test",
+                "target": "mixed_smoke",
+            }),
+        )
+        .await;
+    assert!(
+        !res.summary.contains("spans multiple workspace units"),
+        "mixed Rust + Frontend repo must not fail with multi-unit ambiguity on Rust test target: {}",
+        res.summary
+    );
+
+    // Passing the unit alias itself (`target="<alias>"`) must run all tests in the unit,
+    // NOT pass the alias down as a substring test filter that matches 0 tests!
+    let status = hub.dispatch("workspace", json!({ "action": "status" })).await;
+    let alias = status.data.as_ref().unwrap()["units"][0]["alias"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let alias_res = hub
+        .dispatch(
+            "build",
+            json!({
+                "action": "test",
+                "target": alias,
+            }),
+        )
+        .await;
+    assert_eq!(alias_res.status, "ok", "alias test build failed: {}", alias_res.summary);
+    assert!(
+        alias_res.summary.contains("1 passed"),
+        "unit alias target must run full unit tests, not filter to 0 passed: {}",
+        alias_res.summary
+    );
+}

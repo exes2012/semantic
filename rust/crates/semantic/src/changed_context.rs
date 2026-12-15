@@ -25,7 +25,7 @@ use crate::hub::WorkspaceContext;
 use crate::syntax::{extract_file_declarations, OutlineEntry};
 use crate::types::{AgentResult, AgentResultExt};
 
-const GIT_TIMEOUT: Duration = Duration::from_secs(5);
+const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 const GIT_PIPE_GRACE: Duration = Duration::from_millis(200);
 const MAX_CHANGED_FILES: usize = 30;
 const MAX_CALLER_ENRICH_SYMBOLS: usize = 4;
@@ -384,7 +384,7 @@ async fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
         .await
         .map_err(|e| format!("Failed to run git {}: {e}", args.first().copied().unwrap_or("")))?;
     if out.timed_out {
-        return Err("git diff timed out after 5s.".to_string());
+        return Err(format!("git diff timed out after {}s.", GIT_TIMEOUT.as_secs()));
     }
     if out.exit_code != 0 {
         let msg = out.stderr.trim();

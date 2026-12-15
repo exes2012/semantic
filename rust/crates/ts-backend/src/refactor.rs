@@ -42,10 +42,28 @@ struct TsEditSpec {
 impl TsWorkspaceBackend {
     pub(crate) async fn handle_refactor(&self, params: &Value) -> AgentResult {
         let _guard = self.inner.mutation_lock.lock().await;
-        let op = get_str(params, "operation")
+        let mut op = get_str(params, "operation")
+            .or_else(|| get_str(params, "action"))
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
+        if op.is_empty() {
+            let has_edit_payload = params.get("edits").is_some()
+                || params
+                    .get("arguments")
+                    .and_then(Value::as_object)
+                    .is_some_and(|a| {
+                        a.contains_key("edits")
+                            || a.contains_key("oldText")
+                            || a.contains_key("old_text")
+                            || a.contains_key("code")
+                            || a.contains_key("newText")
+                            || a.contains_key("new_text")
+                    });
+            if has_edit_payload {
+                op = "edit".to_string();
+            }
+        }
         let target = get_str(params, "target").unwrap_or("").trim();
         let mode = get_str(params, "mode")
             .unwrap_or("preview")
@@ -1053,22 +1071,31 @@ fn parse_ts_edit_specs(
         .and_then(Value::as_array);
     if let Some(arr) = edits_arr {
         if arr.is_empty() {
-            return Err("arguments.edits must not be empty.".to_string());
-        }
-        let mut specs = Vec::with_capacity(arr.len());
-        for (i, item) in arr.iter().enumerate() {
-            let tgt = item
-                .get("target")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(default_target);
-            if tgt.is_empty() {
-                return Err(format!("Edit [{}] requires target.", i + 1));
+            let has_single_payload = get_arg_str(params, "oldText").is_some()
+                || get_arg_str(params, "old_text").is_some()
+                || get_arg_str(params, "code").is_some()
+                || get_arg_str(params, "newText").is_some()
+                || get_arg_str(params, "new_text").is_some()
+                || get_arg_str(params, "content").is_some();
+            if !has_single_payload {
+                return Err("arguments.edits must not be empty.".to_string());
             }
-            specs.push(parse_single_spec(op, tgt, item)?);
+        } else {
+            let mut specs = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let tgt = item
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_target);
+                if tgt.is_empty() {
+                    return Err(format!("Edit [{}] requires target.", i + 1));
+                }
+                specs.push(parse_single_spec(op, tgt, item)?);
+            }
+            return Ok(specs);
         }
-        return Ok(specs);
     }
     if default_target.is_empty() {
         return Err("refactor(edit) requires target or arguments.edits.".to_string());

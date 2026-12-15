@@ -28,7 +28,7 @@ public sealed partial class WorkspaceHost
         if (parseErr is not null || specs is null || specs.Count == 0)
             return AgentResult.Error(parseErr ?? "refactor(operation=\"edit\") requires target and edit arguments.");
 
-        bool autoImport = !string.Equals(Arg(args, "autoImport"), "false", StringComparison.OrdinalIgnoreCase);
+        bool autoImport = !Degraded && !string.Equals(Arg(args, "autoImport"), "false", StringComparison.OrdinalIgnoreCase);
         bool formatDoc = string.Equals(Arg(args, "format"), "true", StringComparison.OrdinalIgnoreCase);
 
         Solution workingSolution = CurrentSolution;
@@ -171,9 +171,14 @@ public sealed partial class WorkspaceHost
                     return (null, $"arguments.edits[{idx - 1}] ({itemTarget}): {err}");
                 list.Add(spec.Value);
             }
-            if (list.Count == 0)
+            if (list.Count > 0)
+                return (list, null);
+            bool hasSinglePayload =
+                Arg(args, "oldText") is not null || Arg(args, "old_text") is not null ||
+                Arg(args, "code") is not null || Arg(args, "newText") is not null ||
+                Arg(args, "new_text") is not null || Arg(args, "content") is not null;
+            if (!hasSinglePayload)
                 return (null, "arguments.edits must not be empty.");
-            return (list, null);
         }
 
         string trimmedTarget = (defaultTarget ?? string.Empty).Trim();

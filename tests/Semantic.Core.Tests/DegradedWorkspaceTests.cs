@@ -111,6 +111,36 @@ public sealed class DegradedWorkspaceTests
         }
     }
 
+    [Fact]
+    public async Task DegradedHostAllowsTextScopedEditWithEmptyEditsArrayAndInferredOperation()
+    {
+        string root = await CreateBrokenSolutionAsync();
+        try
+        {
+            using WorkspaceHost host = await WorkspaceHost.LoadAsync(Path.Combine(root, "Broken.sln"), "Debug");
+            Assert.True(host.Degraded);
+
+            // Empty `edits: []` alongside `oldText`/`newText` and omitted operation must fall through to edit.
+            using JsonDocument argsDoc = JsonDocument.Parse(
+                "{\"edits\":[],\"oldText\":\"=> 42;\",\"newText\":\"=> 99;\"}");
+            AgentResult edited = await host.RefactorAsync(new AgentRequest(
+                Operation: null,
+                Target: "Broken.cs",
+                Mode: "apply",
+                Arguments: argsDoc.RootElement.Clone()));
+
+            Assert.Equal("applied", edited.Status);
+            Assert.True(edited.Degraded);
+            string onDisk = await File.ReadAllTextAsync(Path.Combine(root, "Broken.cs"));
+            Assert.Contains("=> 99;", onDisk, StringComparison.Ordinal);
+            Assert.DoesNotContain("=> 42;", onDisk, StringComparison.Ordinal);
+        }
+        finally
+        {
+            TryDelete(root);
+        }
+    }
+
     [Theory]
     [InlineData("")]                 // default layout: obj/project.assets.json
     [InlineData("Debug")]            // per-configuration layout

@@ -2073,7 +2073,11 @@ impl WorkspaceContext {
             .and_then(Value::as_u64)
             .map(|v| (v as usize).clamp(1_000, 40_000))
             .unwrap_or(9_000);
-        let per_item_budget = (total_budget / deduped_targets.len().max(1)).clamp(600, 4_500);
+        // Allow 1.5x proportional share per item (clamped within total_budget) so short items
+        // let medium items in the same batch finish without premature truncation while preserving the <10KB anti-spill cap.
+        let per_item_budget = (total_budget.saturating_mul(3)
+            / (deduped_targets.len().max(1) * 2))
+            .clamp(1_200, 6_000.min(total_budget));
 
         // Execute batch targets concurrently (bounded to 8 in-flight workers) while preserving order
         // and applying per-item disk-mtime-validated session deduplication when available.
@@ -2503,13 +2507,28 @@ impl WorkspaceContext {
         self.forward_single_tool("verify", params, route_hint).await
     }
 
-    async fn handle_build(&self, params: Value) -> AgentResult {
+    async fn handle_build(&self, mut params: Value) -> AgentResult {
         let target = str_param(&params, "target").map(ToOwned::to_owned);
         let action = str_param(&params, "action").map(str::to_ascii_lowercase);
 
         let mut res = if let Some(unit) =
             self.infer_build_unit(action.as_deref(), target.as_deref(), &params)
         {
+            // When `target` is purely the unit alias (e.g. `target="rust"` or `target="mcp-roslyn-server"`)
+            // or the workspace Cargo.toml path, strip it before forwarding so backends run the full unit
+            // instead of treating the alias or manifest filename as a test filter.
+            if let Some(ref raw_t) = target {
+                let is_manifest_root = unit.kind.is_rust()
+                    && raw_t.to_ascii_lowercase().ends_with("cargo.toml");
+                if is_manifest_root
+                    || (raw_t.eq_ignore_ascii_case(&unit.alias)
+                        && !Self::unit_has_named_subtarget(unit, raw_t))
+                {
+                    if let Value::Object(ref mut map) = params {
+                        map.remove("target");
+                    }
+                }
+            }
             self.call_unit(unit, "build", params).await
         } else {
             self.forward_single_tool("build", params, target.as_deref())
@@ -2669,7 +2688,48 @@ impl WorkspaceContext {
             return Some(fe_units[0]);
         }
 
+        // 5. Fallback for generic `test`/`build` in mixed repos with a single primary backend
+        //    (e.g. 1 RustWorkspace + 1 Frontend like `rust-dxf` + `cloud`): route to the primary backend
+        //    unless the target clearly refers to a frontend file/package.
+        if matches!(action, Some("test" | "build")) {
+            let looks_frontend_target = target.is_some_and(|t| {
+                let lower = t.to_ascii_lowercase();
+                lower.ends_with(".ts")
+                    || lower.ends_with(".tsx")
+                    || lower.ends_with(".html")
+                    || lower.ends_with(".json")
+                    || lower.contains("package.json")
+                    || lower.contains("angular.json")
+                    || lower.contains("tsconfig")
+            });
+            if !looks_frontend_target {
+                if rust_units.len() == 1 && dotnet_units.is_empty() {
+                    return Some(rust_units[0]);
+                }
+                if dotnet_units.len() == 1 && rust_units.is_empty() {
+                    return Some(dotnet_units[0]);
+                }
+            }
+        }
+
         None
+    }
+
+    fn unit_has_named_subtarget(unit: &WorkspaceUnit, name: &str) -> bool {
+        if unit.kind.is_rust() {
+            return rust_backend::cargo::discover_crates_fallback(&unit.root_dir)
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(name));
+        }
+        if unit.kind.is_dotnet() {
+            return unit.referenced_project_dirs.iter().any(|dir| {
+                Path::new(dir)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            });
+        }
+        false
     }
 
     // ---------------- Routing & Backend Execution ----------------

@@ -332,6 +332,51 @@ impl RustWorkspaceBackend {
         if !remaining.is_zero() && client.wait_for_warm(remaining).await {
             return Ok(client);
         }
+        if client.is_closed() {
+            // rust-analyzer exited mid-warmup; trigger one automatic restart if budget remains.
+            self.start_warmup_inner(false);
+            let retry_remaining = deadline.saturating_duration_since(Instant::now());
+            if !retry_remaining.is_zero() {
+                let restarted = loop {
+                    let notified = self.inner.lsp_notify.notified();
+                    {
+                        let slot = self
+                            .inner
+                            .lsp
+                            .read()
+                            .map_err(|_| "LSP lock poisoned".to_string())?;
+                        match &*slot {
+                            LspSlot::Running(c) if !c.is_closed() => break Some(c.clone()),
+                            LspSlot::Failed { message, .. } => {
+                                return Err(format!("rust-analyzer failed: {message}"));
+                            }
+                            LspSlot::Starting => {}
+                            LspSlot::NotStarted | LspSlot::Running(_) => break None,
+                        }
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break None;
+                    }
+                    let _ = tokio::time::timeout(rem, notified).await;
+                };
+                if let Some(c) = restarted {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if c.is_warm() || (!rem.is_zero() && c.wait_for_warm(rem).await) {
+                        return Ok(c);
+                    }
+                    if !c.is_closed() {
+                        return Err(format!(
+                            "rust-analyzer is still indexing ({}); retry shortly or pass level=\"cargo\".",
+                            c.status_detail()
+                        ));
+                    }
+                }
+            }
+            return Err(
+                "rust-analyzer stopped unexpectedly; retry or pass level=\"cargo\".".to_string(),
+            );
+        }
         Err(format!(
             "rust-analyzer is still indexing ({}); retry shortly or pass level=\"cargo\".",
             client.status_detail()

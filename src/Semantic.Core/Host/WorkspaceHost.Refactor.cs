@@ -56,6 +56,18 @@ public sealed partial class WorkspaceHost
             request = request with { Mode = "commit" };
 
         string? operation = (request.Operation ?? request.Action)?.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(operation) && request.Arguments is JsonElement inferArgs && inferArgs.ValueKind == JsonValueKind.Object)
+        {
+            if (inferArgs.TryGetProperty("edits", out _) ||
+                inferArgs.TryGetProperty("oldText", out _) ||
+                inferArgs.TryGetProperty("old_text", out _) ||
+                inferArgs.TryGetProperty("code", out _) ||
+                inferArgs.TryGetProperty("newText", out _) ||
+                inferArgs.TryGetProperty("new_text", out _))
+            {
+                operation = "edit";
+            }
+        }
         if (operation == "apply" && request.Target?.StartsWith("tx:", StringComparison.Ordinal) == true)
             operation = "commit";
 
@@ -65,7 +77,8 @@ public sealed partial class WorkspaceHost
             request = request with { Target = txArg };
         }
 
-        if (Degraded && operation is not ("commit" or "undo"))
+        bool isSyntaxCapableEdit = operation is "edit" or "apply_patch" or "patch" or "add_member" or "insert" or "replace" or "create_file";
+        if (Degraded && operation is not ("commit" or "undo") && !isSyntaxCapableEdit)
         {
             return new AgentResult("error",
                 "degraded workspace: semantic operations are unavailable until the solution loads.",
@@ -342,15 +355,22 @@ public sealed partial class WorkspaceHost
             .Concat(pending.PreparedDeletes ?? Array.Empty<string>())
             .Select(Relative).ToArray();
         string[] existingFiles = pending.PreparedWrites.Keys.Where(File.Exists).ToArray();
-        IReadOnlyList<string> diagnostics = await GetDiagnosticsForFilesAsync(existingFiles, ct).ConfigureAwait(false);
-        IReadOnlyList<string> hints = await EnrichDiagnosticsAsync(diagnostics, ct).ConfigureAwait(false);
+        IReadOnlyList<string> diagnostics = Degraded
+            ? Array.Empty<string>()
+            : await GetDiagnosticsForFilesAsync(existingFiles, ct).ConfigureAwait(false);
+        IReadOnlyList<string> hints = Degraded
+            ? Array.Empty<string>()
+            : await EnrichDiagnosticsAsync(diagnostics, ct).ConfigureAwait(false);
         string[] diff = BuildUnifiedDiff(pending.Preimages, pending.PreparedWrites, pending.PreparedDeletes)
             .Take(45).ToArray();
         string importNote = pending.AddedImports is { Count: > 0 }
             ? $" Auto-imported: {string.Join(", ", pending.AddedImports)}."
             : string.Empty;
+        string degradedNote = Degraded
+            ? " (degraded syntax-only workspace; semantic auto-import and verification skipped)"
+            : string.Empty;
         string message = $"Applied {pending.Operation} across {pending.PreparedWrites.Count} document(s){CommitFileNote(pending.Preimages, pending.PreparedDeletes)}." +
-            importNote + CompileNote(diagnostics);
+            importNote + degradedNote + CompileNote(diagnostics);
 
         return new AgentResult("applied", message, new
         {
@@ -370,7 +390,7 @@ public sealed partial class WorkspaceHost
                 configuration = Configuration,
                 solutionEpoch = SolutionEpoch,
             },
-        }, new VersionStamp(SolutionEpoch));
+        }, new VersionStamp(SolutionEpoch), Degraded: Degraded);
     }
 
     private async Task<AgentResult> UndoAsync(string? token, CancellationToken ct)

@@ -248,6 +248,11 @@ pub fn build_cargo_args(opts: &CargoRunOptions<'_>) -> Vec<String> {
         args.push("-p".to_string());
         args.push(c.name.clone());
     }
+    let has_excludes = opts.exclude.iter().any(|ex| !ex.trim().is_empty());
+    if has_excludes && opts.crate_info.is_none() {
+        // Cargo rejects `--exclude` unless `--workspace` is explicitly passed.
+        args.push("--workspace".to_string());
+    }
     for ex in opts.exclude {
         let trimmed = ex.trim();
         if !trimmed.is_empty() {
@@ -1077,6 +1082,7 @@ mod tests {
             build_cargo_args(&wasm_check),
             vec![
                 "check",
+                "--workspace",
                 "--exclude",
                 "dxf-viewer",
                 "--target",
@@ -1091,7 +1097,7 @@ mod tests {
         nff.exclude = &excludes;
         assert_eq!(
             build_cargo_args(&nff),
-            vec!["test", "--exclude", "dxf-viewer", "--no-fail-fast"]
+            vec!["test", "--workspace", "--exclude", "dxf-viewer", "--no-fail-fast"]
         );
     }
 
