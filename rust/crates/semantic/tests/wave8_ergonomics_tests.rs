@@ -229,3 +229,119 @@ async fn wave8_compact_read_exclude_tests_compact_line_numbers_and_one_line_outl
 
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn wave9_bg_cargo_check_attaches_errors_and_ok_to_next_tool_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"bg_hook_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn compute() -> i32 {\n    10\n}\n",
+    )
+    .unwrap();
+
+    let hub = Hub::discover(Some(root), None).unwrap();
+
+    // 1. Introduce a real type error under default fast lsp-only verify -> must NOT block,
+    //    must report honest `VERIFY: lsp-only` AND schedule background `cargo check -p bg_hook_demo`.
+    let edit_bad = hub
+        .dispatch(
+            "refactor",
+            json!({
+                "operation": "edit",
+                "target": "src/lib.rs",
+                "mode": "apply",
+                "arguments": {
+                    "oldText": "    10",
+                    "newText": "    \"oops_string\""
+                }
+            }),
+        )
+        .await;
+    assert_eq!(edit_bad.status, "ok", "edit failed: {}", edit_bad.summary);
+    assert!(
+        edit_bad.summary.contains("VERIFY: lsp-only, compile not checked"),
+        "missing honest lsp-only tag: {}",
+        edit_bad.summary
+    );
+    assert!(
+        edit_bad.data.as_ref().unwrap().get("bgVerifyScheduled").is_some(),
+        "expected bgVerifyScheduled in data: {:?}",
+        edit_bad.data
+    );
+
+    // 2. Wait for background cargo check to complete, then call ANY next tool (`read`).
+    assert!(
+        hub.wait_bg_verify_for_root(root, std::time::Duration::from_secs(30))
+            .await,
+        "bg cargo check did not finish in time"
+    );
+    let next_read = hub
+        .dispatch("read", json!({ "target": "src/lib.rs:1-3" }))
+        .await;
+    assert_eq!(next_read.status, "ok");
+    let bg = next_read
+        .data
+        .as_ref()
+        .unwrap()
+        .get("bgVerify")
+        .expect("bgVerify must attach to next tool response");
+    assert_eq!(bg["status"], "failed", "expected failed bgVerify: {bg:?}");
+    assert!(bg["errorCount"].as_u64().unwrap_or(0) >= 1);
+    let rendered = semantic::format::render_compact("read", &next_read);
+    assert!(
+        rendered.contains("BG CARGO CHECK FAILED") && rendered.contains("E0308"),
+        "rendered next response must surface E0308 cleanly:\n{rendered}"
+    );
+
+    // 3. One-shot drain: subsequent call must NOT repeat the already-delivered report.
+    let second_read = hub
+        .dispatch("read", json!({ "target": "src/lib.rs:1-3" }))
+        .await;
+    assert!(second_read.data.as_ref().unwrap().get("bgVerify").is_none());
+
+    // 4. Fix the type error -> next call receives BG CARGO CHECK OK (0 error(s)).
+    let edit_fix = hub
+        .dispatch(
+            "refactor",
+            json!({
+                "operation": "edit",
+                "target": "src/lib.rs",
+                "mode": "apply",
+                "arguments": {
+                    "oldText": "    \"oops_string\"",
+                    "newText": "    42"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(edit_fix.status, "ok", "fix failed: {}", edit_fix.summary);
+    assert!(
+        hub.wait_bg_verify_for_root(root, std::time::Duration::from_secs(30))
+            .await
+    );
+    let after_fix = hub
+        .dispatch("read", json!({ "target": "src/lib.rs:1-3" }))
+        .await;
+    let bg_ok = after_fix
+        .data
+        .as_ref()
+        .unwrap()
+        .get("bgVerify")
+        .expect("bgVerify OK must attach to next call");
+    assert_eq!(bg_ok["status"], "ok", "expected ok bgVerify: {bg_ok:?}");
+    assert_eq!(bg_ok["errorCount"], 0);
+    let rendered_ok = semantic::format::render_compact("read", &after_fix);
+    assert!(
+        rendered_ok.contains("BG CARGO CHECK OK"),
+        "rendered={rendered_ok}"
+    );
+
+    hub.shutdown().await;
+}

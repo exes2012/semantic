@@ -13,8 +13,10 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value};
 use tokio::task::JoinSet;
 
+use rust_backend::bg_verify::BgVerifyManager;
 use rust_backend::build_log::parse_build_log_target;
 
+use crate::bg_verify_hook;
 use crate::discovery::{discover_workspace, DiscoveryResult};
 use crate::dotnet_client::DotnetDaemonClient;
 use crate::fast_search::run_fast_search;
@@ -44,6 +46,7 @@ pub struct WorkspaceContext {
     ts_backends: HashMap<String, Arc<TsWorkspaceBackend>>,
     in_flight: AtomicUsize,
     mutation_lock: tokio::sync::Mutex<()>,
+    bg_verify: BgVerifyManager,
 }
 
 /// RAII guard pinning a `WorkspaceContext` against LRU/idle eviction while a tool call is active.
@@ -114,6 +117,7 @@ impl WorkspaceContext {
             ts_backends,
             in_flight: AtomicUsize::new(0),
             mutation_lock: tokio::sync::Mutex::new(()),
+            bg_verify: BgVerifyManager::new(),
         })
     }
 
@@ -188,6 +192,7 @@ impl WorkspaceContext {
 
     /// Shuts down embedded in-process Rust backends while keeping shared detached `--rust-daemon` warm.
     pub async fn shutdown(&self) {
+        self.bg_verify.cancel();
         let mut set = JoinSet::new();
         for backend in self.rust_backends.values() {
             let b = Arc::clone(backend);
@@ -560,6 +565,34 @@ impl Hub {
         }
     }
 
+    /// Attaches any completed background cargo check report for `root` onto `res` (used on dedup cache hits).
+    pub fn attach_completed_bg_verify(&self, root: &Path, res: &mut AgentResult) {
+        let key = canonical_windows_key(root);
+        let ctx_opt = {
+            let guard = self.contexts.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(&key).map(|e| Arc::clone(&e.ctx))
+        };
+        if let Some(ctx) = ctx_opt {
+            if let Some(report) = ctx.bg_verify.take_completed() {
+                bg_verify_hook::attach_report(res, report);
+            }
+        }
+    }
+
+    /// Waits for any in-flight background cargo check on `root` to finish (for deterministic tests).
+    #[doc(hidden)]
+    pub async fn wait_bg_verify_for_root(&self, root: &Path, timeout: Duration) -> bool {
+        let key = canonical_windows_key(root);
+        let ctx_opt = {
+            let guard = self.contexts.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(&key).map(|e| Arc::clone(&e.ctx))
+        };
+        match ctx_opt {
+            Some(ctx) => ctx.bg_verify.wait_until_ready(timeout).await,
+            None => true,
+        }
+    }
+
     /// Dispatches one of the 8 public MCP/CLI tools with dynamic `HubRegistry` binding.
     pub async fn dispatch(&self, tool: &str, params: Value) -> AgentResult {
         self.dispatch_with_cache(tool, params, None).await
@@ -609,15 +642,26 @@ impl Hub {
             });
         }
 
+        if bg_verify_hook::should_cancel_before_dispatch(&tool_lower, &effective_params) {
+            ctx.bg_verify.cancel();
+        }
+
+        let mut scheduled_bg = false;
         let mut res = match tool_lower.as_str() {
             "search" => ctx.handle_search(ctx.arc(), effective_params).await,
             "read" => ctx.handle_read(ctx.arc(), effective_params, session_cache).await,
             "context" => ctx.handle_context(ctx.arc(), effective_params).await,
             "refactor" => {
                 let _mutation_guard = ctx.mutation_lock.lock().await;
-                let r = ctx.handle_refactor(effective_params).await;
+                let mut r = ctx.handle_refactor(effective_params.clone()).await;
                 if !r.is_error() {
                     invalidate_workspace_file_cache(&ctx.anchor.root);
+                    scheduled_bg = bg_verify_hook::maybe_schedule_after_refactor(
+                        &ctx.bg_verify,
+                        &ctx.units,
+                        &effective_params,
+                        &mut r,
+                    );
                 }
                 r
             }
@@ -633,6 +677,12 @@ impl Hub {
             "build" => ctx.handle_build(effective_params).await,
             _ => unreachable!(),
         };
+
+        if !scheduled_bg {
+            if let Some(report) = ctx.bg_verify.take_completed() {
+                bg_verify_hook::attach_report(&mut res, report);
+            }
+        }
 
         if rebound {
             tag_rebound_root(&mut res, &ctx.anchor.root);

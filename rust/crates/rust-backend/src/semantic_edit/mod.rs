@@ -506,6 +506,15 @@ impl RustWorkspaceBackend {
             " VERIFY: lsp-only, compile not checked (rust-analyzer warming; run verify(scope=\"changed\")).".to_string()
         };
 
+        let mut touched_packages: Vec<String> = Vec::new();
+        for rel in &rel_files {
+            if let Some(c) = self.find_owning_crate(rel).await {
+                if !touched_packages.contains(&c.name) {
+                    touched_packages.push(c.name);
+                }
+            }
+        }
+
         let mut data = json!({
             "mode": "applied",
             "undoId": undo_id,
@@ -517,6 +526,9 @@ impl RustWorkspaceBackend {
             "compileChecked": compile_checked,
             "verified": compile_checked,
         });
+        if !touched_packages.is_empty() {
+            data["touchedPackages"] = json!(touched_packages);
+        }
         if cargo_timed_out {
             data["cargoTimedOut"] = json!(true);
             data["verifyIncomplete"] = json!(true);

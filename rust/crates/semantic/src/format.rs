@@ -41,6 +41,7 @@ pub fn render_compact(tool: &str, res: &AgentResult) -> String {
             _ => render_fallback_json(data, &mut out),
         }
         append_degraded_notice(res.degraded, data, &mut out);
+        crate::bg_verify_hook::append_bg_verify_notice(data, &mut out);
     } else if let Some(artifact) = res.artifact.as_deref() {
         out.push_str(&format!("\nLOG: {artifact}"));
     }

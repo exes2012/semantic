@@ -1,3 +1,4 @@
+pub mod bg_verify_hook;
 pub mod changed_context;
 pub mod cli;
 pub mod client_budget;

@@ -218,7 +218,9 @@ pub async fn handle_tool_call_with_cache(
     let started = std::time::Instant::now();
     let telemetry_params = arguments.clone();
     let result = if let (Some(c), Some(ref req)) = (cache, &dedup_req) {
-        if let Some(hit) = c.try_hit(req) {
+        if let Some(mut hit) = c.try_hit(req) {
+            let effective_root = explicit_ws.as_deref().unwrap_or(&primary_root);
+            hub.attach_completed_bg_verify(effective_root, &mut hit);
             hit
         } else {
             let res = hub.dispatch_with_cache(name, arguments, cache).await;
