@@ -54,6 +54,10 @@ impl MoveFixture {
     fn assert_cargo_check_passes(&self, label: &str) {
         let out = Command::new("cargo")
             .args(["check", "--all-targets"])
+            .env(
+                "CARGO_TARGET_DIR",
+                std::env::temp_dir().join("semantic-fixture-shared-target"),
+            )
             .current_dir(&self.root)
             .output()
             .expect("cargo check must launch");

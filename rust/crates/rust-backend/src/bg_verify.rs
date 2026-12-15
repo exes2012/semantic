@@ -623,9 +623,20 @@ mod tests {
         )
         .unwrap();
 
+        let shared_target = std::env::temp_dir()
+            .join("semantic-fixture-shared-target")
+            .to_string_lossy()
+            .to_string();
         let mgr = BgVerifyManager::new();
         let g1 = mgr
-            .schedule(root.clone(), vec!["bg_fx".to_string()], "edit 'src/lib.rs'".to_string(), 10)
+            .schedule_with_opts(
+                root.clone(),
+                vec!["bg_fx".to_string()],
+                "edit 'src/lib.rs'".to_string(),
+                10,
+                Some(shared_target.clone()),
+                None,
+            )
             .expect("schedule g1");
         assert!(mgr.wait_until_ready(Duration::from_secs(30)).await);
         let rep = mgr.take_completed().expect("first take delivers report");
@@ -648,7 +659,14 @@ mod tests {
             .expect("schedule g2");
         std::fs::write(root.join("src/lib.rs"), "pub fn fixed() -> i32 { 42 }\n").unwrap();
         let g3 = mgr
-            .schedule(root.clone(), vec!["bg_fx".to_string()], "fixed".to_string(), 10)
+            .schedule_with_opts(
+                root.clone(),
+                vec!["bg_fx".to_string()],
+                "fixed".to_string(),
+                10,
+                Some(shared_target),
+                None,
+            )
             .expect("schedule g3");
         assert!(mgr.wait_until_ready(Duration::from_secs(30)).await);
         let rep3 = mgr.take_completed().expect("g3 report");
