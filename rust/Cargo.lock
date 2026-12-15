@@ -560,6 +560,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tree-sitter",
+ "tree-sitter-rust",
  "url",
  "walkdir",
  "windows-sys 0.59.0",

@@ -5,6 +5,7 @@ pub mod build_log;
 pub mod cargo;
 pub mod diag_enrich;
 pub mod diff;
+pub mod extract_module;
 pub mod job;
 pub mod lsp;
 pub mod module_ops;

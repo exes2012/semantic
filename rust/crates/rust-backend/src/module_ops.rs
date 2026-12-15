@@ -639,7 +639,7 @@ impl RustWorkspaceBackend {
         )])
     }
 
-    fn store_module_pending(&self, tx: PendingTransaction) -> String {
+    pub(crate) fn store_module_pending(&self, tx: PendingTransaction) -> String {
         let seq = self.inner.tx_counter.fetch_add(1, Ordering::Relaxed);
         let tx_id = format!("tx:{seq:04}");
         if let Ok(mut map) = self.inner.pending_transactions.lock() {

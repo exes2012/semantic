@@ -43,7 +43,7 @@ impl WorkspaceContext {
             .map(ToOwned::to_owned);
         if matches!(
             op.as_str(),
-            "rewrite_use_path" | "split_to_dir_mod" | "delete_file" | "move_file"
+            "rewrite_use_path" | "split_to_dir_mod" | "extract_module" | "delete_file" | "move_file"
         ) && target.is_none()
         {
             let rust_units: Vec<&WorkspaceUnit> =

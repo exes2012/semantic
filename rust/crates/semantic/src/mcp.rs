@@ -450,7 +450,7 @@ pub fn tool_schemas() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "operation": { "type": "string", "description": "edit (or apply_patch/add_member/create_file) | rename | change_signature | safe_delete | auto_import | code_action | split_to_dir_mod | delete_file | move_file | rewrite_use_path | commit | undo" },
+                    "operation": { "type": "string", "description": "edit (or apply_patch/add_member/create_file) | rename | change_signature | safe_delete | auto_import | code_action | split_to_dir_mod | extract_module | delete_file | move_file | rewrite_use_path | commit | undo" },
                     "target": { "type": "string", "description": "Symbol handle, type/member name, 'file::symbol', 'file:start-end', file path (existing or new with create=true), or transaction id (optional when arguments.edits provides per-edit targets)." },
                     "mode": { "type": "string", "description": "preview (default) | apply | commit" },
                     "workspace": ws_prop,
@@ -520,49 +520,59 @@ pub fn tool_schemas() -> Value {
 }
 
 fn refactor_arguments_schema() -> Value {
-    json!({
-        "type": "object",
-        "description": "Operation arguments: for edit: {code, position?: 'add_member'|'replace'|'insert_before'|'insert_after'|'create', oldText?, newText?, occurrence?, lineHint?, create?: false, overwrite?: false, namespace?, registerMod?: true, pubMod?: true, edits?: [{target?, position?, code?, oldText?, newText?, occurrence?, lineHint?, create?}], autoImport?: true, format?: false, verify?: true|'lsp'|'cargo'|false, verifyTimeoutSec?: 22}; for rename: {newName}; for move_file: {to, rewriteUseFrom?, rewriteUseTo?}; for delete_file: {force?: false}; for rewrite_use_path: {from, to, scope?}; for change_signature: {declaration}.",
-        "properties": {
-            "code": { "type": "string" },
-            "oldText": { "type": "string" },
-            "newText": { "type": "string" },
-            "position": { "type": "string" },
-            "create": { "type": "boolean" },
-            "overwrite": { "type": "boolean" },
-            "registerMod": { "type": "boolean" },
-            "pubMod": { "type": "boolean" },
-            "namespace": { "type": "string" },
-            "occurrence": { "description": "1-based match index or 'all' when oldText appears multiple times." },
-            "lineHint": { "type": "integer" },
-            "autoImport": { "type": "boolean" },
-            "format": { "type": "boolean" },
-            "verify": { "description": "false | 'lsp' (fast default in Rust) | 'cargo' | true (full compile check)." },
-            "verifyTimeoutSec": { "type": "integer" },
-            "newName": { "type": "string" },
-            "to": { "type": "string" },
-            "from": { "type": "string" },
-            "rewriteUseFrom": { "type": "string" },
-            "rewriteUseTo": { "type": "string" },
-            "force": { "type": "boolean" },
-            "declaration": { "type": "string" },
-            "edits": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "target": { "type": "string" },
-                        "position": { "type": "string" },
-                        "code": { "type": "string" },
-                        "oldText": { "type": "string" },
-                        "newText": { "type": "string" },
-                        "occurrence": {},
-                        "lineHint": { "type": "integer" },
-                        "create": { "type": "boolean" },
-                        "overwrite": { "type": "boolean" }
-                    }
+    let mut props = serde_json::Map::new();
+    for key in [
+        "code", "oldText", "newText", "position", "namespace", "newName", "to", "from",
+        "rewriteUseFrom", "rewriteUseTo", "declaration", "visibility",
+    ] {
+        props.insert(key.to_string(), json!({ "type": "string" }));
+    }
+    for key in [
+        "create", "overwrite", "registerMod", "pubMod", "autoImport", "format", "force",
+        "copyImports", "reExport",
+    ] {
+        props.insert(key.to_string(), json!({ "type": "boolean" }));
+    }
+    for key in ["lineHint", "verifyTimeoutSec"] {
+        props.insert(key.to_string(), json!({ "type": "integer" }));
+    }
+    for key in ["items", "ranges"] {
+        props.insert(
+            key.to_string(),
+            json!({ "type": "array", "items": { "type": "string" } }),
+        );
+    }
+    props.insert(
+        "occurrence".to_string(),
+        json!({ "description": "1-based match index or 'all' when oldText appears multiple times." }),
+    );
+    props.insert(
+        "verify".to_string(),
+        json!({ "description": "false | 'lsp' (fast default in Rust) | 'cargo' | true (full compile check)." }),
+    );
+    props.insert(
+        "edits".to_string(),
+        json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string" },
+                    "position": { "type": "string" },
+                    "code": { "type": "string" },
+                    "oldText": { "type": "string" },
+                    "newText": { "type": "string" },
+                    "occurrence": {},
+                    "lineHint": { "type": "integer" },
+                    "create": { "type": "boolean" },
+                    "overwrite": { "type": "boolean" }
                 }
             }
-        }
+        }),
+    );
+    json!({
+        "type": "object",
+        "description": "Operation arguments: for edit: {code, position?: 'add_member'|'replace'|'insert_before'|'insert_after'|'create', oldText?, newText?, occurrence?, lineHint?, create?: false, overwrite?: false, namespace?, registerMod?: true, pubMod?: true, edits?: [{target?, position?, code?, oldText?, newText?, occurrence?, lineHint?, create?}], autoImport?: true, format?: false, verify?: true|'lsp'|'cargo'|false, verifyTimeoutSec?: 22}; for extract_module: {to, items?: [..], ranges?: [..], visibility?: 'pub(super)'|'pub(crate)'|'pub'|'private', copyImports?: true, reExport?: true}; for rename: {newName}; for move_file: {to, rewriteUseFrom?, rewriteUseTo?}; for delete_file: {force?: false}; for rewrite_use_path: {from, to, scope?}; for change_signature: {declaration}.",
+        "properties": Value::Object(props)
     })
 }

@@ -59,6 +59,7 @@ impl RustWorkspaceBackend {
             "rename" => self.refactor_rename(target, params, &mode).await,
             "safe_delete" | "delete" => self.refactor_safe_delete(target, &mode).await,
             "split_to_dir_mod" => self.refactor_split_to_dir_mod(target, &mode).await,
+            "extract_module" => self.refactor_extract_module(target, params, &mode).await,
             "delete_file" => self.refactor_delete_file(target, params, &mode).await,
             "move_file" => self.refactor_move_file(target, params, &mode).await,
             "rewrite_use_path" => self.refactor_rewrite_use_path(target, params, &mode).await,
@@ -82,7 +83,7 @@ impl RustWorkspaceBackend {
                 self.undo_transaction(undo_id).await
             }
             other => AgentResult::error(format!(
-                "Unsupported Rust refactor operation '{other}'. Supported: edit, create_file, rename, safe_delete, auto_import, code_action, commit, undo."
+                "Unsupported Rust refactor operation '{other}'. Supported: edit, create_file, rename, safe_delete, split_to_dir_mod, extract_module, delete_file, move_file, rewrite_use_path, auto_import, code_action, commit, undo."
             )),
         }
     }
