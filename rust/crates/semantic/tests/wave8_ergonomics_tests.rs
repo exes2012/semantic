@@ -175,3 +175,57 @@ async fn wave8_batch_read_objects_mod_rs_hint_and_mcp_normalization() {
 
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn wave8_compact_read_exclude_tests_compact_line_numbers_and_one_line_outline() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"compact_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn compute_wide(\n    alpha: i32,\n    beta: i32,\n) -> i32 {\n    alpha + beta\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn test_hidden_in_prod_read() {\n        assert_eq!(compute_wide(1, 2), 3);\n    }\n}\n",
+    )
+    .unwrap();
+
+    let hub = Hub::discover(Some(root), None).unwrap();
+
+    // 1. Compact `{ln}:` numbering + `excludeTests: true` skips #[cfg(test)] mod tests.
+    let read_prod = hub
+        .dispatch(
+            "read",
+            json!({
+                "target": "src/lib.rs",
+                "view": "content",
+                "arguments": { "excludeTests": true }
+            }),
+        )
+        .await;
+    assert_eq!(read_prod.status, "ok");
+    let content = read_prod.data.as_ref().unwrap()["content"].as_str().unwrap();
+    assert!(content.contains("1:pub fn compute_wide("), "expected compact line prefix: {content}");
+    assert!(!content.contains("test_hidden_in_prod_read"), "cfg(test) body must be omitted: {content}");
+    assert!(content.contains("#[cfg(test)]"), "must show omission marker: {content}");
+
+    // 2. Outline with `excludeTests: true` omits test declarations and renders compact 1-line signature.
+    let outline_res = hub
+        .dispatch(
+            "read",
+            json!({
+                "target": "src/lib.rs",
+                "view": "outline",
+                "arguments": { "excludeTests": true }
+            }),
+        )
+        .await;
+    assert_eq!(outline_res.status, "ok");
+    let rendered = semantic::format::render_compact("read", &outline_res);
+    assert!(rendered.contains("pub fn compute_wide(alpha: i32, beta: i32) -> i32"), "rendered={rendered}");
+    assert!(!rendered.contains("test_hidden_in_prod_read"), "rendered={rendered}");
+
+    hub.shutdown().await;
+}

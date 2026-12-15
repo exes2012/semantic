@@ -1,6 +1,7 @@
 pub mod changed_context;
 pub mod cli;
 pub mod client_budget;
+pub mod compact_read;
 pub mod discovery;
 pub mod dotnet_client;
 pub mod fast_search;

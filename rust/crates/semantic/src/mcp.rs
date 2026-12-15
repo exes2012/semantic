@@ -412,7 +412,7 @@ pub fn tool_schemas() -> Value {
                     "dedup": { "type": "boolean", "description": "Enable/disable session read dedup for this call (defaults to true; set false or SEMANTIC_SESSION_DEDUP=0 to disable)." },
                     "force": { "type": "boolean", "description": "Bypass session read dedup cache and re-read full content." },
                     "format": fmt_prop,
-                    "arguments": { "type": "object", "description": "Optional view-specific arguments ({severity, code, depth, to, include, contextLines, maxLines, query} — `query` filters stored build logs)." }
+                    "arguments": { "type": "object", "description": "Optional view-specific arguments ({severity, code, depth, to, include, contextLines, maxLines, excludeTests, query} — `query` filters stored build logs; `excludeTests: true` skips Rust #[cfg(test)] blocks)." }
                 }
             }
         },
@@ -507,12 +507,12 @@ pub fn tool_schemas() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "description": "check | typecheck | build | rebuild | restore | lint | test | clippy | build_test | clippy_test | check_test" },
+                    "action": { "type": "string", "description": "check | typecheck | build | rebuild | restore | lint | test | clippy | build_test | clippy_test | check_test | fmt | fmt_check" },
                     "target": { "type": "string", "description": "Optional project, crate, unit alias, or test filter target." },
                     "configuration": { "type": "string", "description": "Build configuration (Debug/Release)." },
                     "workspace": ws_prop,
                     "format": fmt_prop,
-                    "arguments": { "type": "object", "description": "Optional build arguments: {filter?, filters?: [..], testTarget? (--test <name>), bin? (--bin <name>), doc?, testArgs?: [..] (args after --), targetTriple? (--target <triple>), exclude?: [..] (--exclude), noFailFast?, env?: {K: V}, noRestore?, noBuild?, allTargets?, denyWarnings?, lintProfile?: 'standard'|'strict', strict?: bool, lib?, timeoutSec?: int (5-1800, default 300)}." }
+                    "arguments": { "type": "object", "description": "Optional build arguments: {filter?, filters?: [..], packages?: [..] (multiple -p crates), features?: [..], allFeatures?, noDefaultFeatures?, targetDir? (--target-dir), noRun? (--no-run for test), testTarget? (--test <name>), bin? (--bin <name>), doc?, testArgs?: [..] (args after --), targetTriple? (--target <triple>), exclude?: [..] (--exclude), noFailFast?, env?: {K: V}, noRestore?, noBuild?, allTargets?, denyWarnings?, lintProfile?: 'standard'|'strict', strict?: bool, lib?, timeoutSec?: int (5-1800, default 300)}." }
                 }
             }
         }

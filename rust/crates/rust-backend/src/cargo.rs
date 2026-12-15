@@ -219,6 +219,12 @@ fn parse_cargo_toml_package(path: &Path) -> Option<(String, Option<String>, Opti
 pub struct CargoRunOptions<'a> {
     pub action: &'a str,
     pub crate_info: Option<&'a RustCrateInfo>,
+    pub packages: &'a [String],
+    pub features: &'a [String],
+    pub all_features: bool,
+    pub no_default_features: bool,
+    pub target_dir: Option<&'a str>,
+    pub no_run: bool,
     pub test_filter: Option<&'a str>,
     pub test_target: Option<&'a str>,
     pub bin_target: Option<&'a str>,
@@ -243,13 +249,46 @@ pub struct CargoRunOptions<'a> {
 
 /// Builds the exact `cargo` CLI arguments for `opts` (extracted for deterministic unit tests).
 pub fn build_cargo_args(opts: &CargoRunOptions<'_>) -> Vec<String> {
+    if matches!(opts.action, "fmt" | "fmt_check") {
+        let mut args = vec!["fmt".to_string()];
+        if opts.crate_info.is_none() && opts.packages.is_empty() {
+            args.push("--all".to_string());
+        } else {
+            if let Some(c) = opts.crate_info {
+                args.push("-p".to_string());
+                args.push(c.name.clone());
+            }
+            for pkg in opts.packages {
+                let p = pkg.trim();
+                if !p.is_empty() && opts.crate_info.is_none_or(|c| c.name != p) {
+                    args.push("-p".to_string());
+                    args.push(p.to_string());
+                }
+            }
+        }
+        if opts.action == "fmt_check" {
+            args.push("--".to_string());
+            args.push("--check".to_string());
+        }
+        return args;
+    }
+
     let mut args: Vec<String> = vec![opts.action.to_string()];
     if let Some(c) = opts.crate_info {
         args.push("-p".to_string());
         args.push(c.name.clone());
     }
+    for pkg in opts.packages {
+        let p = pkg.trim();
+        if !p.is_empty() && opts.crate_info.is_none_or(|c| c.name != p) {
+            args.push("-p".to_string());
+            args.push(p.to_string());
+        }
+    }
+    let has_packages = opts.crate_info.is_some()
+        || opts.packages.iter().any(|p| !p.trim().is_empty());
     let has_excludes = opts.exclude.iter().any(|ex| !ex.trim().is_empty());
-    if has_excludes && opts.crate_info.is_none() {
+    if has_excludes && !has_packages {
         // Cargo rejects `--exclude` unless `--workspace` is explicitly passed.
         args.push("--workspace".to_string());
     }
@@ -260,11 +299,35 @@ pub fn build_cargo_args(opts: &CargoRunOptions<'_>) -> Vec<String> {
             args.push(trimmed.to_string());
         }
     }
+    if opts.all_features {
+        args.push("--all-features".to_string());
+    }
+    if opts.no_default_features {
+        args.push("--no-default-features".to_string());
+    }
+    let clean_features: Vec<&str> = opts
+        .features
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !clean_features.is_empty() {
+        args.push("--features".to_string());
+        args.push(clean_features.join(","));
+    }
+    if let Some(tdir) = opts.target_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--target-dir".to_string());
+        args.push(tdir.to_string());
+    }
     if let Some(triple) = opts.target_triple.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--target".to_string());
         args.push(triple.to_string());
     }
     if opts.action == "test" {
+        if opts.no_run {
+            args.push("--no-run".to_string());
+        }
         if opts.no_fail_fast {
             args.push("--no-fail-fast".to_string());
         }
@@ -348,6 +411,12 @@ pub async fn run_cargo(workspace_root: &Path, opts: CargoRunOptions<'_>) -> Agen
     let CargoRunOptions {
         action,
         crate_info,
+        packages: _,
+        features: _,
+        all_features: _,
+        no_default_features: _,
+        target_dir: _,
+        no_run: _,
         test_filter,
         test_target,
         bin_target,
@@ -433,6 +502,34 @@ pub async fn run_cargo(workspace_root: &Path, opts: CargoRunOptions<'_>) -> Agen
     if action == "test" && !extra_filters.is_empty() {
         scope_label.push_str(" -- ");
         scope_label.push_str(&extra_filters.join(" "));
+    }
+
+    if matches!(action, "fmt" | "fmt_check") {
+        let combined = if stdout.trim().is_empty() {
+            stderr.trim().to_string()
+        } else if stderr.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            format!("{}\n{}", stdout.trim(), stderr.trim())
+        };
+        let status = if exit_code == 0 { "ok" } else { "error" };
+        let summary = format!(
+            "cargo {action}{scope_label} finished in {duration_seconds:.1}s (exit {exit_code})."
+        );
+        return AgentResult {
+            status: status.to_string(),
+            summary,
+            data: Some(json!({
+                "action": action,
+                "exitCode": exit_code,
+                "durationSeconds": duration_seconds,
+                "output": combined.chars().take(4_000).collect::<String>(),
+            })),
+            version: None,
+            artifact: None,
+            next: None,
+            degraded: false,
+        };
     }
 
     if action == "test" {
@@ -995,6 +1092,12 @@ mod tests {
         CargoRunOptions {
             action,
             crate_info: None,
+            packages: &[],
+            features: &[],
+            all_features: false,
+            no_default_features: false,
+            target_dir: None,
+            no_run: false,
             test_filter: None,
             test_target: None,
             bin_target: None,
@@ -1016,6 +1119,52 @@ mod tests {
             lib_only: false,
             timeout_secs: None,
         }
+    }
+
+    #[test]
+    fn build_cargo_args_supports_features_packages_target_dir_no_run_and_fmt() {
+        let pkgs = vec!["rdaw-nki".to_string(), "rdaw-ksp".to_string()];
+        let feats = vec!["rdaw-ai/mcp".to_string(), "simd".to_string()];
+        let mut opts = base_opts("clippy");
+        opts.packages = &pkgs;
+        opts.features = &feats;
+        opts.target_dir = Some("target-main");
+        opts.all_targets = true;
+        opts.deny_warnings = true;
+        assert_eq!(
+            build_cargo_args(&opts),
+            vec![
+                "clippy",
+                "-p",
+                "rdaw-nki",
+                "-p",
+                "rdaw-ksp",
+                "--features",
+                "rdaw-ai/mcp,simd",
+                "--target-dir",
+                "target-main",
+                "--all-targets",
+                "--message-format=json",
+                "--",
+                "-D",
+                "warnings",
+            ]
+        );
+
+        let mut test_nr = base_opts("test");
+        test_nr.all_features = true;
+        test_nr.no_default_features = true;
+        test_nr.no_run = true;
+        assert_eq!(
+            build_cargo_args(&test_nr),
+            vec!["test", "--all-features", "--no-default-features", "--no-run"]
+        );
+
+        let fmt_chk = base_opts("fmt_check");
+        assert_eq!(
+            build_cargo_args(&fmt_chk),
+            vec!["fmt", "--all", "--", "--check"]
+        );
     }
 
     #[test]

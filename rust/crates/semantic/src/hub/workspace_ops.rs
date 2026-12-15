@@ -503,7 +503,7 @@ impl WorkspaceContext {
                 "refactor": ["edit", "rename", "change_signature", "safe_delete", "split_to_dir_mod", "delete_file", "move_file", "rewrite_use_path", "auto_import", "code_action", "commit", "undo"],
                 "cleanup": ["auto_import", "format", "code-actions", "safe"],
                 "verify": ["syntax", "semantic", "analyzers", "cargo", "ngc", "tsc"],
-                "build": ["check", "typecheck", "build", "rebuild", "restore", "lint", "test", "clippy", "build_test", "clippy_test", "check_test"],
+                "build": ["check", "typecheck", "build", "rebuild", "restore", "lint", "test", "clippy", "build_test", "clippy_test", "check_test", "fmt", "fmt_check"],
             }),
         )
     }

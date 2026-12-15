@@ -14,6 +14,7 @@ pub mod reads;
 pub mod refactor;
 pub mod semantic_edit;
 pub mod syntax;
+pub mod syntax_search;
 pub mod uri;
 
 pub use backend::RustWorkspaceBackend;

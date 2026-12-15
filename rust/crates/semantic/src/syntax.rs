@@ -151,6 +151,18 @@ pub fn read_file_range(
     end_line: Option<usize>,
     budget: Option<usize>,
 ) -> AgentResult {
+    read_file_range_opts(path, anchor_root, start_line, end_line, budget, false)
+}
+
+/// Reads an explicit line range directly from disk, optionally omitting Rust `#[cfg(test)]` blocks.
+pub fn read_file_range_opts(
+    path: &Path,
+    anchor_root: &Path,
+    start_line: usize,
+    end_line: Option<usize>,
+    budget: Option<usize>,
+    exclude_tests: bool,
+) -> AgentResult {
     let effective_budget =
         budget.or_else(|| Some(crate::client_budget::current_budget().inline_read));
     let text = match read_text_file_safe(path, anchor_root) {
@@ -175,6 +187,16 @@ pub fn read_file_range(
         );
     }
 
+    let skip_ranges = if exclude_tests
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+    {
+        crate::compact_read::rust_cfg_test_line_ranges(&text)
+    } else {
+        Vec::new()
+    };
+
     let start = start_line.clamp(1, total_lines);
     let end = end_line
         .unwrap_or_else(|| (start + 59).min(total_lines))
@@ -183,9 +205,26 @@ pub fn read_file_range(
     let mut content = String::new();
     let mut actual_end = end;
     let mut truncated = false;
-    for (idx, line) in lines[start - 1..end].iter().enumerate() {
-        let ln = start + idx;
-        let formatted = format!("{ln:>4} | {line}\n");
+    let mut omitted_test_lines = 0usize;
+    let mut ln = start;
+    while ln <= end {
+        if let Some((rs, re)) = crate::compact_read::line_in_ranges(ln, &skip_ranges) {
+            let block_end = re.min(end);
+            omitted_test_lines += block_end.saturating_sub(ln) + 1;
+            let marker = format!("// ... [#[cfg(test)] L{rs}-{re} omitted]\n");
+            if let Some(max_chars) = effective_budget {
+                if max_chars > 0 && !content.is_empty() && content.len() + marker.len() > max_chars {
+                    actual_end = ln.saturating_sub(1);
+                    truncated = true;
+                    break;
+                }
+            }
+            content.push_str(&marker);
+            ln = block_end + 1;
+            continue;
+        }
+        let line = lines[ln - 1];
+        let formatted = format!("{ln}:{line}\n");
         if let Some(max_chars) = effective_budget {
             if max_chars > 0 && !content.is_empty() && content.len() + formatted.len() > max_chars {
                 actual_end = ln.saturating_sub(1);
@@ -194,6 +233,7 @@ pub fn read_file_range(
             }
         }
         content.push_str(&formatted);
+        ln += 1;
     }
     if content.ends_with('\n') {
         content.pop();
@@ -208,6 +248,9 @@ pub fn read_file_range(
         "content": content,
         "truncated": truncated
     });
+    if omitted_test_lines > 0 {
+        data["omittedTestLines"] = json!(omitted_test_lines);
+    }
     if truncated && actual_end < end {
         data["nextStartLine"] = json!(actual_end + 1);
     }
@@ -226,10 +269,21 @@ pub fn read_file_content(
     limit: Option<usize>,
     budget: Option<usize>,
 ) -> AgentResult {
+    read_file_content_opts(path, anchor_root, offset, limit, budget, false)
+}
+
+pub fn read_file_content_opts(
+    path: &Path,
+    anchor_root: &Path,
+    offset: usize,
+    limit: Option<usize>,
+    budget: Option<usize>,
+    exclude_tests: bool,
+) -> AgentResult {
     let max_lines = limit.unwrap_or(500).clamp(1, 5000);
     let start = offset + 1;
     let end = start + max_lines - 1;
-    read_file_range(path, anchor_root, start, Some(end), budget)
+    read_file_range_opts(path, anchor_root, start, Some(end), budget, exclude_tests)
 }
 
 /// Extracts tree-sitter declarations for Rust, C#, TypeScript/JS, or Angular HTML files.
@@ -285,15 +339,31 @@ pub fn syntax_outline(
     offset: usize,
     limit: Option<usize>,
 ) -> AgentResult {
+    syntax_outline_opts(path, anchor_root, offset, limit, false)
+}
+
+pub fn syntax_outline_opts(
+    path: &Path,
+    anchor_root: &Path,
+    offset: usize,
+    limit: Option<usize>,
+    exclude_tests: bool,
+) -> AgentResult {
     let text = match read_text_file_safe(path, anchor_root) {
         Ok(t) => t,
         Err(msg) => return AgentResult::error(msg),
     };
     let rel = relative_forward(anchor_root, path);
     let total_lines = text.lines().count();
-    let Some((lang_name, entries)) = extract_file_declarations(path, &text) else {
-        return read_file_content(path, anchor_root, offset, limit.or(Some(200)), None);
+    let Some((lang_name, mut entries)) = extract_file_declarations(path, &text) else {
+        return read_file_content_opts(path, anchor_root, offset, limit.or(Some(200)), None, exclude_tests);
     };
+    if exclude_tests && lang_name == "rust" {
+        let skip_ranges = crate::compact_read::rust_cfg_test_line_ranges(&text);
+        if !skip_ranges.is_empty() {
+            entries.retain(|e| crate::compact_read::line_in_ranges(e.line, &skip_ranges).is_none());
+        }
+    }
 
     let total = entries.len();
     let prod_lines = if lang_name == "rust" {

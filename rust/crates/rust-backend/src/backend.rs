@@ -814,12 +814,7 @@ impl RustWorkspaceBackend {
         path_filter: Option<&str>,
         project_filter: Option<&str>,
     ) -> Vec<Value> {
-        let needle = if query == "*" {
-            ""
-        } else {
-            strip_rust_qualifier(query)
-        };
-        let needle_lower = needle.to_ascii_lowercase();
+        let matcher = crate::syntax_search::SyntaxQueryMatcher::parse(query);
         let search_root = self.resolve_search_root(path_filter, project_filter).await;
         let crates = self.get_crates().await;
 
@@ -832,17 +827,14 @@ impl RustWorkspaceBackend {
             let crate_name = find_crate_in_list(&crates, &file).map(|c| c.name.as_str());
 
             for decl in parse_declarations(&content) {
-                if decl.kind == "impl" {
+                if decl.kind == "impl" && !matcher.include_impls() {
                     continue;
                 }
                 let display_name = match &decl.container {
                     Some(c) => format!("{c}::{}", decl.name),
                     None => decl.name.clone(),
                 };
-                if !needle_lower.is_empty()
-                    && !decl.name.to_ascii_lowercase().contains(&needle_lower)
-                    && !display_name.to_ascii_lowercase().contains(&needle_lower)
-                {
+                if !matcher.matches_decl(&decl, &display_name) {
                     continue;
                 }
                 let mut item = json!({
@@ -941,6 +933,13 @@ impl RustWorkspaceBackend {
                     if !kinds.contains(&kind) {
                         return false;
                     }
+                }
+                if query.contains('|') || query.trim().to_ascii_lowercase().starts_with("impl ") {
+                    let matcher = crate::syntax_search::SyntaxQueryMatcher::parse(query);
+                    let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                    let short = item.get("shortName").and_then(Value::as_str).unwrap_or("");
+                    let sig = item.get("signature").and_then(Value::as_str).unwrap_or("");
+                    return matcher.matches_ranked_item(name, short, sig);
                 }
                 matches_qualified_query(item, query)
             })

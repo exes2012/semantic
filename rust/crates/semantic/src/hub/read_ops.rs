@@ -14,7 +14,8 @@ use crate::routing::{
 };
 use crate::session_cache::SessionWorkingSet;
 use crate::syntax::{
-    missing_file_error, read_file_content, read_file_range, syntax_outline, syntax_skeleton,
+    missing_file_error, read_file_content_opts, read_file_range_opts, syntax_outline_opts,
+    syntax_skeleton,
 };
 use crate::types::{is_path_within, AgentResult, AgentResultExt, WorkspaceUnit};
 
@@ -39,6 +40,7 @@ impl WorkspaceContext {
         let budget = params.get("budget").and_then(Value::as_u64).map(|v| v as usize);
         let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let limit = params.get("limit").and_then(Value::as_u64).map(|v| v as usize);
+        let exclude_tests = crate::compact_read::parse_exclude_tests_flag(params);
 
         let explicit_range = match parse_read_explicit_range(params, &self.units, raw_target, &raw_view) {
             Ok(r) => r,
@@ -69,7 +71,14 @@ impl WorkspaceContext {
             if !path.is_file() {
                 return Some(missing_file_error(&path, &self.anchor.root, raw_target));
             }
-            return Some(read_file_range(&path, &self.anchor.root, start, end, budget));
+            return Some(read_file_range_opts(
+                &path,
+                &self.anchor.root,
+                start,
+                end,
+                budget,
+                exclude_tests,
+            ));
         }
 
         if matches!(raw_view.as_str(), "content" | "raw") {
@@ -80,7 +89,14 @@ impl WorkspaceContext {
             if !path.is_file() {
                 return Some(missing_file_error(&path, &self.anchor.root, raw_target));
             }
-            return Some(read_file_content(&path, &self.anchor.root, offset, limit, budget));
+            return Some(read_file_content_opts(
+                &path,
+                &self.anchor.root,
+                offset,
+                limit,
+                budget,
+                exclude_tests,
+            ));
         }
 
         if raw_view == "skeleton" {
@@ -114,11 +130,17 @@ impl WorkspaceContext {
                     if let RouteDecision::Unit(unit) = route {
                         let backend_matches_ext =
                             (unit.kind.is_rust() && ext == "rs") || (unit.kind.is_dotnet() && ext == "cs");
-                        if backend_matches_ext && self.is_unit_warm_fast(unit) {
+                        if backend_matches_ext && self.is_unit_warm_fast(unit) && !exclude_tests {
                             return None;
                         }
                     }
-                    return Some(syntax_outline(path, &self.anchor.root, offset, limit));
+                    return Some(syntax_outline_opts(
+                        path,
+                        &self.anchor.root,
+                        offset,
+                        limit,
+                        exclude_tests,
+                    ));
                 }
             }
         }
@@ -293,6 +315,7 @@ impl WorkspaceContext {
         let budget = params.get("budget").and_then(Value::as_u64).map(|v| v as usize);
         let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let limit = params.get("limit").and_then(Value::as_u64).map(|v| v as usize);
+        let exclude_tests = crate::compact_read::parse_exclude_tests_flag(&params);
 
         let explicit_range = match parse_read_explicit_range(&params, &self.units, &raw_target, &raw_view) {
             Ok(r) => r,
@@ -322,7 +345,7 @@ impl WorkspaceContext {
             if !path.is_file() {
                 return missing_file_error(&path, &self.anchor.root, &raw_target);
             }
-            return read_file_range(&path, &self.anchor.root, start, end, budget);
+            return read_file_range_opts(&path, &self.anchor.root, start, end, budget, exclude_tests);
         }
 
         if matches!(raw_view.as_str(), "content" | "raw") {
@@ -332,13 +355,27 @@ impl WorkspaceContext {
             if !path.is_file() {
                 return missing_file_error(&path, &self.anchor.root, &raw_target);
             }
-            return read_file_content(&path, &self.anchor.root, offset, limit, budget);
+            return read_file_content_opts(
+                &path,
+                &self.anchor.root,
+                offset,
+                limit,
+                budget,
+                exclude_tests,
+            );
         }
 
         if raw_view == "body" && target_line_spec.is_none() {
             if let Some(ref path) = resolved_path {
                 if path.is_file() {
-                    return read_file_content(path, &self.anchor.root, offset, limit, budget);
+                    return read_file_content_opts(
+                        path,
+                        &self.anchor.root,
+                        offset,
+                        limit,
+                        budget,
+                        exclude_tests,
+                    );
                 }
                 if looks_like_file_path(&unaliased_target) {
                     return missing_file_error(path, &self.anchor.root, &raw_target);
@@ -371,7 +408,14 @@ impl WorkspaceContext {
                             if meta.len() <= 4_096 {
                                 if let Ok(txt) = read_cached_text_file(path, &self.anchor.root) {
                                     if txt.lines().count() <= 90 {
-                                        return read_file_content(path, &self.anchor.root, offset, limit, budget);
+                                        return read_file_content_opts(
+                                            path,
+                                            &self.anchor.root,
+                                            offset,
+                                            limit,
+                                            budget,
+                                            exclude_tests,
+                                        );
                                     }
                                 }
                             }
@@ -393,6 +437,7 @@ impl WorkspaceContext {
                             || (unit.kind.is_frontend()
                                 && matches!(ext.as_str(), "ts" | "tsx" | "mts" | "cts" | "html"));
                         if backend_matches_ext
+                            && !exclude_tests
                             && (unit.kind.is_frontend() || self.is_unit_warm(unit).await)
                         {
                             let mut fwd = params.clone();
@@ -405,7 +450,7 @@ impl WorkspaceContext {
                             }
                         }
                     }
-                    return syntax_outline(path, &self.anchor.root, offset, limit);
+                    return syntax_outline_opts(path, &self.anchor.root, offset, limit, exclude_tests);
                 }
             }
         }

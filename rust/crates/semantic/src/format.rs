@@ -443,11 +443,12 @@ fn render_outline_entries(entries: &[Value], out: &mut String) {
             && !handle.contains("::rs:")
             && !handle.contains("::ts:");
         let kind = d.get("kind").and_then(Value::as_str).unwrap_or("");
-        let sig = d
+        let sig_raw = d
             .get("signature")
             .or_else(|| d.get("name"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        let sig = crate::compact_read::collapse_signature_one_line(sig_raw, 160);
         out.push_str(&format!("\nL{lines}"));
         if show_handle {
             out.push_str(&format!(" [{handle}]"));
@@ -456,7 +457,7 @@ fn render_outline_entries(entries: &[Value], out: &mut String) {
             out.push_str(&format!(" {kind} |"));
         }
         out.push(' ');
-        out.push_str(sig);
+        out.push_str(&sig);
         if let Some(members) = d.get("members").and_then(Value::as_array) {
             let mstrs: Vec<&str> = members.iter().filter_map(Value::as_str).take(15).collect();
             if !mstrs.is_empty() {

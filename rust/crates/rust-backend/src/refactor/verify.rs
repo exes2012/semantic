@@ -60,6 +60,12 @@ impl RustWorkspaceBackend {
                 CargoRunOptions {
                     action: "check",
                     crate_info: owning_crate.as_ref(),
+                    packages: &[],
+                    features: &[],
+                    all_features: false,
+                    no_default_features: false,
+                    target_dir: None,
+                    no_run: false,
                     test_filter: None,
                     test_target: None,
                     bin_target: None,

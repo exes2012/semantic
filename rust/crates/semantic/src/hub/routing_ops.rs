@@ -306,7 +306,7 @@ impl WorkspaceContext {
         // 2. Ecosystem-specific action names.
         if matches!(
             action,
-            Some("check" | "clippy" | "clippy_test" | "clippy+test" | "check_test")
+            Some("check" | "clippy" | "clippy_test" | "clippy+test" | "check_test" | "fmt" | "fmt_check")
         ) && rust_units.len() == 1
         {
             return Some(rust_units[0]);

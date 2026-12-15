@@ -19,9 +19,14 @@ impl RustWorkspaceBackend {
             action.as_str(),
             "clippy_test" | "clippy+test" | "check_test" | "verify"
         );
-        if !is_combo && !matches!(action.as_str(), "check" | "build" | "test" | "clippy") {
+        if !is_combo
+            && !matches!(
+                action.as_str(),
+                "check" | "build" | "test" | "clippy" | "fmt" | "fmt_check"
+            )
+        {
             return AgentResult::error(format!(
-                "Unsupported Rust build action '{action}'. Supported: check, build, test, clippy, clippy_test."
+                "Unsupported Rust build action '{action}'. Supported: check, build, test, clippy, clippy_test, check_test, fmt, fmt_check."
             ));
         }
 
@@ -30,6 +35,15 @@ impl RustWorkspaceBackend {
             Some(t) => self.find_owning_crate(t).await,
             None => None,
         };
+        let packages = parse_build_str_list(params, &["packages", "crates"]);
+        let features = parse_build_str_list(params, &["features"]);
+        let all_features = parse_build_bool(params, "allFeatures", false);
+        let no_default_features = parse_build_bool(params, "noDefaultFeatures", false);
+        let target_dir = get_arg_str(params, "targetDir")
+            .or_else(|| get_arg_str(params, "target_dir"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let no_run = parse_build_bool(params, "noRun", false);
         let test_target = get_arg_str(params, "testTarget")
             .or_else(|| get_arg_str(params, "integrationTest"))
             .map(str::trim)
@@ -91,6 +105,12 @@ impl RustWorkspaceBackend {
                 CargoRunOptions {
                     action: lint_action,
                     crate_info: owning_crate.as_ref(),
+                    packages: &packages,
+                    features: &features,
+                    all_features,
+                    no_default_features,
+                    target_dir,
+                    no_run: false,
                     test_filter: None,
                     test_target: None,
                     bin_target: None,
@@ -129,6 +149,12 @@ impl RustWorkspaceBackend {
                 CargoRunOptions {
                     action: "test",
                     crate_info: owning_crate.as_ref(),
+                    packages: &packages,
+                    features: &features,
+                    all_features,
+                    no_default_features,
+                    target_dir,
+                    no_run,
                     test_filter,
                     test_target,
                     bin_target,
@@ -176,6 +202,12 @@ impl RustWorkspaceBackend {
             CargoRunOptions {
                 action: &action,
                 crate_info: owning_crate.as_ref(),
+                packages: &packages,
+                features: &features,
+                all_features,
+                no_default_features,
+                target_dir,
+                no_run,
                 test_filter,
                 test_target,
                 bin_target,
