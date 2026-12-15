@@ -100,10 +100,12 @@ try {
 
     # Install Rust semantic.exe directly into %LOCALAPPDATA%\semantic\bin\.
     # On Windows, a running .exe cannot be overwritten in-place, but can be renamed out of the way.
+    # Always stage via rename when the target exists (a session or daemon may have launched during build).
     $exe = Join-Path $root 'semantic.exe'
-    if ($hubRunning -and (Test-Path $exe)) {
+    if (Test-Path $exe) {
         $backup = Join-Path $root ("semantic.exe.old." + [guid]::NewGuid().ToString('N').Substring(0, 8))
         Move-Item -Path $exe -Destination $backup -Force
+        Remove-Item -Force $backup -ErrorAction SilentlyContinue
     }
     Copy-Item -Path $rustExe -Destination $exe -Force
 }
