@@ -10,7 +10,6 @@ use crate::types::AgentResult;
 
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 const SLOW_CALL_THRESHOLD_MS: u64 = 5_000;
-const NEAR_SPILL_THRESHOLD_CHARS: usize = 9_500;
 
 /// Resolves the telemetry directory (`SEMANTIC_TELEMETRY_DIR` override for tests,
 /// otherwise `%LOCALAPPDATA%/semantic/telemetry` on Windows or `$HOME/.local/share/semantic/telemetry`).
@@ -76,6 +75,8 @@ fn append_jsonl(path: &Path, entry: &Value) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let lock_path = path.with_extension("lock");
+    let _lock = acquire_telemetry_lock(&lock_path);
     if let Ok(meta) = fs::metadata(path) {
         if meta.len() >= MAX_LOG_BYTES {
             let rotated = path.with_extension("1.jsonl");
@@ -86,7 +87,46 @@ fn append_jsonl(path: &Path, entry: &Value) -> std::io::Result<()> {
     let mut line = serde_json::to_string(entry).unwrap_or_else(|_| "{}".to_string());
     line.push('\n');
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(line.as_bytes())
+    file.write_all(line.as_bytes())?;
+    file.flush()
+}
+
+struct TelemetryLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for TelemetryLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_telemetry_lock(lock_path: &Path) -> Option<TelemetryLockGuard> {
+    for _ in 0..15 {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock_path)
+        {
+            Ok(_) => {
+                return Some(TelemetryLockGuard {
+                    path: lock_path.to_path_buf(),
+                });
+            }
+            Err(_) => {
+                if let Ok(meta) = fs::metadata(lock_path) {
+                    if let Ok(modified) = meta.modified() {
+                        if modified.elapsed().map(|d| d.as_secs() >= 10).unwrap_or(false) {
+                            let _ = fs::remove_file(lock_path);
+                            continue;
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+    None
 }
 
 fn is_result_truncated(res: &AgentResult) -> bool {
@@ -178,7 +218,7 @@ pub fn record_call_anomaly(
     if duration_ms >= SLOW_CALL_THRESHOLD_MS {
         reasons.push("slow");
     }
-    if output_chars >= NEAR_SPILL_THRESHOLD_CHARS {
+    if output_chars >= crate::client_budget::current_budget().near_spill {
         reasons.push("near_spill");
     }
     if is_result_truncated(res) {
@@ -260,7 +300,7 @@ fn record_call_anomaly_in_dir(
     if duration_ms >= SLOW_CALL_THRESHOLD_MS {
         reasons.push("slow");
     }
-    if output_chars >= NEAR_SPILL_THRESHOLD_CHARS {
+    if output_chars >= crate::client_budget::current_budget().near_spill {
         reasons.push("near_spill");
     }
     if is_result_truncated(res) {

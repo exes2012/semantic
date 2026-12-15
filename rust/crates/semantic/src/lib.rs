@@ -1,5 +1,6 @@
 pub mod changed_context;
 pub mod cli;
+pub mod client_budget;
 pub mod discovery;
 pub mod dotnet_client;
 pub mod fast_search;
@@ -8,6 +9,7 @@ pub mod format;
 pub mod hub;
 pub mod intent_context;
 pub mod mcp;
+pub mod normalize;
 pub mod routing;
 pub mod rust_bridge;
 pub mod rust_daemon;

@@ -660,7 +660,8 @@ pub fn is_strict_test_path(rel: &str) -> bool {
         return true;
     }
     let file_name = segments.last().copied().unwrap_or("");
-    file_name.ends_with("_test.rs")
+    matches!(file_name, "tests.rs" | "test.rs")
+        || file_name.ends_with("_test.rs")
         || file_name.ends_with("_tests.rs")
         || file_name.ends_with("tests.cs")
         || file_name.ends_with("test.cs")

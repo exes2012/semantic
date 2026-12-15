@@ -30,7 +30,6 @@ use crate::routing::split_known_alias;
 use crate::syntax::{extract_file_declarations, OutlineEntry};
 use crate::types::{relative_forward, AgentResult, AgentResultExt, WorkspaceUnit};
 
-const DEFAULT_INTENT_BUDGET: usize = 8_500;
 const MAX_CORPUS_FILES: usize = 8_000;
 const MAX_FILE_SCAN_BYTES: u64 = 512 * 1024;
 const TOP_CANDIDATE_FILES: usize = 24;
@@ -112,7 +111,7 @@ pub async fn build_intent_context(ctx: &Arc<WorkspaceContext>, params: &Value) -
         .get("budget")
         .and_then(Value::as_u64)
         .map(|v| (v as usize).clamp(1_500, 32_000))
-        .unwrap_or(DEFAULT_INTENT_BUDGET);
+        .unwrap_or_else(|| crate::client_budget::current_budget().inline_read);
     let scope = params
         .get("scope")
         .and_then(Value::as_str)

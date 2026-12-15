@@ -75,6 +75,33 @@ impl Hub {
                 ctx.handle_workspace_tree(target.as_deref(), depth)
             }
             "capabilities" => WorkspaceContext::handle_workspace_capabilities(),
+            "reload" => {
+                let (reloaded, evicted, rediscovered) = self.reload_context_for_root(&ctx.anchor.root);
+                for old in evicted {
+                    tokio::spawn(async move {
+                        old.shutdown().await;
+                    });
+                }
+                if reloaded.units.is_empty() {
+                    return AgentResult::error(
+                        "No workspace units discovered after reload. Pass --dir or --sln pointing to a Cargo.toml or .sln.",
+                    );
+                }
+                if rediscovered {
+                    let res = self.build_solutions_result(&reloaded);
+                    return AgentResult::ok(
+                        format!(
+                            "Reloaded workspace '{}' ({} unit(s) discovered).",
+                            reloaded.anchor.root.display(),
+                            reloaded.units.len()
+                        ),
+                        res.data.unwrap_or_else(|| json!({})),
+                    );
+                }
+                reloaded
+                    .forward_single_tool("workspace", params, target.as_deref())
+                    .await
+            }
             "feedback" | "report_friction" => record_agent_feedback(&params, &ctx.anchor.root),
             "telemetry" | "friction" => handle_telemetry_report(&params),
             "shutdown" => self.handle_workspace_shutdown(target.as_deref()).await,
@@ -188,6 +215,7 @@ impl Hub {
             anchor_obj["gitCommonRoot"] = json!(common.to_string_lossy());
         }
 
+        let budget = crate::client_budget::current_budget();
         let mut res = AgentResult::ok(
             format!(
                 "Hub workspace at {}:{} with {} unit(s).",
@@ -203,6 +231,12 @@ impl Hub {
                 "units": unit_summaries,
                 "worktreesCount": worktrees.len(),
                 "loadedContexts": loaded_contexts,
+                "clientBudget": {
+                    "profile": budget.profile,
+                    "client": budget.client_name,
+                    "inlineRead": budget.inline_read,
+                    "batchRead": budget.batch_read
+                },
                 "warnings": primary.warnings,
                 "degraded": any_degraded
             }),

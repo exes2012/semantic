@@ -56,9 +56,6 @@ pub fn render_compact(tool: &str, res: &AgentResult) -> String {
     out
 }
 
-/// Keeps compact search output safely below the 10 KB MCP inline spill threshold.
-const MAX_COMPACT_SEARCH_CHARS: usize = 8_800;
-
 fn render_search(data: &Value, out: &mut String) {
     // 0. Batch search (`queries: [...]`)
     if data.get("batch").and_then(Value::as_bool) == Some(true) {
@@ -130,15 +127,16 @@ fn render_search(data: &Value, out: &mut String) {
         }
         let mut shown = 0usize;
         let mut capped = false;
+        let max_search_chars = crate::client_budget::current_budget().search;
         'outer: for (file, hits) in by_file {
-            if out.len() > MAX_COMPACT_SEARCH_CHARS && shown > 0 {
+            if out.len() > max_search_chars && shown > 0 {
                 capped = true;
                 break;
             }
             out.push('\n');
             out.push_str(&file);
             for h in hits {
-                if out.len() > MAX_COMPACT_SEARCH_CHARS && shown > 0 {
+                if out.len() > max_search_chars && shown > 0 {
                     capped = true;
                     break 'outer;
                 }
@@ -406,10 +404,10 @@ fn render_read(data: &Value, out: &mut String) {
 }
 
 fn render_outline_entries(entries: &[Value], out: &mut String) {
-    const MAX_OUTLINE_INLINE_CHARS: usize = 8_800;
+    let max_outline_chars = crate::client_budget::current_budget().outline;
     let total = entries.len();
     for (idx, d) in entries.iter().enumerate() {
-        if idx > 0 && out.len() >= MAX_OUTLINE_INLINE_CHARS {
+        if idx > 0 && out.len() >= max_outline_chars {
             out.push_str(&format!(
                 "\n... [outline capped at inline budget ({idx}/{total}); pass offset={idx} or limit to continue]"
             ));
@@ -473,8 +471,6 @@ fn render_outline_entries(entries: &[Value], out: &mut String) {
     }
 }
 
-const MAX_COMPACT_GRAPH_CHARS: usize = 8_800;
-
 fn render_graph_items(items: &[Value], out: &mut String) {
     // Partition production hits ahead of test hits while keeping relative order intact,
     // so test spam never pushes production callers/references past the inline cap.
@@ -531,8 +527,9 @@ fn render_graph_slice(
         }
     }
 
+    let max_graph_chars = crate::client_budget::current_budget().graph;
     for (file, group) in by_file {
-        if *shown > 0 && out.len().saturating_sub(start_len) > MAX_COMPACT_GRAPH_CHARS {
+        if *shown > 0 && out.len().saturating_sub(start_len) > max_graph_chars {
             *capped = true;
             return;
         }
@@ -549,7 +546,7 @@ fn render_graph_slice(
         };
 
         for item in group.iter().take(show_limit) {
-            if *shown > 0 && out.len().saturating_sub(start_len) > MAX_COMPACT_GRAPH_CHARS {
+            if *shown > 0 && out.len().saturating_sub(start_len) > max_graph_chars {
                 *capped = true;
                 return;
             }

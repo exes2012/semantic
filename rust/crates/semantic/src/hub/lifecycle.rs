@@ -309,7 +309,24 @@ impl Hub {
         let tick = self.lru_seq.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
 
+        let mut replace_empty_cached = false;
         {
+            let mut guard = self.contexts.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(&key) {
+                if !entry.ctx.units.is_empty() {
+                    entry.last_used = tick;
+                    entry.last_used_at = now;
+                    return (
+                        OwnedInFlightGuard::acquire(Arc::clone(&entry.ctx)),
+                        Vec::new(),
+                    );
+                }
+                replace_empty_cached = true;
+            }
+        }
+
+        let discovery = discover_from_anchor(anchor);
+        if replace_empty_cached && discovery.units.is_empty() {
             let mut guard = self.contexts.write().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = guard.get_mut(&key) {
                 entry.last_used = tick;
@@ -320,31 +337,35 @@ impl Hub {
                 );
             }
         }
-
-        let discovery = discover_from_anchor(anchor);
         let new_ctx = WorkspaceContext::from_discovery(discovery);
         let primary_key = canonical_windows_key(&self.primary_context().anchor.root);
 
         let mut evicted = Vec::new();
-        {
+        let (leased, replaced_primary) = {
             let mut guard = self.contexts.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.get_mut(&key) {
-                existing.last_used = tick;
-                existing.last_used_at = now;
-                return (
-                    OwnedInFlightGuard::acquire(Arc::clone(&existing.ctx)),
-                    Vec::new(),
-                );
+            if !replace_empty_cached {
+                if let Some(existing) = guard.get_mut(&key) {
+                    if !existing.ctx.units.is_empty() {
+                        existing.last_used = tick;
+                        existing.last_used_at = now;
+                        return (
+                            OwnedInFlightGuard::acquire(Arc::clone(&existing.ctx)),
+                            Vec::new(),
+                        );
+                    }
+                }
             }
             let leased = OwnedInFlightGuard::acquire(Arc::clone(&new_ctx));
-            guard.insert(
+            if let Some(old_entry) = guard.insert(
                 key.clone(),
                 ContextEntry {
-                    ctx: new_ctx,
+                    ctx: Arc::clone(&new_ctx),
                     last_used: tick,
                     last_used_at: now,
                 },
-            );
+            ) {
+                evicted.push(old_entry.ctx);
+            }
             // Soft LRU eviction: NEVER evict primary, the newly loaded context, OR any context with active in-flight calls!
             while guard.len() > self.max_contexts {
                 let victim = guard
@@ -359,8 +380,75 @@ impl Hub {
                     evicted.push(removed.ctx);
                 }
             }
-            (leased, evicted)
+            (leased, key == primary_key)
+        };
+        if replaced_primary {
+            *self.primary.write().unwrap_or_else(|e| e.into_inner()) = Arc::clone(leased.arc());
         }
+        (leased, evicted)
+    }
+
+    /// Re-discovers workspace units for `root` and replaces the cached `WorkspaceContext`
+    /// if the unit list changed (e.g. `Cargo.toml` or `.sln` appeared after initial open).
+    pub(super) fn reload_context_for_root(
+        &self,
+        root: &Path,
+    ) -> (OwnedInFlightGuard, Vec<Arc<WorkspaceContext>>, bool) {
+        let key = canonical_windows_key(root);
+        let anchor = detect_anchor(root);
+        let discovery = discover_from_anchor(anchor);
+        let new_sig: Vec<(String, String, PathBuf)> = discovery
+            .units
+            .iter()
+            .map(|u| (u.alias.clone(), u.kind.as_str().to_string(), u.entry_point.clone()))
+            .collect();
+
+        let primary_key = canonical_windows_key(&self.primary_context().anchor.root);
+        let tick = self.lru_seq.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+
+        {
+            let mut guard = self.contexts.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(&key) {
+                let old_sig: Vec<(String, String, PathBuf)> = entry
+                    .ctx
+                    .units
+                    .iter()
+                    .map(|u| (u.alias.clone(), u.kind.as_str().to_string(), u.entry_point.clone()))
+                    .collect();
+                if old_sig == new_sig {
+                    entry.last_used = tick;
+                    entry.last_used_at = now;
+                    return (
+                        OwnedInFlightGuard::acquire(Arc::clone(&entry.ctx)),
+                        Vec::new(),
+                        false,
+                    );
+                }
+            }
+        }
+
+        let new_ctx = WorkspaceContext::from_discovery(discovery);
+        let mut evicted = Vec::new();
+        let leased = {
+            let mut guard = self.contexts.write().unwrap_or_else(|e| e.into_inner());
+            let leased = OwnedInFlightGuard::acquire(Arc::clone(&new_ctx));
+            if let Some(old) = guard.insert(
+                key.clone(),
+                ContextEntry {
+                    ctx: Arc::clone(&new_ctx),
+                    last_used: tick,
+                    last_used_at: now,
+                },
+            ) {
+                evicted.push(old.ctx);
+            }
+            leased
+        };
+        if key == primary_key {
+            *self.primary.write().unwrap_or_else(|e| e.into_inner()) = Arc::clone(leased.arc());
+        }
+        (leased, evicted, true)
     }
 }
 

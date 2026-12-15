@@ -108,6 +108,15 @@ pub async fn serve_stdio(hub: Arc<Hub>) -> i32 {
                     .get("protocolVersion")
                     .and_then(Value::as_str)
                     .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+                let client_name = params
+                    .get("clientInfo")
+                    .and_then(|c| c.get("name"))
+                    .and_then(Value::as_str);
+                let budget = crate::client_budget::configure_from_client(client_name);
+                eprintln!(
+                    "[semantic] clientInfo={} -> budget profile={} (inline={}, batch={})",
+                    budget.client_name, budget.profile, budget.inline_read, budget.batch_read
+                );
                 let resp = jsonrpc_ok(
                     req_id,
                     json!({
@@ -179,6 +188,7 @@ pub async fn handle_tool_call_with_cache(
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    crate::normalize::normalize_tool_arguments(name, &mut arguments);
 
     let env_json = std::env::var("SEMANTIC_FORMAT")
         .map(|v| v.trim().eq_ignore_ascii_case("json"))
@@ -445,7 +455,7 @@ pub fn tool_schemas() -> Value {
                     "mode": { "type": "string", "description": "preview (default) | apply | commit" },
                     "workspace": ws_prop,
                     "format": fmt_prop,
-                    "arguments": { "type": "object", "description": "Operation arguments: for edit: {code, position?: 'add_member'|'replace'|'insert_before'|'insert_after'|'create', oldText?, newText?, create?: false, overwrite?: false, namespace?, registerMod?: true, pubMod?: true, edits?: [{target?, position?, code?, oldText?, newText?, create?}], autoImport?: true, format?: false, verify?: true|'lsp'|false, verifyTimeoutSec?: 22}; for rename: {newName}; for move_file: {to, rewriteUseFrom?, rewriteUseTo?}; for delete_file: {force?: false}; for rewrite_use_path: {from, to, scope?}; for change_signature: {declaration}." }
+                    "arguments": refactor_arguments_schema()
                 },
                 "required": ["operation"]
             }
@@ -507,4 +517,52 @@ pub fn tool_schemas() -> Value {
             }
         }
     ])
+}
+
+fn refactor_arguments_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Operation arguments: for edit: {code, position?: 'add_member'|'replace'|'insert_before'|'insert_after'|'create', oldText?, newText?, occurrence?, lineHint?, create?: false, overwrite?: false, namespace?, registerMod?: true, pubMod?: true, edits?: [{target?, position?, code?, oldText?, newText?, occurrence?, lineHint?, create?}], autoImport?: true, format?: false, verify?: true|'lsp'|'cargo'|false, verifyTimeoutSec?: 22}; for rename: {newName}; for move_file: {to, rewriteUseFrom?, rewriteUseTo?}; for delete_file: {force?: false}; for rewrite_use_path: {from, to, scope?}; for change_signature: {declaration}.",
+        "properties": {
+            "code": { "type": "string" },
+            "oldText": { "type": "string" },
+            "newText": { "type": "string" },
+            "position": { "type": "string" },
+            "create": { "type": "boolean" },
+            "overwrite": { "type": "boolean" },
+            "registerMod": { "type": "boolean" },
+            "pubMod": { "type": "boolean" },
+            "namespace": { "type": "string" },
+            "occurrence": { "description": "1-based match index or 'all' when oldText appears multiple times." },
+            "lineHint": { "type": "integer" },
+            "autoImport": { "type": "boolean" },
+            "format": { "type": "boolean" },
+            "verify": { "description": "false | 'lsp' (fast default in Rust) | 'cargo' | true (full compile check)." },
+            "verifyTimeoutSec": { "type": "integer" },
+            "newName": { "type": "string" },
+            "to": { "type": "string" },
+            "from": { "type": "string" },
+            "rewriteUseFrom": { "type": "string" },
+            "rewriteUseTo": { "type": "string" },
+            "force": { "type": "boolean" },
+            "declaration": { "type": "string" },
+            "edits": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string" },
+                        "position": { "type": "string" },
+                        "code": { "type": "string" },
+                        "oldText": { "type": "string" },
+                        "newText": { "type": "string" },
+                        "occurrence": {},
+                        "lineHint": { "type": "integer" },
+                        "create": { "type": "boolean" },
+                        "overwrite": { "type": "boolean" }
+                    }
+                }
+            }
+        }
+    })
 }

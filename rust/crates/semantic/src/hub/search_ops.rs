@@ -42,7 +42,7 @@ impl WorkspaceContext {
             .get("budget")
             .and_then(Value::as_u64)
             .map(|v| (v as usize).clamp(1_000, 32_000))
-            .unwrap_or(8_800);
+            .unwrap_or_else(|| crate::client_budget::current_budget().search);
         let default_per_query_limit = (24 / deduped.len().max(1)).clamp(5, 15);
         let sem = Arc::new(Semaphore::new(8));
         let mut set: JoinSet<(usize, String, AgentResult)> = JoinSet::new();

@@ -1,0 +1,177 @@
+use std::fs;
+use std::path::Path;
+
+use serde_json::json;
+
+use semantic::client_budget::{configure_from_client, current_budget, ClientBudget};
+use semantic::fast_search::is_strict_test_path;
+use semantic::hub::Hub;
+use semantic::mcp::handle_tool_call_with_cache;
+
+#[tokio::test]
+async fn wave8_zero_unit_cache_recovers_on_reload_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("README.md"), "# fresh repo\n").unwrap();
+
+    let hub = Hub::discover(Some(root), None).unwrap();
+    assert!(hub.units().is_empty(), "pre-condition: starts with 0 units");
+
+    // Create Cargo.toml + crate AFTER initial open (mirrors rust-daw startup bug).
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"fresh_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn hello_world() -> i32 { 42 }\n").unwrap();
+
+    // 1. workspace(action="reload") must re-discover the newly created Rust unit.
+    let reload_res = hub
+        .dispatch("workspace", json!({ "action": "reload" }))
+        .await;
+    assert_eq!(reload_res.status, "ok", "reload failed: {}", reload_res.summary);
+    assert_eq!(hub.units().len(), 1, "unit must be discovered after reload");
+
+    // 2. Also verify a second directory cached with 0 units via workspace param recovers automatically.
+    let dir2 = tempfile::tempdir().unwrap();
+    let root2 = dir2.path();
+    fs::write(root2.join("README.md"), "# second repo\n").unwrap();
+    let status0 = hub
+        .dispatch(
+            "workspace",
+            json!({ "action": "status", "workspace": root2.to_string_lossy() }),
+        )
+        .await;
+    assert!(status0.summary.contains("0 unit(s)"), "unexpected: {}", status0.summary);
+
+    fs::write(
+        root2.join("Cargo.toml"),
+        "[package]\nname = \"second_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root2.join("src")).unwrap();
+    fs::write(root2.join("src/lib.rs"), "pub fn second_fn() -> i32 { 7 }\n").unwrap();
+
+    let status1 = hub
+        .dispatch(
+            "workspace",
+            json!({ "action": "status", "workspace": root2.to_string_lossy() }),
+        )
+        .await;
+    assert!(
+        status1.summary.contains("1 unit(s)"),
+        "0-unit cached context must re-discover Cargo.toml automatically: {}",
+        status1.summary
+    );
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn wave8_batch_read_objects_mod_rs_hint_and_mcp_normalization() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"norm_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/dsp.rs"),
+        "pub fn alpha() -> i32 {\n    1\n}\n\npub fn beta() -> i32 {\n    2\n}\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub mod dsp;\n").unwrap();
+
+    let hub = Hub::discover(Some(root), None).unwrap();
+
+    // 1. read(targets=[{target, startLine, endLine, view}]) must work without dropping objects.
+    let batch = hub
+        .dispatch(
+            "read",
+            json!({
+                "targets": [
+                    { "target": "src/dsp.rs", "view": "range", "startLine": 1, "endLine": 3 },
+                    { "target": "src/dsp.rs", "view": "range", "startLine": 5, "endLine": 7 }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(batch.status, "ok", "batch object read failed: {}", batch.summary);
+    let items = batch.data.as_ref().unwrap()["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items[0]["data"]["content"].as_str().unwrap().contains("fn alpha"));
+    assert!(items[1]["data"]["content"].as_str().unwrap().contains("fn beta"));
+
+    // 2. Requesting missing `src/dsp/mod.rs` suggests sibling `src/dsp.rs`.
+    let missing = hub
+        .dispatch("read", json!({ "target": "src/dsp/mod.rs", "view": "range" }))
+        .await;
+    assert_eq!(missing.status, "error");
+    assert!(
+        missing.summary.contains("src/dsp.rs"),
+        "expected sibling hint, got: {}",
+        missing.summary
+    );
+
+    // 3. Stringified JSON arguments in MCP tools/call refactor(edit) succeed cleanly.
+    let rpc = handle_tool_call_with_cache(
+        &hub,
+        None,
+        json!(1),
+        json!({
+            "name": "refactor",
+            "arguments": {
+                "operation": "edit",
+                "target": "src/dsp.rs",
+                "mode": "apply",
+                "arguments": "{\"oldText\":\"    1\",\"newText\":\"    101\",\"verify\":false}"
+            }
+        }),
+    )
+    .await;
+    let text = rpc["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        text.starts_with("OK:"),
+        "stringified arguments must be unwrapped cleanly, got: {text}"
+    );
+    assert!(fs::read_to_string(root.join("src/dsp.rs")).unwrap().contains("101"));
+
+    // 4. Single-colon file.rs:symbol normalizes to file.rs::symbol through MCP entry.
+    let sym_rpc = handle_tool_call_with_cache(
+        &hub,
+        None,
+        json!(2),
+        json!({
+            "name": "read",
+            "arguments": {
+                "target": "src/dsp.rs:beta",
+                "view": "body"
+            }
+        }),
+    )
+    .await;
+    let sym_text = sym_rpc["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        sym_text.contains("fn beta"),
+        "single-colon file.rs:symbol should resolve symbol body, got: {sym_text}"
+    );
+
+    // 5. Rust src/**/tests.rs classified as test path.
+    assert!(is_strict_test_path("crates/rdaw-engine/src/exec/tests.rs"));
+    assert!(is_strict_test_path("crates/rdaw-engine/src/graph/test.rs"));
+    assert!(!is_strict_test_path("crates/rdaw-engine/src/contest.rs"));
+
+    // 6. Client budget switches cleanly between Claude Code and Antigravity.
+    let claude = configure_from_client(Some("claude-code"));
+    assert_eq!(claude.inline_read, 22_000);
+    assert_eq!(current_budget().profile, "claude");
+    let agy = configure_from_client(Some("antigravity-cli"));
+    assert_eq!(agy.inline_read, 8_500);
+    assert_eq!(current_budget().profile, "antigravity");
+    let _ = ClientBudget::resolve(Some("claude"), None);
+    let _ = Path::new("ok");
+
+    hub.shutdown().await;
+}

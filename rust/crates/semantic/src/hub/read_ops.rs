@@ -143,56 +143,68 @@ impl WorkspaceContext {
     async fn handle_read_batch(
         &self,
         ctx_arc: &Arc<WorkspaceContext>,
-        targets: Vec<String>,
+        targets: Vec<BatchReadItem>,
         base_params: &Value,
         session_cache: Option<&SessionWorkingSet>,
     ) -> AgentResult {
         if targets.is_empty() {
             return AgentResult::error("read(targets=[...]) requires at least one target.");
         }
-        // Within-batch deduplication: avoid reading identical targets twice in the same call.
+        // Within-batch deduplication: avoid reading identical target+range specs twice in the same call.
         let mut seen = HashSet::new();
-        let deduped_targets: Vec<String> = targets
+        let deduped_targets: Vec<BatchReadItem> = targets
             .into_iter()
-            .filter(|t| seen.insert(t.to_ascii_lowercase()))
+            .filter(|t| seen.insert(t.dedup_key()))
             .collect();
 
+        let client_budget = crate::client_budget::current_budget();
         let total_budget = base_params
             .get("budget")
             .and_then(Value::as_u64)
-            .map(|v| (v as usize).clamp(1_000, 40_000))
-            .unwrap_or(9_000);
+            .map(|v| (v as usize).clamp(1_000, client_budget.max_explicit_budget))
+            .unwrap_or(client_budget.batch_read);
         // Allow 1.5x proportional share per item (clamped within total_budget) so short items
-        // let medium items in the same batch finish without premature truncation while preserving the <10KB anti-spill cap.
+        // let medium items in the same batch finish without premature truncation while respecting the client's cap.
+        let per_item_ceiling = (total_budget * 2 / 3).max(6_000).min(total_budget);
         let per_item_budget = (total_budget.saturating_mul(3)
             / (deduped_targets.len().max(1) * 2))
-            .clamp(1_200, 6_000.min(total_budget));
+            .clamp(1_200, per_item_ceiling);
 
         // Execute batch targets concurrently (bounded to 8 in-flight workers) while preserving order
         // and applying per-item disk-mtime-validated session deduplication when available.
         let sem = Arc::new(Semaphore::new(8));
         let mut set: JoinSet<(usize, String, AgentResult)> = JoinSet::new();
-        for (idx, target) in deduped_targets.into_iter().enumerate() {
+        for (idx, item) in deduped_targets.into_iter().enumerate() {
             let ctx = Arc::clone(ctx_arc);
             let permit_sem = Arc::clone(&sem);
             let cache_opt = session_cache.cloned();
-            let dedup_req = cache_opt.as_ref().and_then(|_| {
-                SessionWorkingSet::build_batch_item_request(&target, base_params, &self.anchor.root)
-            });
+            let display_target = item.display_label();
             let mut single = base_params.clone();
             if let Value::Object(ref mut map) = single {
                 map.remove("targets");
                 map.remove("session");
                 map.remove("dedup");
                 map.remove("force");
-                map.insert("target".to_string(), Value::String(target.clone()));
+                map.insert("target".to_string(), Value::String(item.target.clone()));
+                if let Some(ref v) = item.view {
+                    map.insert("view".to_string(), Value::String(v.clone()));
+                }
+                if let Some(s) = item.start_line {
+                    map.insert("startLine".to_string(), json!(s));
+                }
+                if let Some(e) = item.end_line {
+                    map.insert("endLine".to_string(), json!(e));
+                }
                 map.entry("budget".to_string())
                     .or_insert_with(|| json!(per_item_budget));
             }
+            let dedup_req = cache_opt.as_ref().and_then(|_| {
+                SessionWorkingSet::build_batch_item_request(&item.target, &single, &self.anchor.root)
+            });
             set.spawn(async move {
                 if let (Some(ref cache), Some(ref req)) = (&cache_opt, &dedup_req) {
                     if let Some(hit) = cache.try_hit(req) {
-                        return (idx, target, hit);
+                        return (idx, display_target, hit);
                     }
                 }
                 let _permit = permit_sem.acquire_owned().await.ok();
@@ -200,7 +212,7 @@ impl WorkspaceContext {
                 if let (Some(ref cache), Some(ref req)) = (&cache_opt, &dedup_req) {
                     cache.record_read(req, &res, &ctx.anchor.root);
                 }
-                (idx, target, res)
+                (idx, display_target, res)
             });
         }
 
@@ -478,29 +490,97 @@ pub(super) fn has_batch_targets(params: &Value) -> bool {
         || params.get("target").is_some_and(Value::is_array)
 }
 
+pub(super) struct BatchReadItem {
+    pub(super) target: String,
+    pub(super) view: Option<String>,
+    pub(super) start_line: Option<usize>,
+    pub(super) end_line: Option<usize>,
+}
+
+impl BatchReadItem {
+    fn dedup_key(&self) -> String {
+        format!(
+            "{}|{:?}|{:?}|{:?}",
+            self.target.to_ascii_lowercase(),
+            self.view.as_deref().map(str::to_ascii_lowercase),
+            self.start_line,
+            self.end_line
+        )
+    }
+
+    fn display_label(&self) -> String {
+        match (self.start_line, self.end_line) {
+            (Some(s), Some(e)) => format!("{}:{s}-{e}", self.target),
+            (Some(s), None) => format!("{}:{s}", self.target),
+            _ => self.target.clone(),
+        }
+    }
+}
+
 pub(super) fn first_batch_target(params: &Value) -> Option<&str> {
     params
         .get("targets")
         .or_else(|| params.get("target"))
         .and_then(Value::as_array)
-        .and_then(|arr| arr.iter().find_map(Value::as_str))
+        .and_then(|arr| {
+            arr.iter().find_map(|item| {
+                item.as_str()
+                    .or_else(|| item.get("target").and_then(Value::as_str))
+                    .or_else(|| item.get("path").and_then(Value::as_str))
+            })
+        })
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
 
-
-pub(super) fn extract_batch_targets(params: &Value) -> Option<Vec<String>> {
+pub(super) fn extract_batch_targets(params: &Value) -> Option<Vec<BatchReadItem>> {
     let arr = params
         .get("targets")
         .and_then(Value::as_array)
         .or_else(|| params.get("target").and_then(Value::as_array))?;
-    let list: Vec<String> = arr
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .collect();
+    let mut list = Vec::new();
+    for item in arr {
+        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            list.push(BatchReadItem {
+                target: s.to_string(),
+                view: None,
+                start_line: None,
+                end_line: None,
+            });
+        } else if let Some(obj) = item.as_object() {
+            let Some(t) = obj
+                .get("target")
+                .or_else(|| obj.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let view = obj
+                .get("view")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let start_line = obj
+                .get("startLine")
+                .or_else(|| obj.get("start_line"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let end_line = obj
+                .get("endLine")
+                .or_else(|| obj.get("end_line"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            list.push(BatchReadItem {
+                target: t.to_string(),
+                view,
+                start_line,
+                end_line,
+            });
+        }
+    }
     Some(list)
 }
 

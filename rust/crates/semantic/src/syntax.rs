@@ -38,6 +38,28 @@ pub fn missing_file_error(path: &Path, anchor_root: &Path, requested: &str) -> A
         .map(|e| e.eq_ignore_ascii_case("rs"))
         .unwrap_or(false)
     {
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("mod.rs"))
+        {
+            if let Some(dir_parent) = path.parent() {
+                let sibling_rs = dir_parent.with_extension("rs");
+                if sibling_rs.is_file() {
+                    let sib_rel = relative_forward(anchor_root, &sibling_rs);
+                    return AgentResult::error_with_data(
+                        format!(
+                            "File '{requested}' not found, but sibling Rust module file '{sib_rel}' exists."
+                        ),
+                        json!({
+                            "requested": rel,
+                            "suggestedFile": sib_rel
+                        }),
+                        vec![format!("read(\"{sib_rel}\", view=\"outline\")")],
+                    );
+                }
+            }
+        }
         let mod_dir = path.with_extension("");
         if mod_dir.is_dir() {
             let mut files = Vec::new();
@@ -121,9 +143,6 @@ pub fn missing_file_error(path: &Path, anchor_root: &Path, requested: &str) -> A
     )
 }
 
-/// Default inline budget for range/content reads (keeps responses safely below the 10 KB MCP spill threshold).
-const DEFAULT_INLINE_RANGE_BUDGET: usize = 8_500;
-
 /// Reads an explicit line range (`start..=end`, 1-based inclusive) directly from disk.
 pub fn read_file_range(
     path: &Path,
@@ -132,7 +151,8 @@ pub fn read_file_range(
     end_line: Option<usize>,
     budget: Option<usize>,
 ) -> AgentResult {
-    let effective_budget = budget.or(Some(DEFAULT_INLINE_RANGE_BUDGET));
+    let effective_budget =
+        budget.or_else(|| Some(crate::client_budget::current_budget().inline_read));
     let text = match read_text_file_safe(path, anchor_root) {
         Ok(t) => t,
         Err(msg) => return AgentResult::error(msg),

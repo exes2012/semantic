@@ -7,7 +7,6 @@ use tokio::task::JoinSet;
 use crate::hub::WorkspaceContext;
 use crate::types::{AgentResult, AgentResultExt};
 
-const DEFAULT_SLICE_BUDGET: usize = 8_500;
 const MAX_SLICE_TARGETS: usize = 6;
 const DEFAULT_SLICE_LIMIT: usize = 80;
 const DEFAULT_SLICE_MAX_LINES: usize = 25;
@@ -47,7 +46,7 @@ pub async fn slice_context(ctx: &Arc<WorkspaceContext>, params: &Value) -> Agent
         .get("budget")
         .and_then(Value::as_u64)
         .map(|v| (v as usize).clamp(1_500, 30_000))
-        .unwrap_or(DEFAULT_SLICE_BUDGET);
+        .unwrap_or_else(|| crate::client_budget::current_budget().inline_read);
     let limit = params
         .get("limit")
         .and_then(Value::as_u64)
