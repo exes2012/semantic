@@ -202,6 +202,24 @@ pub fn read_file_range_opts(
         .unwrap_or_else(|| (start + 59).min(total_lines))
         .clamp(start, total_lines);
 
+    // Pre-estimate whether the requested slice will exceed the inline budget; only reserve space
+    // for the AST `UNREAD SYMBOLS` map when truncation will actually occur (so non-truncated reads
+    // keep the full inline budget).
+    let estimated_slice_bytes: usize = lines[start - 1..end]
+        .iter()
+        .map(|l| l.len() + 6)
+        .sum();
+    let code_budget = effective_budget.map(|max_chars| {
+        if budget.is_none()
+            && max_chars >= 6_000
+            && estimated_slice_bytes > max_chars
+        {
+            max_chars.saturating_sub(crate::unread_map::UNREAD_MAP_RESERVE_CHARS)
+        } else {
+            max_chars
+        }
+    });
+
     let mut content = String::new();
     let mut actual_end = end;
     let mut truncated = false;
@@ -212,7 +230,7 @@ pub fn read_file_range_opts(
             let block_end = re.min(end);
             omitted_test_lines += block_end.saturating_sub(ln) + 1;
             let marker = format!("// ... [#[cfg(test)] L{rs}-{re} omitted]\n");
-            if let Some(max_chars) = effective_budget {
+            if let Some(max_chars) = code_budget {
                 if max_chars > 0 && !content.is_empty() && content.len() + marker.len() > max_chars {
                     actual_end = ln.saturating_sub(1);
                     truncated = true;
@@ -225,7 +243,7 @@ pub fn read_file_range_opts(
         }
         let line = lines[ln - 1];
         let formatted = format!("{ln}:{line}\n");
-        if let Some(max_chars) = effective_budget {
+        if let Some(max_chars) = code_budget {
             if max_chars > 0 && !content.is_empty() && content.len() + formatted.len() > max_chars {
                 actual_end = ln.saturating_sub(1);
                 truncated = true;
@@ -252,7 +270,21 @@ pub fn read_file_range_opts(
         data["omittedTestLines"] = json!(omitted_test_lines);
     }
     if truncated && actual_end < end {
-        data["nextStartLine"] = json!(actual_end + 1);
+        let next_start = actual_end + 1;
+        data["nextStartLine"] = json!(next_start);
+        data["requestedEndLine"] = json!(end);
+        data["absPath"] = json!(path.to_string_lossy().replace('\\', "/"));
+        let (unread_syms, total_unread) = crate::unread_map::build_unread_symbols(
+            path,
+            &text,
+            next_start,
+            end,
+            exclude_tests,
+        );
+        if !unread_syms.is_empty() {
+            data["unreadSymbols"] = json!(unread_syms);
+            data["unreadSymbolsTotal"] = json!(total_unread);
+        }
     }
 
     AgentResult::ok(
@@ -261,7 +293,7 @@ pub fn read_file_range_opts(
     )
 }
 
-/// Reads full file content (paged by `offset`/`limit` lines, default 500 lines) directly from disk.
+/// Reads full file content (paged by `offset`/`limit` lines, default 800 lines) directly from disk.
 pub fn read_file_content(
     path: &Path,
     anchor_root: &Path,
@@ -280,10 +312,15 @@ pub fn read_file_content_opts(
     budget: Option<usize>,
     exclude_tests: bool,
 ) -> AgentResult {
-    let max_lines = limit.unwrap_or(500).clamp(1, 5000);
+    let max_lines = limit
+        .unwrap_or(crate::unread_map::EXPLICIT_CONTENT_MAX_LINES)
+        .clamp(1, 5000);
     let start = offset + 1;
     let end = start + max_lines - 1;
-    read_file_range_opts(path, anchor_root, start, Some(end), budget, exclude_tests)
+    // Explicit `view="content"` requests full-file text; allow up to 44 KB (~800 lines) so
+    // clients spill once cleanly (1 turn) instead of forcing 4-11 range-paging turns.
+    let content_budget = budget.or(Some(crate::unread_map::EXPLICIT_CONTENT_MAX_CHARS));
+    read_file_range_opts(path, anchor_root, start, Some(end), content_budget, exclude_tests)
 }
 
 /// Extracts tree-sitter declarations for Rust, C#, TypeScript/JS, or Angular HTML files.

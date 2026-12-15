@@ -345,3 +345,90 @@ async fn wave9_bg_cargo_check_attaches_errors_and_ok_to_next_tool_call() {
 
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn wave9_unread_symbol_map_large_content_and_honest_macro_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"read_macro_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    // 1. Large Rust file (~24 KB, 260 lines) with distinct symbols in the tail.
+    let mut big = String::new();
+    for i in 1..=220 {
+        big.push_str(&format!(
+            "pub fn filler_item_{i:03}() -> usize {{ {i} }} // padding line to exceed inline 8.5KB budget cleanly\n"
+        ));
+    }
+    big.push_str("\npub fn compute_latencies(x: usize) -> usize {\n    x * 2\n}\n\npub struct GraphEngine;\n");
+    fs::write(root.join("src/big.rs"), &big).unwrap();
+
+    // 2. Macro-generated symbol (`define_id!(TrackId)`), invisible to cold tree-sitter declarations.
+    fs::write(
+        root.join("src/lib.rs"),
+        "macro_rules! define_id {\n    ($($name:ident),*) => { $(pub struct $name(pub u64);)* };\n}\n\ndefine_id!(\n    TrackId,\n    ClipId\n);\n\npub mod big;\n",
+    )
+    .unwrap();
+
+    let hub = Hub::discover(Some(root), None).unwrap();
+
+    // A) Truncated `read(range)` stays < 9.5 KB AND surfaces UNREAD SYMBOLS + view="body" + 1-shot read_file tip.
+    let range_res = hub
+        .dispatch("read", json!({ "target": "src/big.rs:1-260", "view": "range" }))
+        .await;
+    assert_eq!(range_res.status, "ok");
+    let rendered_range = semantic::format::render_compact("read", &range_res);
+    assert!(
+        rendered_range.len() < 9_500,
+        "truncated range + unread map must stay < 9.5KB, got {} chars",
+        rendered_range.len()
+    );
+    assert!(
+        rendered_range.contains("UNREAD SYMBOLS")
+            && rendered_range.contains("filler_item_")
+            && rendered_range.contains("view=\"body\"")
+            && rendered_range.contains("read_file("),
+        "expected UNREAD SYMBOLS map + jump & 1-shot read_file tips:\n{rendered_range}"
+    );
+
+    // B) Explicit `view="content"` on the same 24 KB file returns the FULL file without 8.5 KB truncation.
+    let content_res = hub
+        .dispatch("read", json!({ "target": "src/big.rs", "view": "content" }))
+        .await;
+    assert_eq!(content_res.status, "ok");
+    assert_eq!(content_res.data.as_ref().unwrap()["truncated"], json!(false));
+    let full_text = content_res.data.as_ref().unwrap()["content"].as_str().unwrap();
+    assert!(
+        full_text.contains("compute_latencies") && full_text.contains("GraphEngine"),
+        "explicit view=content must deliver tail symbols in 1 shot"
+    );
+
+    // C) Cold symbol search for macro-generated `TrackId` never returns a silent `0 of 0`.
+    let macro_search = hub
+        .dispatch("search", json!({ "query": "TrackId", "kind": "symbol" }))
+        .await;
+    assert_eq!(macro_search.status, "ok");
+    assert!(macro_search.degraded, "cold macro search must be marked degraded");
+    let data = macro_search.data.as_ref().unwrap();
+    assert_eq!(data["macroBlind"], json!(true));
+    let macro_hits = data["macroTextHits"]
+        .as_array()
+        .expect("macroTextHits must surface macro invocation site");
+    assert!(
+        macro_hits
+            .iter()
+            .any(|h| h["file"] == "src/lib.rs" && h["line"] == 6 && h["inMacro"] == true),
+        "expected src/lib.rs:6 [macro] hit, got: {macro_hits:?}"
+    );
+    let rendered_search = semantic::format::render_compact("search", &macro_search);
+    assert!(
+        rendered_search.contains("MACRO / TEXT CANDIDATES") && rendered_search.contains("src/lib.rs:6 [macro]"),
+        "rendered cold search must expose macro candidate:\n{rendered_search}"
+    );
+
+    hub.shutdown().await;
+}

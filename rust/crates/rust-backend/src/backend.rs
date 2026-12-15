@@ -684,6 +684,58 @@ impl RustWorkspaceBackend {
         self.enrich_symbol_search_page(&mut page, query, include_members);
         let returned = page["returned"].as_u64().unwrap_or(0);
         let total = page["total"].as_u64().unwrap_or(0);
+
+        if used_fallback && total == 0 && !query.trim().is_empty() && query.trim() != "*" {
+            let search_root = self.resolve_search_root(path_filter, project_filter).await;
+            let macro_hits = crate::syntax_search::scan_macro_text_candidates(
+                &self.inner.workspace_root,
+                &search_root,
+                query,
+                10,
+            );
+            let in_macro_count = macro_hits.iter().filter(|h| h.in_macro).count();
+            if let Value::Object(ref mut map) = page {
+                map.insert("macroBlind".to_string(), json!(true));
+                map.insert(
+                    "degradedReasons".to_string(),
+                    json!(["rust-analyzer warming: cold syntax index cannot expand macro_rules! or proc-macro definitions"]),
+                );
+                map.insert(
+                    "checksSkipped".to_string(),
+                    json!(["macro-expansion symbol index"]),
+                );
+                if !macro_hits.is_empty() {
+                    map.insert(
+                        "macroTextHits".to_string(),
+                        json!(macro_hits.iter().map(|h| h.to_json()).collect::<Vec<_>>()),
+                    );
+                }
+            }
+            if let Some(first) = macro_hits.first() {
+                let start_l = first.line.saturating_sub(5).max(1);
+                let end_l = first.line + 15;
+                let summary = format!(
+                    "0 syntax-indexed Rust symbol match(es) for '{query}' (rust-analyzer warming; macro-generated symbols not indexed yet), but found {} text/macro candidate(s) ({in_macro_count} inside macro invocation; first: {}:{}).",
+                    macro_hits.len(),
+                    first.file,
+                    first.line,
+                );
+                return AgentResult::ok(summary, page)
+                    .with_degraded(true)
+                    .with_next(vec![
+                        format!("read(\"{}:{start_l}-{end_l}\")", first.file),
+                        format!("search(\"{query}\", kind=\"text\")"),
+                    ]);
+            }
+            return AgentResult::ok(
+                format!(
+                    "0 of 0 Rust symbol match(es) for '{query}' (syntax index only; rust-analyzer warming — macro-generated symbols not yet indexed)."
+                ),
+                page,
+            )
+            .with_degraded(true);
+        }
+
         let mode_note = if used_fallback {
             " (syntax index; rust-analyzer warming)"
         } else {

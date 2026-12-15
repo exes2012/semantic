@@ -88,6 +88,22 @@ fn render_search(data: &Value, out: &mut String) {
         return;
     };
     if items.is_empty() {
+        if let Some(macro_hits) = data.get("macroTextHits").and_then(Value::as_array) {
+            if !macro_hits.is_empty() {
+                out.push_str("\nMACRO / TEXT CANDIDATES (cold syntax index cannot expand macros):");
+                for h in macro_hits.iter().take(10) {
+                    let f = h.get("file").and_then(Value::as_str).unwrap_or("");
+                    let l = h.get("line").and_then(Value::as_u64).unwrap_or(0);
+                    let snip = h.get("snippet").and_then(Value::as_str).unwrap_or("");
+                    let tag = if h.get("inMacro").and_then(Value::as_bool) == Some(true) {
+                        " [macro]"
+                    } else {
+                        ""
+                    };
+                    out.push_str(&format!("\n  {f}:{l}{tag}: {snip}"));
+                }
+            }
+        }
         append_paging_footer(data, out);
         return;
     }
@@ -274,13 +290,7 @@ fn render_read(data: &Value, out: &mut String) {
         out.push('\n');
         out.push_str(content.trim_end());
         if data.get("truncated").and_then(Value::as_bool) == Some(true) {
-            if let Some(next_start) = data.get("nextStartLine").and_then(Value::as_u64) {
-                out.push_str(&format!(
-                    "\n... [truncated at inline budget; continue with startLine={next_start}]"
-                ));
-            } else {
-                out.push_str("\n... [truncated at inline budget; pass larger budget or narrow range]");
-            }
+            crate::unread_map::append_truncated_read_footer(data, out);
         }
         return;
     }
