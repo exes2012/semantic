@@ -527,7 +527,7 @@ impl RustWorkspaceBackend {
                 "workspaceActions": ["status", "projects", "crates", "capabilities", "reload", "tree"],
                 "searchKinds": ["symbol", "file", "text", "regex"],
                 "readViews": ["auto", "outline", "skeleton", "signature", "members", "body", "range", "callers", "callees", "references", "implementations", "diagnostics"],
-                "refactorOperations": ["edit", "rename", "safe_delete", "split_to_dir_mod", "extract_module", "delete_file", "move_file", "rewrite_use_path", "auto_import", "code_action", "commit", "undo"],
+                "refactorOperations": ["edit", "rename", "safe_delete", "split_to_dir_mod", "extract_module", "move_items", "delete_file", "move_file", "rewrite_use_path", "auto_import", "code_action", "commit", "undo"],
                 "cleanupProfiles": ["format", "auto_import", "code-actions"],
                 "verifyLevels": ["diagnostics", "semantic", "affected", "cargo"],
                 "buildActions": ["check", "build", "test", "clippy", "clippy_test", "check_test", "fmt", "fmt_check"],

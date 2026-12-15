@@ -20,14 +20,14 @@ use crate::uri::{is_inside_workspace, normalize_path, resolve_existing_file};
 use crate::AgentResult;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExtractRelation {
+pub(crate) enum ExtractRelation {
     AutoSplitChild,
     DirectChild,
     Sibling,
 }
 
 impl ExtractRelation {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::AutoSplitChild => "auto_split_child",
             Self::DirectChild => "child",
@@ -35,22 +35,22 @@ impl ExtractRelation {
         }
     }
 
-    fn is_child(self) -> bool {
+    pub(crate) fn is_child(self) -> bool {
         matches!(self, Self::AutoSplitChild | Self::DirectChild)
     }
 }
 
 #[derive(Clone, Debug)]
-struct TopItem {
-    kind: String,
-    name: String,
-    impl_target_type: Option<String>,
-    visibility: String, // "", "pub", "pub(crate)", "pub(super)", ...
-    is_cfg_test: bool,
-    full_start_byte: usize,
-    end_byte: usize,
-    start_line: usize, // 1-based inclusive
-    end_line: usize,   // 1-based inclusive
+pub(crate) struct TopItem {
+    pub(crate) kind: String,
+    pub(crate) name: String,
+    pub(crate) impl_target_type: Option<String>,
+    pub(crate) visibility: String, // "", "pub", "pub(crate)", "pub(super)", ...
+    pub(crate) is_cfg_test: bool,
+    pub(crate) full_start_byte: usize,
+    pub(crate) end_byte: usize,
+    pub(crate) start_line: usize, // 1-based inclusive
+    pub(crate) end_line: usize,   // 1-based inclusive
 }
 
 impl RustWorkspaceBackend {
@@ -441,7 +441,7 @@ impl RustWorkspaceBackend {
     }
 }
 
-fn parse_top_level_rust_items(source: &str) -> Vec<TopItem> {
+pub(crate) fn parse_top_level_rust_items(source: &str) -> Vec<TopItem> {
     let mut parser = tree_sitter::Parser::new();
     if parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -603,7 +603,7 @@ fn extract_visibility(node: tree_sitter::Node<'_>, bytes: &[u8]) -> String {
     String::new()
 }
 
-fn select_items(
+pub(crate) fn select_items(
     items: &[TopItem],
     wanted_names: &[String],
     wanted_ranges: &[(usize, usize)],
@@ -656,7 +656,7 @@ fn select_items(
     Ok(selected)
 }
 
-fn classify_relation(src_path: &Path, dst_path: &Path) -> ExtractRelation {
+pub(crate) fn classify_relation(src_path: &Path, dst_path: &Path) -> ExtractRelation {
     let src_parent = src_path.parent();
     let dst_parent = dst_path.parent();
     let src_stem = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
@@ -674,7 +674,7 @@ fn classify_relation(src_path: &Path, dst_path: &Path) -> ExtractRelation {
     ExtractRelation::Sibling
 }
 
-fn find_parent_mod_file(dst_path: &Path) -> Option<PathBuf> {
+pub(crate) fn find_parent_mod_file(dst_path: &Path) -> Option<PathBuf> {
     let dir = dst_path.parent()?;
     for candidate in ["mod.rs", "lib.rs", "main.rs"] {
         let p = dir.join(candidate);
@@ -689,7 +689,7 @@ fn find_parent_mod_file(dst_path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn remove_byte_spans(source: &str, selected: &[&TopItem], line_ending: &str) -> String {
+pub(crate) fn remove_byte_spans(source: &str, selected: &[&TopItem], line_ending: &str) -> String {
     let mut ranges: Vec<(usize, usize)> = selected
         .iter()
         .map(|it| (it.full_start_byte, it.end_byte))
@@ -837,7 +837,7 @@ fn byte_to_line_1based(source: &str, byte_offset: usize) -> usize {
     source[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
 }
 
-fn is_valid_ident(s: &str) -> bool {
+pub(crate) fn is_valid_ident(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -846,7 +846,7 @@ fn is_valid_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn parse_bool_opt(params: &Value, key: &str) -> Option<bool> {
+pub(crate) fn parse_bool_opt(params: &Value, key: &str) -> Option<bool> {
     let raw = params
         .get(key)
         .or_else(|| params.get("arguments").and_then(|a| a.get(key)));
@@ -861,7 +861,7 @@ fn parse_bool_opt(params: &Value, key: &str) -> Option<bool> {
     }
 }
 
-fn parse_str_list(params: &Value, keys: &[&str]) -> Vec<String> {
+pub(crate) fn parse_str_list(params: &Value, keys: &[&str]) -> Vec<String> {
     for &key in keys {
         let raw = params
             .get(key)
@@ -882,7 +882,7 @@ fn parse_str_list(params: &Value, keys: &[&str]) -> Vec<String> {
     Vec::new()
 }
 
-fn parse_line_ranges(params: &Value) -> Result<Vec<(usize, usize)>, String> {
+pub(crate) fn parse_line_ranges(params: &Value) -> Result<Vec<(usize, usize)>, String> {
     let raw_list = parse_str_list(params, &["ranges"]);
     let mut out = Vec::new();
     for spec in raw_list {

@@ -40,6 +40,7 @@ const REFACTOR_ARG_KEYS: &[&str] = &[
     "visibility",
     "copyImports",
     "reExport",
+    "updateReferences",
 ];
 
 const KNOWN_CODE_EXTENSIONS: &[&str] = &[".rs", ".cs", ".ts", ".tsx", ".js", ".jsx", ".html"];

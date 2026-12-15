@@ -500,7 +500,7 @@ impl WorkspaceContext {
                 "workspace": ["status", "solutions", "select", "tree", "worktrees", "open", "switch", "close", "projects", "crates", "capabilities", "reload", "feedback", "telemetry", "shutdown"],
                 "search": ["symbol", "text", "regex", "file"],
                 "read": ["outline", "skeleton", "range", "content", "signature", "body", "callers", "callees", "references", "implementations", "diagnostics"],
-                "refactor": ["edit", "rename", "change_signature", "safe_delete", "split_to_dir_mod", "extract_module", "delete_file", "move_file", "rewrite_use_path", "auto_import", "code_action", "commit", "undo"],
+                "refactor": ["edit", "rename", "change_signature", "safe_delete", "split_to_dir_mod", "extract_module", "move_items", "delete_file", "move_file", "rewrite_use_path", "auto_import", "code_action", "commit", "undo"],
                 "cleanup": ["auto_import", "format", "code-actions", "safe"],
                 "verify": ["syntax", "semantic", "analyzers", "cargo", "ngc", "tsc"],
                 "build": ["check", "typecheck", "build", "rebuild", "restore", "lint", "test", "clippy", "build_test", "clippy_test", "check_test", "fmt", "fmt_check"],

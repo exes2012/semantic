@@ -10,6 +10,7 @@ pub mod extract_module;
 pub mod job;
 pub mod lsp;
 pub mod module_ops;
+pub mod move_items;
 pub mod process_exec;
 pub mod protocol;
 pub mod reads;
