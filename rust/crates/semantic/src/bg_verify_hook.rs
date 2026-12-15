@@ -273,6 +273,15 @@ pub fn append_bg_verify_notice(data: &Value, out: &mut String) {
                 }
             }
         }
+        "lock_busy" => {
+            let lock_msg = bg
+                .get("lockMessage")
+                .and_then(Value::as_str)
+                .unwrap_or("another cargo process holds the build lock");
+            out.push_str(&format!(
+                "\nBG CARGO CHECK SKIPPED (lock busy after {label}, {pkg_scope}, {dur:.1}s): {lock_msg}; run build(action=\"check\") when free."
+            ));
+        }
         "timed_out" => {
             out.push_str(&format!(
                 "\nBG CARGO CHECK TIMED OUT (after {label}, {pkg_scope}, >{dur:.1}s): run build(action=\"check\") manually."

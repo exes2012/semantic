@@ -1068,7 +1068,7 @@ pub async fn git_modified_rust_files(workspace_root: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn cargo_binary() -> &'static str {
+pub(crate) fn cargo_binary() -> &'static str {
     if cfg!(windows) {
         "cargo.exe"
     } else {
