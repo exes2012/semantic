@@ -23,6 +23,7 @@ pub(super) struct MoveOutcome {
     pub updated_ref_files: Vec<String>,
     pub warnings: Vec<String>,
     pub private_deps: Vec<PrivateDependency>,
+    pub promoted_visibility: Vec<(String, String)>,
 }
 
 impl MoveOutcome {
@@ -60,6 +61,11 @@ impl RustWorkspaceBackend {
             }
         );
         let priv_json: Vec<Value> = out.private_deps.iter().map(|d| d.to_json()).collect();
+        let promo_json: Vec<Value> = out
+            .promoted_visibility
+            .iter()
+            .map(|(item, vis)| json!({ "item": item, "visibility": vis }))
+            .collect();
         let warn_note = if out.warnings.is_empty() {
             String::new()
         } else {
@@ -91,6 +97,9 @@ impl RustWorkspaceBackend {
             });
             if !priv_json.is_empty() {
                 data["privateDependencies"] = json!(priv_json);
+            }
+            if !promo_json.is_empty() {
+                data["promotedVisibility"] = json!(promo_json);
             }
             return AgentResult::ok(
                 format!("Preview {label} (no files written).{warn_note}"),
@@ -128,6 +137,9 @@ impl RustWorkspaceBackend {
         });
         if !priv_json.is_empty() {
             data["privateDependencies"] = json!(priv_json);
+        }
+        if !promo_json.is_empty() {
+            data["promotedVisibility"] = json!(promo_json);
         }
         AgentResult::ok(format!("Applied {label}.{warn_note}"), data).with_next(vec![format!(
             "refactor(operation=\"undo\", target=\"{undo_id}\") to revert"

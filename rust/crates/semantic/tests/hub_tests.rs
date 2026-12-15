@@ -2176,20 +2176,30 @@ async fn wave32_antispill_range_search_short_file_auto_and_clippy_test() {
 
     let hub = Hub::discover(Some(root), None).unwrap();
 
-    // 1. Default inline budget on read(view="range") prevents >10 KB disk spills and includes nextStartLine!
+    // 1. Default inline budget on compact range (< 180 lines) stays < 9.5 KB and includes nextStartLine;
+    //    explicit large ranges (>= 180 lines, e.g. 1-250) use the 44 KB ceiling without 8.5 KB truncation!
     let range_res = hub
-        .dispatch("read", json!({ "target": "src/big.rs:1-250", "view": "range" }))
+        .dispatch("read", json!({ "target": "src/big.rs:1-150", "view": "range" }))
         .await;
     assert!(!range_res.is_error(), "range failed: {}", range_res.summary);
     let rendered_range = render_compact("read", &range_res);
     assert!(
         rendered_range.len() < 9_500,
-        "range must stay below 10KB inline threshold, got {} chars",
+        "compact range must stay below 10KB inline threshold, got {} chars",
         rendered_range.len()
     );
     assert!(
         rendered_range.contains("startLine="),
         "truncated range must tell caller how to continue: {rendered_range}"
+    );
+    let large_range_res = hub
+        .dispatch("read", json!({ "target": "src/big.rs:1-250", "view": "range" }))
+        .await;
+    assert!(!large_range_res.is_error(), "large range failed: {}", large_range_res.summary);
+    assert_eq!(
+        large_range_res.data.as_ref().unwrap()["endLine"],
+        json!(250),
+        "explicit 1-250 range must deliver all 250 lines without 8.5KB truncation"
     );
 
     // 2. Oversized compact search output stays below 10 KB inline with offset hint!

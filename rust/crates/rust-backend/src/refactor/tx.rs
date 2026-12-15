@@ -420,14 +420,25 @@ impl RustWorkspaceBackend {
         originals: &[(PathBuf, String)],
         prepared: &[(PathBuf, String)],
     ) -> Vec<Value> {
+        let orig_map: std::collections::HashMap<String, &str> = originals
+            .iter()
+            .map(|(p, content)| (crate::uri::path_key(p), content.as_str()))
+            .collect();
         let mut diffs = Vec::new();
-        for ((path, before), (_, after)) in originals.iter().zip(prepared.iter()) {
+        for (path, after) in prepared {
+            let key = crate::uri::path_key(path);
+            let before = orig_map.get(&key).copied().unwrap_or("");
+            let is_new = !orig_map.contains_key(&key);
             let (changed_lines, changes) = compute_compact_line_diff(before, after);
-            diffs.push(json!({
+            let mut obj = json!({
                 "file": self.relative_path(path),
                 "changedLines": changed_lines,
                 "changes": changes,
-            }));
+            });
+            if is_new {
+                obj["newFile"] = json!(true);
+            }
+            diffs.push(obj);
         }
         diffs
     }

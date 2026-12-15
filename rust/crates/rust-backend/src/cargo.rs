@@ -867,9 +867,14 @@ fn parse_test_result_counts(line: &str) -> Option<(usize, usize, usize)> {
     saw_any.then_some((passed, failed, ignored))
 }
 
-/// Parses `cargo --message-format=json` stdout lines into compact diagnostic JSON objects.
+/// Parses `cargo --message-format=json` stdout lines into deduplicated compact diagnostic objects.
+/// Deduplicates identical diagnostics emitted twice under `--all-targets` (lib/bin + unit-test pass).
 pub fn parse_cargo_json_diagnostics(stdout: &str) -> Vec<Value> {
     let mut items = Vec::new();
+    let mut seen_exact: std::collections::HashSet<(String, u64, u64, &'static str, String, String)> =
+        std::collections::HashSet::new();
+    let mut seen_by_loc: std::collections::HashMap<(String, u64, u64, &'static str, String), String> =
+        std::collections::HashMap::new();
     for line in stdout.lines() {
         let trimmed = line.trim_start();
         if !trimmed.starts_with('{') {
@@ -911,6 +916,54 @@ pub fn parse_cargo_json_diagnostics(stdout: &str) -> Vec<Value> {
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let target_key = {
+            let t_name = obj
+                .get("target")
+                .and_then(|t| t.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let t_kind = obj
+                .get("target")
+                .and_then(|t| t.get("kind"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            let t_test = obj
+                .get("profile")
+                .and_then(|p| p.get("test"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            format!("{t_name}|{t_kind}|{t_test}")
+        };
+
+        let file_ci = file.to_ascii_lowercase();
+        let code_str = code.unwrap_or("").to_string();
+        let exact_key = (
+            file_ci.clone(),
+            line_num,
+            col_num,
+            severity,
+            code_str.clone(),
+            message.to_string(),
+        );
+        if !seen_exact.insert(exact_key) {
+            continue;
+        }
+        if line_num > 0 && !code_str.is_empty() {
+            let loc_key = (file_ci, line_num, col_num, severity, code_str);
+            if let Some(prev_target) = seen_by_loc.get(&loc_key) {
+                if prev_target != &target_key {
+                    continue;
+                }
+            } else {
+                seen_by_loc.insert(loc_key, target_key);
+            }
+        }
 
         let mut diag = json!({
             "file": file,
@@ -1271,5 +1324,24 @@ mod tests {
             "error: the component 'clippy' is not installed for the toolchain 'stable'"
         ));
         assert!(!looks_like_missing_clippy("error[E0308]: mismatched types"));
+    }
+
+    #[test]
+    fn parse_cargo_json_diagnostics_deduplicates_all_targets_repeats() {
+        let lib_e0308 = r#"{"reason":"compiler-message","target":{"kind":["lib"],"name":"demo"},"profile":{"test":false},"message":{"message":"mismatched types","code":{"code":"E0308"},"level":"error","spans":[{"file_name":"src/lib.rs","line_start":5,"column_start":9,"is_primary":true}]}}"#;
+        let test_e0308 = r#"{"reason":"compiler-message","target":{"kind":["lib"],"name":"demo"},"profile":{"test":true},"message":{"message":"mismatched types","code":{"code":"E0308"},"level":"error","spans":[{"file_name":"src/lib.rs","line_start":5,"column_start":9,"is_primary":true}]}}"#;
+        let bin_e0599 = r#"{"reason":"compiler-message","target":{"kind":["bin"],"name":"demo"},"profile":{"test":false},"message":{"message":"no method named `is_error` found for struct `AgentResult`","code":{"code":"E0599"},"level":"error","spans":[{"file_name":"src/foo.rs","line_start":10,"column_start":5,"is_primary":true}]}}"#;
+        let test_e0599 = r#"{"reason":"compiler-message","target":{"kind":["bin"],"name":"demo"},"profile":{"test":true},"message":{"message":"no method named `is_error` found for struct `rust_backend::AgentResult`","code":{"code":"E0599"},"level":"error","spans":[{"file_name":"src/foo.rs","line_start":10,"column_start":5,"is_primary":true}]}}"#;
+        let second_line = r#"{"reason":"compiler-message","target":{"kind":["lib"],"name":"demo"},"profile":{"test":false},"message":{"message":"mismatched types","code":{"code":"E0308"},"level":"error","spans":[{"file_name":"src/lib.rs","line_start":12,"column_start":5,"is_primary":true}]}}"#;
+
+        let stdout = [lib_e0308, test_e0308, bin_e0599, test_e0599, second_line].join("\n");
+        let diags = parse_cargo_json_diagnostics(&stdout);
+        assert_eq!(diags.len(), 3, "expected 3 deduplicated diagnostics, got: {diags:?}");
+        assert_eq!(diags[0]["code"], "E0308");
+        assert_eq!(diags[0]["line"], 5);
+        assert_eq!(diags[1]["code"], "E0599");
+        assert_eq!(diags[1]["line"], 10);
+        assert_eq!(diags[2]["code"], "E0308");
+        assert_eq!(diags[2]["line"], 12);
     }
 }

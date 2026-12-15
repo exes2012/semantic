@@ -180,6 +180,52 @@ pub(super) fn check_external_module_visibility(
     Ok(())
 }
 
+/// Infers whether a newly registered `mod <stem>;` in `parent_mod` should be `pub mod` or `mod`.
+///
+/// - Respects an explicit `arguments.visibility` when provided.
+/// - Binary crate root (`main.rs`) always defaults to `mod` (matching idiomatic Rust binaries).
+/// - Otherwise mirrors existing sibling `mod` declarations in `parent_orig` (`mod` if all existing
+///   siblings are private, `pub mod` otherwise).
+pub(super) fn infer_new_mod_is_pub(
+    parent_mod: &Path,
+    parent_orig: &str,
+    explicit_visibility: Option<&str>,
+) -> bool {
+    if let Some(vis) = explicit_visibility {
+        return vis == "pub";
+    }
+    if parent_mod
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("main.rs"))
+    {
+        return false;
+    }
+    let items = parse_top_level_rust_items(parent_orig);
+    let mods: Vec<&TopItem> = items
+        .iter()
+        .filter(|it| it.kind == "mod" && !it.is_cfg_test)
+        .collect();
+    if !mods.is_empty() && mods.iter().all(|m| m.visibility.is_empty()) {
+        return false;
+    }
+    true
+}
+
+/// Computes minimal cross-module visibility needed so `src_mod_segs` can call an item moved to
+/// `dst_mod_segs` (`pub(super)` when sharing the exact same parent module, else `pub(crate)`).
+pub(super) fn minimal_cross_module_visibility(
+    src_mod_segs: Option<&[String]>,
+    dst_mod_segs: Option<&[String]>,
+) -> &'static str {
+    if let (Some(sm), Some(dm)) = (src_mod_segs, dst_mod_segs) {
+        if !sm.is_empty() && !dm.is_empty() && sm[..sm.len() - 1] == dm[..dm.len() - 1] {
+            return "pub(super)";
+        }
+    }
+    "pub(crate)"
+}
+
 /// Computes module path segments relative to `<crate_root>/src`:
 /// - `src/lib.rs` / `src/main.rs` -> `Some([])` (represents `crate`)
 /// - `src/alpha.rs` or `src/alpha/mod.rs` -> `Some(["alpha"])`

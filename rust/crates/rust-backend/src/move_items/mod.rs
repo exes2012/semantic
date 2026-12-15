@@ -1,9 +1,9 @@
 //! Generalized AST-based Rust item mover (`refactor(operation="move_items")`).
 //!
 //! Decomposed cleanly by single responsibility:
-//! - `plan.rs`      — path/module resolution, external visibility gate, private-helper analysis
+//! - `plan.rs`      — path/module resolution, visibility inference, private-helper analysis
 //! - `conflicts.rs` — AST declaration, unrelated `use`, and trait-`impl` conflict checks
-//! - `insert.rs`    — byte-exact insertion before `#[cfg(test)]` and deduplicated `use` management
+//! - `insert.rs`    — byte-exact insertion, minimal visibility promotion, used-only `use` copying/pruning
 //! - `use_ast.rs`   — tree-sitter AST `use_declaration` flattening & rewriting
 //! - `refs.rs`      — workspace-wide caller discovery and code/macro path rewriting
 //! - `tx.rs`        — preview transaction & atomic apply/undo commit
@@ -32,10 +32,12 @@ use crate::AgentResult;
 use self::conflicts::check_destination_conflicts;
 use self::insert::{
     add_source_back_imports, build_existing_destination_content, build_new_destination_content,
+    promote_item_visibility, prune_unused_copied_uses_in_src,
 };
 use self::plan::{
-    check_external_module_visibility, find_nearest_cargo_dir, find_private_helper_dependencies,
-    find_sibling_impl_warnings, read_package_name_ident, rust_module_segments, same_path_ci,
+    check_external_module_visibility, contains_whole_word_ident, find_nearest_cargo_dir,
+    find_private_helper_dependencies, find_sibling_impl_warnings, infer_new_mod_is_pub,
+    minimal_cross_module_visibility, read_package_name_ident, rust_module_segments, same_path_ci,
 };
 use self::refs::plan_workspace_reference_updates;
 use self::tx::MoveOutcome;
@@ -45,7 +47,7 @@ struct MoveOptions {
     re_export: bool,
     register_mod: bool,
     update_references: bool,
-    visibility: String,
+    explicit_visibility: Option<String>,
     wanted_items: Vec<String>,
     wanted_ranges: Vec<(usize, usize)>,
 }
@@ -142,16 +144,43 @@ impl RustWorkspaceBackend {
             ));
         }
 
-        let extracted_blocks: Vec<&str> = selected
+        // Compute stripped source FIRST so we can detect private moved items still called by source
+        // and promote them automatically to minimal cross-module visibility (`pub(super)` / `pub(crate)`).
+        let src_stripped = remove_byte_spans(&src_content, &selected, line_ending);
+        let promo_vis = minimal_cross_module_visibility(
+            src_mod_segs.as_deref(),
+            dst_mod_segs.as_deref(),
+        );
+        let mut promoted_visibility: Vec<(String, String)> = Vec::new();
+        let moved_blocks: Vec<String> = selected
             .iter()
-            .map(|it| &src_content[it.full_start_byte..it.end_byte])
+            .map(|it| {
+                let raw = &src_content[it.full_start_byte..it.end_byte];
+                let is_promotable_kind = matches!(
+                    it.kind.as_str(),
+                    "fn" | "struct" | "enum" | "trait" | "type" | "const" | "static"
+                );
+                if !it.is_cfg_test
+                    && it.visibility.is_empty()
+                    && is_promotable_kind
+                    && contains_whole_word_ident(&src_stripped, &it.name)
+                {
+                    let promoted = promote_item_visibility(raw, promo_vis);
+                    if promoted != raw {
+                        promoted_visibility.push((it.name.clone(), promo_vis.to_string()));
+                    }
+                    promoted
+                } else {
+                    raw.to_string()
+                }
+            })
             .collect();
 
         let mut prepared: Vec<(PathBuf, String)> = Vec::new();
         let mut originals: Vec<(PathBuf, String)> = Vec::new();
         let mut created_files: Vec<PathBuf> = Vec::new();
 
-        if let Err(err) = self
+        let (copied_bindings, effective_new_mod_vis) = match self
             .stage_destination(
                 &dst_candidate,
                 &dst_rel,
@@ -160,7 +189,7 @@ impl RustWorkspaceBackend {
                 &src_content,
                 &top_items,
                 &selected,
-                &extracted_blocks,
+                &moved_blocks,
                 &moved_name_set,
                 src_mod_segs.as_deref(),
                 dst_mod_segs.as_deref(),
@@ -173,12 +202,13 @@ impl RustWorkspaceBackend {
             )
             .await
         {
-            return AgentResult::error(err);
-        }
+            Ok(res) => res,
+            Err(err) => return AgentResult::error(err),
+        };
 
-        let src_stripped = remove_byte_spans(&src_content, &selected, line_ending);
+        let src_pruned = prune_unused_copied_uses_in_src(&src_stripped, &copied_bindings, line_ending);
         let src_remaining = add_source_back_imports(
-            &src_stripped,
+            &src_pruned,
             &selected,
             &moved_symbol_names,
             dst_mod_segs.as_deref(),
@@ -202,6 +232,7 @@ impl RustWorkspaceBackend {
                 &moved_symbol_names,
                 &moved_name_set,
                 &opts,
+                &effective_new_mod_vis,
                 &mut prepared,
                 &mut originals,
                 &mut warnings,
@@ -225,6 +256,7 @@ impl RustWorkspaceBackend {
             updated_ref_files,
             warnings,
             private_deps,
+            promoted_visibility,
         })
         .await
     }
@@ -239,7 +271,7 @@ impl RustWorkspaceBackend {
         src_content: &str,
         top_items: &[TopItem],
         selected: &[&TopItem],
-        extracted_blocks: &[&str],
+        moved_blocks: &[String],
         moved_name_set: &HashSet<String>,
         src_mod_segs: Option<&[String]>,
         dst_mod_segs: Option<&[String]>,
@@ -249,7 +281,7 @@ impl RustWorkspaceBackend {
         prepared: &mut Vec<(PathBuf, String)>,
         originals: &mut Vec<(PathBuf, String)>,
         created_files: &mut Vec<PathBuf>,
-    ) -> Result<(), String> {
+    ) -> Result<(HashSet<String>, String), String> {
         if dst_exists {
             let dst_existing = tokio::fs::read_to_string(dst_candidate)
                 .await
@@ -269,11 +301,11 @@ impl RustWorkspaceBackend {
                     conflicts.join("\n  - ")
                 ));
             }
-            let dst_updated = build_existing_destination_content(
+            let (dst_updated, copied_bindings) = build_existing_destination_content(
                 &dst_existing,
                 src_content,
                 top_items,
-                extracted_blocks,
+                moved_blocks,
                 moved_name_set,
                 src_mod_segs,
                 dst_mod_segs,
@@ -282,23 +314,38 @@ impl RustWorkspaceBackend {
             );
             originals.push((dst_candidate.to_path_buf(), dst_existing));
             prepared.push((dst_candidate.to_path_buf(), dst_updated));
-            return Ok(());
+            return Ok((copied_bindings, String::new()));
         }
 
-        let dst_content = build_new_destination_content(
+        let (dst_content, copied_bindings) = build_new_destination_content(
             src_content,
             top_items,
-            extracted_blocks,
+            moved_blocks,
+            moved_name_set,
+            dst_mod_segs,
             opts.copy_imports,
             line_ending,
         );
         created_files.push(dst_candidate.to_path_buf());
         prepared.push((dst_candidate.to_path_buf(), dst_content));
 
+        let mut effective_vis = opts
+            .explicit_visibility
+            .clone()
+            .unwrap_or_else(|| "pub".to_string());
         if opts.register_mod {
             if let Some(parent_mod) = find_parent_mod_file(dst_candidate) {
                 if let Ok(parent_orig) = tokio::fs::read_to_string(&parent_mod).await {
-                    let is_pub = opts.visibility == "pub";
+                    let is_pub = infer_new_mod_is_pub(
+                        &parent_mod,
+                        &parent_orig,
+                        opts.explicit_visibility.as_deref(),
+                    );
+                    effective_vis = if is_pub {
+                        "pub".to_string()
+                    } else {
+                        String::new()
+                    };
                     let parent_updated =
                         insert_rust_mod_declaration(&parent_orig, dst_stem, is_pub);
                     if parent_updated != parent_orig {
@@ -308,7 +355,7 @@ impl RustWorkspaceBackend {
                 }
             }
         }
-        Ok(())
+        Ok((copied_bindings, effective_vis))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -326,6 +373,7 @@ impl RustWorkspaceBackend {
         moved_symbol_names: &[String],
         moved_name_set: &HashSet<String>,
         opts: &MoveOptions,
+        effective_new_mod_vis: &str,
         prepared: &mut Vec<(PathBuf, String)>,
         originals: &mut Vec<(PathBuf, String)>,
         warnings: &mut Vec<String>,
@@ -367,7 +415,7 @@ impl RustWorkspaceBackend {
                 dm,
                 dst_exists,
                 opts.register_mod,
-                &opts.visibility,
+                effective_new_mod_vis,
             ) {
                 return Err(format!(
                     "Cannot rewrite external caller(s) [{}] to destination '{}': module '{}' declared in '{}' is not `pub` (inaccessible outside crate '{}'). Make '{}' `pub mod` or pass arguments.reExport=true to keep a `pub use` re-export at '{}'.",
@@ -452,18 +500,17 @@ fn parse_move_options(params: &Value, dst_exists: bool) -> Result<MoveOptions, S
     let re_export = parse_bool_opt(params, "reExport").unwrap_or(false);
     let register_mod = parse_bool_opt(params, "registerMod").unwrap_or(!dst_exists);
     let update_references = parse_bool_opt(params, "updateReferences").unwrap_or(!re_export);
-    let visibility = get_arg_str(params, "visibility")
+    let explicit_visibility = get_arg_str(params, "visibility")
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("pub")
-        .to_string();
+        .map(ToString::to_string);
 
     Ok(MoveOptions {
         copy_imports,
         re_export,
         register_mod,
         update_references,
-        visibility,
+        explicit_visibility,
         wanted_items,
         wanted_ranges,
     })

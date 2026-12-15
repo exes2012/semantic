@@ -276,28 +276,38 @@ async fn wave9_bg_cargo_check_attaches_errors_and_ok_to_next_tool_call() {
         edit_bad.data
     );
 
-    // 2. Wait for background cargo check to complete, then call ANY next tool (`read`).
+    // 2. Wait for background cargo check to complete, then call `workspace(action="status")`
+    //    (proves bgVerify attaches to workspace calls AND errors are deduplicated under --all-targets!).
     assert!(
         hub.wait_bg_verify_for_root(root, std::time::Duration::from_secs(30))
             .await,
         "bg cargo check did not finish in time"
     );
-    let next_read = hub
-        .dispatch("read", json!({ "target": "src/lib.rs:1-3" }))
+    let status_res = hub
+        .dispatch("workspace", json!({ "action": "status" }))
         .await;
-    assert_eq!(next_read.status, "ok");
-    let bg = next_read
+    assert_eq!(status_res.status, "ok");
+    let bg = status_res
         .data
         .as_ref()
         .unwrap()
         .get("bgVerify")
-        .expect("bgVerify must attach to next tool response");
+        .expect("bgVerify must attach to workspace(action=status) response");
     assert_eq!(bg["status"], "failed", "expected failed bgVerify: {bg:?}");
-    assert!(bg["errorCount"].as_u64().unwrap_or(0) >= 1);
-    let rendered = semantic::format::render_compact("read", &next_read);
+    assert_eq!(
+        bg["errorCount"].as_u64().unwrap_or(0),
+        1,
+        "E0308 must be deduplicated across lib + test targets (not emitted twice): {bg:?}"
+    );
+    let rendered = semantic::format::render_compact("workspace", &status_res);
     assert!(
         rendered.contains("BG CARGO CHECK FAILED") && rendered.contains("E0308"),
-        "rendered next response must surface E0308 cleanly:\n{rendered}"
+        "rendered workspace(status) response must surface E0308 cleanly:\n{rendered}"
+    );
+    assert_eq!(
+        rendered.matches("E0308").count(),
+        1,
+        "E0308 must appear once (no duplicates):\n{rendered}"
     );
 
     // 3. One-shot drain: subsequent call must NOT repeat the already-delivered report.
@@ -376,9 +386,9 @@ async fn wave9_unread_symbol_map_large_content_and_honest_macro_zero() {
 
     let hub = Hub::discover(Some(root), None).unwrap();
 
-    // A) Truncated `read(range)` stays < 9.5 KB AND surfaces UNREAD SYMBOLS + view="body" + 1-shot read_file tip.
+    // A) Truncated `read(range)` with inline budget stays < 9.5 KB AND surfaces UNREAD SYMBOLS + view="body" + 1-shot read_file tip.
     let range_res = hub
-        .dispatch("read", json!({ "target": "src/big.rs:1-260", "view": "range" }))
+        .dispatch("read", json!({ "target": "src/big.rs:1-260", "view": "range", "budget": 8500 }))
         .await;
     assert_eq!(range_res.status, "ok");
     let rendered_range = semantic::format::render_compact("read", &range_res);
@@ -475,6 +485,101 @@ async fn wave9_unread_symbol_map_large_content_and_honest_macro_zero() {
     assert!(
         !ok_text.contains("If you work around this"),
         "clean response must not append feedback noise: {ok_text}"
+    );
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn wave10_explicit_large_ranges_content_800_map_and_text_pipe_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"large_range_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    // 920-line file (~34 bytes/line => 800 lines ~ 28 KB < 44 KB) with a distinct symbol right past line 800.
+    let mut huge = String::from("pub fn early_symbol_001() -> usize { 1 }\n");
+    for i in 2..=804 {
+        huge.push_str(&format!("pub fn row_{i:04}() -> usize {{ {i} }}\n"));
+    }
+    huge.push_str("pub fn tail_symbol_805() -> usize {\n    805\n}\n");
+    for i in 808..=920 {
+        huge.push_str(&format!("pub fn after_{i:04}() -> usize {{ {i} }}\n"));
+    }
+    fs::write(root.join("src/lib.rs"), &huge).unwrap();
+
+    let hub = Hub::discover(Some(root), None).unwrap();
+
+    // 1. All 3 explicit large range forms (`startLine`/`endLine` with view="range", without view, and `file:1-700`)
+    //    must deliver all 700 lines (~25 KB) instead of truncating at ~183 lines / 8.5 KB!
+    for (label, params) in [
+        (
+            "view=range + startLine/endLine",
+            json!({ "target": "src/lib.rs", "view": "range", "startLine": 1, "endLine": 700 }),
+        ),
+        (
+            "no view + startLine/endLine",
+            json!({ "target": "src/lib.rs", "startLine": 1, "endLine": 700 }),
+        ),
+        (
+            "target file:1-700",
+            json!({ "target": "src/lib.rs:1-700" }),
+        ),
+    ] {
+        let res = hub.dispatch("read", params).await;
+        assert_eq!(res.status, "ok", "[{label}] failed: {}", res.summary);
+        let data = res.data.as_ref().unwrap();
+        assert_eq!(data["endLine"], json!(700), "[{label}] must reach line 700, got: {}", res.summary);
+        assert_eq!(data["truncated"], json!(false), "[{label}] must not truncate at 8.5 KB");
+        let rendered = semantic::format::render_compact("read", &res);
+        assert!(
+            rendered.len() > 15_000,
+            "[{label}] expected >15 KB output, got {} bytes",
+            rendered.len()
+        );
+    }
+
+    // 2. `view="content"` on a 920-line file stops at line 800 AND emits nextStartLine=801 + UNREAD SYMBOLS!
+    let content_res = hub
+        .dispatch("read", json!({ "target": "src/lib.rs", "view": "content" }))
+        .await;
+    assert_eq!(content_res.status, "ok");
+    let cdata = content_res.data.as_ref().unwrap();
+    assert_eq!(cdata["endLine"], json!(800));
+    assert_eq!(cdata["truncated"], json!(true));
+    assert_eq!(cdata["nextStartLine"], json!(801));
+    assert!(cdata["totalLines"].as_u64().unwrap_or(0) >= 920);
+    let rendered_content = semantic::format::render_compact("read", &content_res);
+    assert!(
+        rendered_content.contains("startLine=801")
+            && rendered_content.contains("UNREAD SYMBOLS")
+            && rendered_content.contains("tail_symbol_805"),
+        "view=content cut at 800 lines must emit continuation hint + UNREAD SYMBOLS:\n{}",
+        &rendered_content[rendered_content.len().saturating_sub(800)..]
+    );
+
+    // 3. `search(kind="text", query="tail_symbol_805|early_symbol_001")` auto-retries as regex instead of returning 0 of 0!
+    let pipe_res = hub
+        .dispatch(
+            "search",
+            json!({ "query": "tail_symbol_805|early_symbol_001", "kind": "text" }),
+        )
+        .await;
+    assert_eq!(pipe_res.status, "ok");
+    let pdata = pipe_res.data.as_ref().unwrap();
+    assert_eq!(pdata["regexFallback"], json!(true), "expected regexFallback=true: {pdata:?}");
+    assert!(
+        pdata["total"].as_u64().unwrap_or(0) >= 2,
+        "expected >=2 hits from pipe fallback, got: {pdata:?}"
+    );
+    assert!(
+        pipe_res.summary.contains("kind=\"regex\"") && pipe_res.summary.contains("'|'"),
+        "summary must explain regex fallback: {}",
+        pipe_res.summary
     );
 
     hub.shutdown().await;

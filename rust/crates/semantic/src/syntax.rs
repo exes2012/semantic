@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use tree_sitter::{Node, Parser};
 
 use crate::file_cache::read_cached_text_file;
@@ -154,6 +154,10 @@ pub fn read_file_range(
     read_file_range_opts(path, anchor_root, start_line, end_line, budget, false)
 }
 
+/// Explicit line ranges with span >= this threshold use the 44 KB ceiling so agents
+/// requesting `1-700` / `startLine=1, endLine=300` get one clean spill instead of 4-11 paging turns.
+const EXPLICIT_LARGE_RANGE_MIN_LINES: usize = 180;
+
 /// Reads an explicit line range directly from disk, optionally omitting Rust `#[cfg(test)]` blocks.
 pub fn read_file_range_opts(
     path: &Path,
@@ -163,8 +167,16 @@ pub fn read_file_range_opts(
     budget: Option<usize>,
     exclude_tests: bool,
 ) -> AgentResult {
-    let effective_budget =
-        budget.or_else(|| Some(crate::client_budget::current_budget().inline_read));
+    let explicit_large_range = budget.is_none()
+        && end_line
+            .is_some_and(|e| e.saturating_sub(start_line).saturating_add(1) >= EXPLICIT_LARGE_RANGE_MIN_LINES);
+    let effective_budget = budget.or_else(|| {
+        if explicit_large_range {
+            Some(crate::unread_map::EXPLICIT_CONTENT_MAX_CHARS)
+        } else {
+            Some(crate::client_budget::current_budget().inline_read)
+        }
+    });
     let text = match read_text_file_safe(path, anchor_root) {
         Ok(t) => t,
         Err(msg) => return AgentResult::error(msg),
@@ -320,7 +332,43 @@ pub fn read_file_content_opts(
     // Explicit `view="content"` requests full-file text; allow up to 44 KB (~800 lines) so
     // clients spill once cleanly (1 turn) instead of forcing 4-11 range-paging turns.
     let content_budget = budget.or(Some(crate::unread_map::EXPLICIT_CONTENT_MAX_CHARS));
-    read_file_range_opts(path, anchor_root, start, Some(end), content_budget, exclude_tests)
+    let mut res = read_file_range_opts(path, anchor_root, start, Some(end), content_budget, exclude_tests);
+
+    // If `view="content"` stopped at the default line cap (e.g. 800 lines) before EOF, mark as
+    // truncated and attach `nextStartLine` + `UNREAD SYMBOLS` covering the remaining lines!
+    if let Some(Value::Object(ref mut data)) = res.data {
+        let actual_end = data.get("endLine").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let total_lines = data.get("totalLines").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let already_truncated = data.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+        if actual_end > 0 && actual_end < total_lines {
+            if !already_truncated {
+                data.insert("truncated".to_string(), json!(true));
+            }
+            let next_start = actual_end + 1;
+            data.insert("nextStartLine".to_string(), json!(next_start));
+            data.insert("requestedEndLine".to_string(), json!(total_lines));
+            data.insert(
+                "absPath".to_string(),
+                json!(path.to_string_lossy().replace('\\', "/")),
+            );
+            if data.get("unreadSymbols").is_none() {
+                if let Ok(text) = read_text_file_safe(path, anchor_root) {
+                    let (unread_syms, total_unread) = crate::unread_map::build_unread_symbols(
+                        path,
+                        &text,
+                        next_start,
+                        total_lines,
+                        exclude_tests,
+                    );
+                    if !unread_syms.is_empty() {
+                        data.insert("unreadSymbols".to_string(), json!(unread_syms));
+                        data.insert("unreadSymbolsTotal".to_string(), json!(total_unread));
+                    }
+                }
+            }
+        }
+    }
+    res
 }
 
 /// Extracts tree-sitter declarations for Rust, C#, TypeScript/JS, or Angular HTML files.

@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 use crate::discovery::{glob_matches, is_ignored_dir};
 use crate::routing::split_known_alias;
 use crate::types::{
-    lexical_normalize, relative_forward, strip_prefix_ci_path, AgentResult, WorkspaceUnit,
+    lexical_normalize, relative_forward, strip_prefix_ci_path, AgentResult, AgentResultExt,
+    WorkspaceUnit,
 };
 
 const MAX_COLLECTED_HITS: usize = 5000;
@@ -357,6 +358,38 @@ pub fn run_fast_search(
     });
 
     let raw_total = ranked.len();
+    // Auto-fallback: when `kind="text"` with `|` alternation returns 0 literal hits (a very common
+    // agent mistake when intending regex OR), retry once as `kind="regex"` and mark clearly.
+    if !is_regex && raw_total == 0 && query.contains('|') {
+        let mut regex_probe = RegexMatcherBuilder::new();
+        regex_probe
+            .fixed_strings(false)
+            .case_insensitive(ignore_case)
+            .word(whole_word);
+        if regex_probe.build(query).is_ok() {
+            let mut regex_params = params.clone();
+            if let Some(map) = regex_params.as_object_mut() {
+                map.insert("kind".to_string(), json!("regex"));
+            }
+            let mut fallback = run_fast_search(anchor_root, units, &regex_params);
+            let fb_total = fallback
+                .data
+                .as_ref()
+                .and_then(|d| d.get("total"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if !fallback.is_error() && fb_total > 0 {
+                if let Some(Value::Object(ref mut map)) = fallback.data {
+                    map.insert("regexFallback".to_string(), json!(true));
+                }
+                fallback.summary = format!(
+                    "{} (kind=\"text\" found 0 literal hits; auto-retried as kind=\"regex\" due to '|').",
+                    fallback.summary.trim_end_matches('.')
+                );
+                return fallback;
+            }
+        }
+    }
     let dropped = raw_total.saturating_sub(MAX_COLLECTED_HITS);
     if dropped > 0 {
         ranked.truncate(MAX_COLLECTED_HITS);

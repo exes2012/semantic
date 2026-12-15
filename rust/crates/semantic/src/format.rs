@@ -769,6 +769,32 @@ fn render_refactor(data: &Value, out: &mut String) {
             out.push_str(&format!("\nambiguousImports: {}", names.join(", ")));
         }
     }
+    if let Some(promoted) = data.get("promotedVisibility").and_then(Value::as_array) {
+        let names: Vec<String> = promoted
+            .iter()
+            .filter_map(|v| {
+                if let Some(s) = v.as_str() {
+                    Some(s.to_string())
+                } else {
+                    let item = v.get("item").and_then(Value::as_str)?;
+                    let vis = v.get("visibility").and_then(Value::as_str)?;
+                    Some(format!("{item} -> {vis}"))
+                }
+            })
+            .collect();
+        if !names.is_empty() {
+            out.push_str(&format!("\npromotedVisibility: {}", names.join(", ")));
+        }
+    }
+    if let Some(warnings) = data.get("warnings").and_then(Value::as_array) {
+        let items: Vec<&str> = warnings.iter().filter_map(Value::as_str).collect();
+        if !items.is_empty() {
+            out.push_str("\nwarnings:");
+            for w in items {
+                out.push_str(&format!("\n  - {w}"));
+            }
+        }
+    }
 
     if let Some(diags) = data
         .get("receipt")
@@ -844,7 +870,12 @@ fn render_refactor(data: &Value, out: &mut String) {
                 out.push_str(s);
                 emitted_lines += 1;
             } else if let Some(file) = entry.get("file").and_then(Value::as_str) {
-                out.push_str(&format!("\ndiff {file}:"));
+                let new_tag = if entry.get("newFile").and_then(Value::as_bool) == Some(true) {
+                    " (new file)"
+                } else {
+                    ""
+                };
+                out.push_str(&format!("\ndiff {file}{new_tag}:"));
                 emitted_lines += 1;
                 if let Some(changes) = entry.get("changes").and_then(Value::as_array) {
                     for ch in changes {

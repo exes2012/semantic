@@ -43,7 +43,10 @@ impl Hub {
             self.touch_context_guarded(&primary)
         };
 
-        match action.as_str() {
+        let explicit_ws_requested =
+            str_param(&params, "workspace").is_some() || str_param(&params, "root").is_some();
+
+        let mut res = match action.as_str() {
             "status" => {
                 // Probe warm C# daemons asynchronously so `degraded: true` is accurately surfaced!
                 let mut any_degraded = false;
@@ -109,7 +112,27 @@ impl Hub {
                 ctx.forward_single_tool("workspace", params, target.as_deref())
                     .await
             }
+        };
+
+        if !matches!(action.as_str(), "shutdown" | "close") {
+            let mut report = ctx.bg_verify.take_completed();
+            if report.is_none() && action == "status" && !explicit_ws_requested {
+                let contexts: Vec<Arc<WorkspaceContext>> = {
+                    let guard = self.contexts.read().unwrap_or_else(|e| e.into_inner());
+                    guard.values().map(|e| Arc::clone(&e.ctx)).collect()
+                };
+                for other in contexts {
+                    if let Some(found) = other.bg_verify.take_completed() {
+                        report = Some(found);
+                        break;
+                    }
+                }
+            }
+            if let Some(found) = report {
+                crate::bg_verify_hook::attach_report(&mut res, found);
+            }
         }
+        res
     }
 
     async fn handle_workspace_close(&self, target: Option<&str>) -> AgentResult {

@@ -107,6 +107,26 @@ impl EdgeFixture {
         );
     }
 
+    fn assert_cargo_check_deny_warnings(&self, label: &str) {
+        let mut cmd = Command::new("cargo");
+        cmd.arg("check");
+        if self.is_workspace {
+            cmd.arg("--workspace");
+        }
+        cmd.arg("--all-targets")
+            .env("CARGO_TARGET_DIR", shared_cargo_target_dir())
+            .env("RUSTFLAGS", "-D warnings")
+            .current_dir(&self.root);
+        let out = cmd.output().expect("cargo check -D warnings must launch");
+        assert!(
+            out.status.success(),
+            "[{label}] cargo check -D warnings FAILED (exit {:?}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
     fn read(&self, rel: &str) -> String {
         std::fs::read_to_string(self.root.join(rel)).unwrap()
     }
@@ -544,4 +564,178 @@ async fn edge8_paths_inside_macros_assert_eq_and_vec_are_rewritten_and_compile()
     assert_eq!(fx.read("src/caller.rs"), caller_rs);
     assert_eq!(fx.read("src/lib.rs"), lib_rs);
     fx.assert_cargo_check_passes("macros after undo");
+}
+
+#[tokio::test]
+async fn edge9_binary_crate_private_fns_minimal_imports_mod_decl_and_exact_diffs() {
+    let main_rs = "mod bridge;\n\nfn main() {\n    println!(\"{}\", bridge::run());\n}\n";
+    let bridge_rs = "\
+use std::collections::HashMap;
+use std::fmt::Display;
+use std::path::PathBuf;
+
+pub fn run() -> String {
+    let path = PathBuf::from(\"demo\");
+    let reqs = extract_request_ids(\"req\");
+    let resps = extract_response_ids(\"resp\");
+    format!(\"{}:{}:{}\", path.display(), reqs.len(), resps.len())
+}
+
+fn extract_request_ids(raw: &str) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    map.insert(fmt_label(raw), 1);
+    map
+}
+
+fn extract_response_ids(raw: &str) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    map.insert(fmt_label(raw), 2);
+    map
+}
+
+fn fmt_label<T: Display + ?Sized>(v: &T) -> String {
+    format!(\"{v}\")
+}
+";
+
+    let fx = EdgeFixture::single_crate(
+        "bin_bridge",
+        &[("src/main.rs", main_rs), ("src/bridge.rs", bridge_rs)],
+    );
+    fx.assert_cargo_check_deny_warnings("bin_bridge baseline");
+
+    let backend = fx.backend();
+    let move_args = json!({
+        "operation": "move_items",
+        "target": "src/bridge.rs",
+        "mode": "preview",
+        "arguments": {
+            "to": "src/jsonrpc_ids.rs",
+            "items": ["extract_request_ids", "extract_response_ids", "fmt_label"]
+        }
+    });
+
+    // Helper: verify EVERY diff entry corresponds to its OWN file (never shifted by 1!).
+    let assert_exact_diffs = |label: &str, data: &serde_json::Value| {
+        let diffs = data["diffs"].as_array().expect("diffs must be an array");
+        assert_eq!(diffs.len(), 3, "[{label}] expected 3 diffs, got: {diffs:?}");
+
+        let by_file = |needle: &str| -> &serde_json::Value {
+            diffs
+                .iter()
+                .find(|d| d["file"].as_str().unwrap_or("").ends_with(needle))
+                .unwrap_or_else(|| panic!("[{label}] missing diff for {needle}: {diffs:?}"))
+        };
+
+        let diff_text = |entry: &serde_json::Value| -> String {
+            entry["changes"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default()
+        };
+
+        let d_dst = by_file("src/jsonrpc_ids.rs");
+        let dst_diff = diff_text(d_dst);
+        assert_eq!(d_dst["newFile"], json!(true), "[{label}] jsonrpc_ids.rs must be marked newFile");
+        assert!(
+            dst_diff.contains("pub(super) fn extract_request_ids")
+                && dst_diff.contains("pub(super) fn extract_response_ids")
+                && dst_diff.contains("use std::collections::HashMap;")
+                && dst_diff.contains("use std::fmt::Display;")
+                && !dst_diff.contains("PathBuf")
+                && !dst_diff.contains("mod bridge"),
+            "[{label}] jsonrpc_ids.rs diff mismatched or shifted:\n{dst_diff}"
+        );
+
+        let d_main = by_file("src/main.rs");
+        let main_diff = diff_text(d_main);
+        assert!(
+            main_diff.contains("+mod jsonrpc_ids;")
+                && !main_diff.contains("pub mod jsonrpc_ids")
+                && !main_diff.contains("extract_request_ids")
+                && !main_diff.contains("HashMap"),
+            "[{label}] main.rs diff mismatched or shifted:\n{main_diff}"
+        );
+
+        let d_bridge = by_file("src/bridge.rs");
+        let bridge_diff = diff_text(d_bridge);
+        assert!(
+            bridge_diff.contains("-fn extract_request_ids")
+                && bridge_diff.contains("use crate::jsonrpc_ids::{")
+                && !bridge_diff.contains("mod jsonrpc_ids;"),
+            "[{label}] bridge.rs diff mismatched or shifted:\n{bridge_diff}"
+        );
+    };
+
+    // 1. Preview: zero disk writes + exact non-shifted per-file diffs.
+    let prev = backend.handle_tool("refactor", move_args.clone()).await;
+    assert_eq!(prev.status, "ok", "preview failed: {}", prev.summary);
+    assert!(!fx.root.join("src/jsonrpc_ids.rs").exists(), "preview must not create destination file");
+    assert_eq!(fx.read("src/main.rs"), main_rs, "preview must not touch main.rs");
+    assert_eq!(fx.read("src/bridge.rs"), bridge_rs, "preview must not touch bridge.rs");
+    assert_exact_diffs("preview", prev.data.as_ref().unwrap());
+
+    // 2. Apply: exact non-shifted diffs, `mod jsonrpc_ids;` in main.rs, `pub(super)` promotion,
+    //    only used `use` statements copied & moved-only imports pruned, compiles under -D warnings!
+    let mut apply_args = move_args;
+    apply_args["mode"] = json!("apply");
+    let res = backend.handle_tool("refactor", apply_args).await;
+    assert_eq!(res.status, "ok", "apply failed: {}", res.summary);
+    let data = res.data.as_ref().unwrap();
+    assert_eq!(data["mode"], json!("applied"));
+    assert_exact_diffs("apply", data);
+
+    let promoted = data["promotedVisibility"]
+        .as_array()
+        .expect("promotedVisibility must list promoted private items");
+    assert_eq!(promoted.len(), 2, "expected exactly 2 promoted fns (not fmt_label): {promoted:?}");
+    assert!(
+        promoted.iter().any(|p| p["item"] == "extract_request_ids" && p["visibility"] == "pub(super)")
+            && promoted.iter().any(|p| p["item"] == "extract_response_ids" && p["visibility"] == "pub(super)"),
+        "expected pub(super) promotion for both fns: {promoted:?}"
+    );
+
+    let main_after = fx.read("src/main.rs");
+    assert!(
+        main_after.contains("mod jsonrpc_ids;") && !main_after.contains("pub mod jsonrpc_ids"),
+        "main.rs must register private `mod jsonrpc_ids;`, got:\n{main_after}"
+    );
+
+    let dst_after = fx.read("src/jsonrpc_ids.rs");
+    assert!(
+        dst_after.contains("pub(super) fn extract_request_ids")
+            && dst_after.contains("pub(super) fn extract_response_ids")
+            && !dst_after.contains("pub(super) fn fmt_label")
+            && dst_after.contains("use std::collections::HashMap;")
+            && dst_after.contains("use std::fmt::Display;")
+            && !dst_after.contains("PathBuf"),
+        "jsonrpc_ids.rs must contain promoted fns (keeping internal helper private) and ONLY needed imports:\n{dst_after}"
+    );
+
+    let bridge_after = fx.read("src/bridge.rs");
+    assert!(
+        bridge_after.contains("use std::path::PathBuf;")
+            && !bridge_after.contains("use std::collections::HashMap;")
+            && !bridge_after.contains("use std::fmt::Display;"),
+        "bridge.rs must keep PathBuf and prune moved-only imports:\n{bridge_after}"
+    );
+
+    // Crucial: `-D warnings` fails on BOTH E0603 AND unused_imports!
+    fx.assert_cargo_check_deny_warnings("bin_bridge after apply");
+
+    // 3. Undo restores byte-for-byte and removes the created file.
+    let undo_id = data["undoId"].as_str().unwrap().to_string();
+    let undo = backend
+        .handle_tool("refactor", json!({ "operation": "undo", "target": undo_id }))
+        .await;
+    assert_eq!(undo.status, "ok", "undo failed: {}", undo.summary);
+    assert!(!fx.root.join("src/jsonrpc_ids.rs").exists(), "undo must delete jsonrpc_ids.rs");
+    assert_eq!(fx.read("src/main.rs"), main_rs);
+    assert_eq!(fx.read("src/bridge.rs"), bridge_rs);
+    fx.assert_cargo_check_deny_warnings("bin_bridge after undo");
 }
