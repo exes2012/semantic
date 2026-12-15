@@ -155,13 +155,16 @@ pub(crate) fn scan_macro_text_candidates(
         return Vec::new();
     }
 
-    let started = Instant::now();
-    let budget = Duration::from_millis(80);
     let files = enumerate_workspace_files(search_root, workspace_root, &["rs"]);
+    let started = Instant::now();
+    let budget = Duration::from_millis(500);
+    let mut parser = tree_sitter::Parser::new();
+    let lang: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+    let parser_ok = parser.set_language(&lang).is_ok();
     let mut macro_hits: Vec<MacroTextHit> = Vec::new();
     let mut plain_hits: Vec<MacroTextHit> = Vec::new();
 
-    for path in files.into_iter().take(600) {
+    for path in files.into_iter().take(1_200) {
         if started.elapsed() >= budget {
             break;
         }
@@ -172,7 +175,16 @@ pub(crate) fn scan_macro_text_candidates(
             continue;
         }
 
-        let macro_line_spans = collect_macro_invocation_line_spans(&content);
+        // Only parse AST when file actually contains a macro call (`!(`/`![`/`!{`) or attribute (`#[`).
+        let has_macro_syntax = content.contains("!(")
+            || content.contains("![")
+            || content.contains("!{")
+            || content.contains("#[");
+        let macro_line_spans = if parser_ok && has_macro_syntax {
+            collect_macro_invocation_line_spans(&mut parser, &content)
+        } else {
+            Vec::new()
+        };
         let rel = path
             .strip_prefix(workspace_root)
             .unwrap_or(&path)
@@ -238,28 +250,40 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn collect_macro_invocation_line_spans(source: &str) -> Vec<(usize, usize)> {
-    let mut parser = tree_sitter::Parser::new();
-    let lang: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
-    if parser.set_language(&lang).is_err() {
-        return Vec::new();
-    }
+fn collect_macro_invocation_line_spans(
+    parser: &mut tree_sitter::Parser,
+    source: &str,
+) -> Vec<(usize, usize)> {
     let Some(tree) = parser.parse(source, None) else {
         return Vec::new();
     };
     let mut spans = Vec::new();
+    // Walk ONLY item-level scopes (`source_file` and `mod { ... }` `declaration_list`) so
+    // item-defining macros (`define_ids!`, `bitflags!`, `lazy_static!`) are matched without
+    // false positives from `assert_eq!` / `format!` / `vec!` inside function bodies.
     let mut stack = vec![tree.root_node()];
     while let Some(node) = stack.pop() {
-        let kind = node.kind();
-        if matches!(kind, "macro_invocation" | "macro_definition" | "attribute_item") {
-            let s = node.start_position().row + 1;
-            let e = node.end_position().row + 1;
-            spans.push((s, e));
-            continue;
-        }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            stack.push(child);
+            match child.kind() {
+                "macro_invocation" => {
+                    let s = child.start_position().row + 1;
+                    let e = child.end_position().row + 1;
+                    spans.push((s, e));
+                }
+                "expression_statement" => {
+                    stack.push(child);
+                }
+                "mod_item" => {
+                    let mut mc = child.walk();
+                    for sub in child.children(&mut mc) {
+                        if sub.kind() == "declaration_list" {
+                            stack.push(sub);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
     spans
@@ -306,15 +330,24 @@ pub fn unrelated() {}
         let root = dir.path();
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(
-            root.join("src/types.rs"),
+            root.join("src/a_callers.rs"),
+            "pub fn check() {\n    assert_eq!(TrackId(1), TrackId(1));\n    let _ = format!(\"{:?}\", TrackId(2));\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/z_types.rs"),
             "macro_rules! define_id {\n    ($($name:ident),*) => { $(pub struct $name(pub u64);)* };\n}\n\ndefine_id!(\n    TrackId,\n    ClipId\n);\n",
         )
         .unwrap();
 
         let hits = scan_macro_text_candidates(root, root, "TrackId", 10);
-        assert_eq!(hits.len(), 1, "expected macro hit: {hits:?}");
-        assert_eq!(hits[0].file, "src/types.rs");
+        assert!(!hits.is_empty(), "expected macro hit: {hits:?}");
+        assert_eq!(hits[0].file, "src/z_types.rs", "item-level macro must rank #1 ahead of fn-body assert_eq!: {hits:?}");
         assert_eq!(hits[0].line, 6);
-        assert!(hits[0].in_macro, "hit inside define_id! must be flagged in_macro=true");
+        assert!(hits[0].in_macro, "hit inside item-level define_id! must be flagged in_macro=true");
+        assert!(
+            hits.iter().skip(1).all(|h| !h.in_macro),
+            "fn-body assert_eq!/format! must NOT be flagged as item-defining macro: {hits:?}"
+        );
     }
 }
