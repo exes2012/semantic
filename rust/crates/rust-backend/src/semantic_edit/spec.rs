@@ -4,6 +4,8 @@ use serde_json::Value;
 
 use crate::backend::get_arg_str;
 
+use super::patch_diag::{parse_line_hint, parse_occurrence_selector, OccurrenceSelector};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum VerifyMode {
     None,
@@ -20,6 +22,8 @@ pub(super) struct SemanticEditSpec {
     pub(super) overwrite: bool,
     pub(super) register_mod: bool,
     pub(super) pub_mod: bool,
+    pub(super) occurrence: OccurrenceSelector,
+    pub(super) line_hint: Option<usize>,
 }
 
 pub(super) struct WorkingFile {
@@ -111,6 +115,8 @@ pub(super) fn parse_single_edit_spec(
     let overwrite = parse_bool_arg(obj, "overwrite", false);
     let register_mod = parse_bool_arg(obj, "registerMod", true);
     let pub_mod = parse_bool_arg(obj, "pubMod", true);
+    let occurrence = parse_occurrence_selector(obj)?;
+    let line_hint = parse_line_hint(obj);
 
     if old_text.is_none() && code.as_deref().is_none_or(|c| c.trim().is_empty()) {
         return Err(
@@ -134,6 +140,8 @@ pub(super) fn parse_single_edit_spec(
         overwrite,
         register_mod,
         pub_mod,
+        occurrence,
+        line_hint,
     })
 }
 
@@ -142,14 +150,16 @@ pub(super) fn parse_verify_mode(params: &Value) -> VerifyMode {
         .get("verify")
         .or_else(|| params.get("arguments").and_then(|a| a.get("verify")));
     match raw {
+        None => VerifyMode::LspOnly,
         Some(Value::Bool(false)) => VerifyMode::None,
-        Some(Value::Bool(true)) | None => VerifyMode::Full,
+        Some(Value::Bool(true)) => VerifyMode::Full,
         Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "false" | "0" | "no" | "none" | "off" => VerifyMode::None,
-            "lsp" | "fast" => VerifyMode::LspOnly,
-            _ => VerifyMode::Full,
+            "lsp" | "fast" | "lsp-only" => VerifyMode::LspOnly,
+            "cargo" | "full" | "true" | "1" | "yes" => VerifyMode::Full,
+            _ => VerifyMode::LspOnly,
         },
-        _ => VerifyMode::Full,
+        _ => VerifyMode::LspOnly,
     }
 }
 

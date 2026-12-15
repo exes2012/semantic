@@ -1,184 +1,30 @@
 use crate::syntax::parse_declarations;
 
+#[cfg(test)]
 pub(super) fn apply_scoped_text_patch(
     full: &str,
     span_lines: Option<(usize, usize)>,
     old_text: &str,
     new_text: &str,
 ) -> Result<String, String> {
-    let (byte_start, byte_end) = match span_lines {
-        Some((s, e)) => line_span_to_bytes(full, s, e)?,
-        None => (0, full.len()),
-    };
-    let slice = &full[byte_start..byte_end];
-
-    let (eff_old, eff_new) = if slice.contains(old_text) {
-        (old_text.to_string(), new_text.to_string())
-    } else if full.contains("\r\n") && !old_text.contains("\r\n") {
-        (
-            old_text.replace('\n', "\r\n"),
-            new_text.replace("\r\n", "\n").replace('\n', "\r\n"),
-        )
-    } else {
-        (old_text.to_string(), new_text.to_string())
-    };
-
-    let Some(first) = slice.find(&eff_old) else {
-        let line_ending = if full.contains("\r\n") { "\r\n" } else { "\n" };
-        return try_apply_indent_tolerant_patch(
-            full,
-            byte_start,
-            slice,
-            old_text,
-            new_text,
-            line_ending,
-        );
-    };
-    let search_after = first + eff_old.len().max(1);
-    if slice[search_after..].contains(&eff_old) {
-        return Err(
-            "arguments.oldText matched multiple locations inside the target scope; include more surrounding text or narrow the target."
-                .to_string(),
-        );
-    }
-
-    let abs_start = byte_start + first;
-    let abs_end = abs_start + eff_old.len();
-    let mut out = String::with_capacity(full.len() + eff_new.len());
-    out.push_str(&full[..abs_start]);
-    out.push_str(&eff_new);
-    out.push_str(&full[abs_end..]);
-    Ok(out)
-}
-
-struct SliceLine<'a> {
-    start: usize,
-    end: usize,
-    end_with_break: usize,
-    indent_len: usize,
-    trimmed: &'a str,
-}
-
-/// Fallback matcher when exact `oldText` fails solely due to uniform base-indentation shift
-/// (e.g., patching code right after `add_member` auto-indented it). Requires exact line text,
-/// exact relative inner indentation, and a strictly unique match inside the target scope.
-fn try_apply_indent_tolerant_patch(
-    full: &str,
-    byte_start: usize,
-    scope_slice: &str,
-    old_text: &str,
-    new_text: &str,
-    line_ending: &str,
-) -> Result<String, String> {
-    let scope_lines = split_slice_lines(scope_slice);
-    let (old_lines, had_trailing_break) = split_pattern_lines(old_text);
-    if old_lines.is_empty() || old_lines.len() > scope_lines.len() {
-        return Err("arguments.oldText was not found inside the target scope.".to_string());
-    }
-
-    let old_trimmed: Vec<&str> = old_lines.iter().map(|l| l.trim()).collect();
-    let old_indents: Vec<usize> = old_lines.iter().map(|l| count_leading_indent(l)).collect();
-    let Some(old_min_indent) = old_lines
-        .iter()
-        .enumerate()
-        .filter(|(k, _)| !old_trimmed[*k].is_empty())
-        .map(|(k, _)| old_indents[k])
-        .min()
-    else {
-        return Err("arguments.oldText was not found inside the target scope.".to_string());
-    };
-
-    let mut match_start: Option<usize> = None;
-    let mut matched_window_min = 0usize;
-    let mut match_count = 0usize;
-
-    for i in 0..=(scope_lines.len() - old_lines.len()) {
-        let mut window_min = usize::MAX;
-        let mut text_ok = true;
-        for k in 0..old_lines.len() {
-            let sl = &scope_lines[i + k];
-            if old_trimmed[k].is_empty() {
-                if !sl.trimmed.is_empty() {
-                    text_ok = false;
-                    break;
-                }
-            } else {
-                if sl.trimmed != old_trimmed[k] {
-                    text_ok = false;
-                    break;
-                }
-                window_min = window_min.min(sl.indent_len);
-            }
-        }
-        if !text_ok || window_min == usize::MAX {
-            continue;
-        }
-
-        let mut rel_ok = true;
-        for k in 0..old_lines.len() {
-            if old_trimmed[k].is_empty() {
-                continue;
-            }
-            if scope_lines[i + k].indent_len.saturating_sub(window_min)
-                != old_indents[k].saturating_sub(old_min_indent)
-            {
-                rel_ok = false;
-                break;
-            }
-        }
-        if !rel_ok {
-            continue;
-        }
-
-        match_count += 1;
-        match_start = Some(i);
-        matched_window_min = window_min;
-        if match_count > 1 {
-            return Err(
-                "arguments.oldText matched multiple locations inside the target scope (after indentation normalization); include more surrounding text or narrow the target."
-                    .to_string(),
-            );
-        }
-    }
-
-    let Some(start_idx) = match_start.filter(|_| match_count == 1) else {
-        return Err("arguments.oldText was not found inside the target scope.".to_string());
-    };
-
-    let mut matched_base_indent = "";
-    for k in 0..old_lines.len() {
-        if !old_trimmed[k].is_empty() {
-            let sl = &scope_lines[start_idx + k];
-            matched_base_indent = &scope_slice[sl.start..sl.start + matched_window_min];
-            break;
-        }
-    }
-
-    let replacement = reindent_relative_patch(
+    super::patch_diag::apply_scoped_text_patch_enhanced(
+        full,
+        span_lines,
+        old_text,
         new_text,
-        old_min_indent,
-        matched_base_indent,
-        line_ending,
-        had_trailing_break,
-    );
-    let rel_start = scope_lines[start_idx].start;
-    let last_line = &scope_lines[start_idx + old_lines.len() - 1];
-    let rel_end = if had_trailing_break {
-        last_line.end_with_break
-    } else {
-        last_line.end
-    };
-
-    let abs_start = byte_start + rel_start;
-    let abs_end = byte_start + rel_end;
-    let mut out = String::with_capacity(full.len() + replacement.len());
-    out.push_str(&full[..abs_start]);
-    out.push_str(&replacement);
-    out.push_str(&full[abs_end..]);
-    Ok(out)
+        super::patch_diag::OccurrenceSelector::Unique,
+        None,
+    )
 }
 
-fn split_slice_lines(text: &str) -> Vec<SliceLine<'_>> {
+pub(super) struct SliceLine<'a> {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) end_with_break: usize,
+    pub(super) indent_len: usize,
+    pub(super) trimmed: &'a str,
+}
+pub(super) fn split_slice_lines(text: &str) -> Vec<SliceLine<'_>> {
     let bytes = text.as_bytes();
     let mut lines = Vec::new();
     let mut pos = 0usize;
@@ -207,7 +53,7 @@ fn split_slice_lines(text: &str) -> Vec<SliceLine<'_>> {
     lines
 }
 
-fn split_pattern_lines(text: &str) -> (Vec<String>, bool) {
+pub(super) fn split_pattern_lines(text: &str) -> (Vec<String>, bool) {
     let norm = text.replace("\r\n", "\n");
     let (body, trailing) = match norm.strip_suffix('\n') {
         Some(stripped) => (stripped, true),
@@ -219,11 +65,11 @@ fn split_pattern_lines(text: &str) -> (Vec<String>, bool) {
     (body.split('\n').map(ToString::to_string).collect(), trailing)
 }
 
-fn count_leading_indent(line: &str) -> usize {
+pub(super) fn count_leading_indent(line: &str) -> usize {
     line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count()
 }
 
-fn reindent_relative_patch(
+pub(super) fn reindent_relative_patch(
     new_text: &str,
     old_base_indent: usize,
     target_base_indent: &str,
@@ -458,7 +304,7 @@ pub(super) fn append_to_file(full: &str, code: &str, line_ending: &str) -> Strin
     out
 }
 
-fn line_span_to_bytes(full: &str, start_line: usize, end_line: usize) -> Result<(usize, usize), String> {
+pub(super) fn line_span_to_bytes(full: &str, start_line: usize, end_line: usize) -> Result<(usize, usize), String> {
     if start_line == 0 || end_line < start_line {
         return Err(format!("Invalid line span {start_line}-{end_line}."));
     }

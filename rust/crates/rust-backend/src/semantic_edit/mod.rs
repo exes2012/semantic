@@ -1,4 +1,5 @@
 mod patch;
+mod patch_diag;
 mod post_edit;
 mod spec;
 #[cfg(test)]
@@ -18,9 +19,8 @@ use crate::AgentResult;
 
 pub(crate) use self::post_edit::CargoCheckOutcome;
 pub(crate) use self::spec::insert_rust_mod_declaration;
-use self::patch::{
-    append_to_file, apply_line_range_replace, apply_rust_node_edit, apply_scoped_text_patch,
-};
+use self::patch::{append_to_file, apply_line_range_replace, apply_rust_node_edit};
+use self::patch_diag::apply_scoped_text_patch_enhanced;
 use self::post_edit::collect_changed_line_numbers;
 use self::spec::{
     is_valid_rust_mod_ident, parse_bool_arg, parse_edit_line_range, parse_semantic_edit_specs,
@@ -50,6 +50,7 @@ impl RustWorkspaceBackend {
 
         let mut working: HashMap<String, WorkingFile> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
+        let mut batch_errors: Vec<String> = Vec::new();
         let total_specs = specs.len();
 
         for (idx, spec) in specs.iter().enumerate() {
@@ -64,14 +65,17 @@ impl RustWorkspaceBackend {
                     .stage_new_rust_file(spec, &mut working, &mut order)
                     .await
                 {
-                    return AgentResult::error(format!("{prefix}{msg}"));
+                    batch_errors.push(format!("{prefix}{msg}"));
                 }
                 continue;
             }
 
             let resolved = match self.resolve_rust_edit_target(&spec.target, &working).await {
                 Ok(r) => r,
-                Err(msg) => return AgentResult::error(format!("{prefix}{msg}")),
+                Err(msg) => {
+                    batch_errors.push(format!("{prefix}{msg}"));
+                    continue;
+                }
             };
 
             let key = path_key(&resolved.full_path);
@@ -79,10 +83,11 @@ impl RustWorkspaceBackend {
                 let original = match tokio::fs::read_to_string(&resolved.full_path).await {
                     Ok(s) => s,
                     Err(e) => {
-                        return AgentResult::error(format!(
+                        batch_errors.push(format!(
                             "{prefix}Failed to read '{}': {e}",
                             resolved.rel_path
-                        ))
+                        ));
+                        continue;
                     }
                 };
                 working.insert(
@@ -106,14 +111,19 @@ impl RustWorkspaceBackend {
             };
 
             let updated = if let Some(ref old_snippet) = spec.old_text {
-                match apply_scoped_text_patch(
+                match apply_scoped_text_patch_enhanced(
                     &wf.current,
                     resolved.span_lines,
                     old_snippet,
                     spec.code.as_deref().unwrap_or(""),
+                    spec.occurrence,
+                    spec.line_hint,
                 ) {
                     Ok(u) => u,
-                    Err(msg) => return AgentResult::error(format!("{prefix}{msg}")),
+                    Err(msg) => {
+                        batch_errors.push(format!("{prefix}{msg}"));
+                        continue;
+                    }
                 }
             } else if let Some((start_line, end_line)) = resolved.explicit_range {
                 match apply_line_range_replace(
@@ -124,7 +134,10 @@ impl RustWorkspaceBackend {
                     line_ending,
                 ) {
                     Ok(u) => u,
-                    Err(msg) => return AgentResult::error(format!("{prefix}{msg}")),
+                    Err(msg) => {
+                        batch_errors.push(format!("{prefix}{msg}"));
+                        continue;
+                    }
                 }
             } else if let Some((start_line, end_line)) = resolved.span_lines {
                 let kind = resolved.kind.as_deref().unwrap_or("");
@@ -146,21 +159,44 @@ impl RustWorkspaceBackend {
                     line_ending,
                 ) {
                     Ok(u) => u,
-                    Err(msg) => return AgentResult::error(format!("{prefix}{msg}")),
+                    Err(msg) => {
+                        batch_errors.push(format!("{prefix}{msg}"));
+                        continue;
+                    }
                 }
             } else {
                 let pos = spec.explicit_pos.as_deref().unwrap_or("");
                 if matches!(pos, "append" | "add_member" | "insert_after") {
                     append_to_file(&wf.current, spec.code.as_deref().unwrap_or(""), line_ending)
                 } else {
-                    return AgentResult::error(format!(
+                    batch_errors.push(format!(
                         "{prefix}Target '{}' resolved to a file; pass arguments.oldText + arguments.newText, position='append', a line range 'file:start-end', or a symbol target.",
                         spec.target
                     ));
+                    continue;
                 }
             };
 
             wf.current = updated;
+        }
+
+        if !batch_errors.is_empty() {
+            let msg = if batch_errors.len() == 1 {
+                batch_errors.remove(0)
+            } else {
+                let shown: Vec<String> = batch_errors.iter().take(10).cloned().collect();
+                let extra = if batch_errors.len() > 10 {
+                    format!("\n... (+{} more edit error(s))", batch_errors.len() - 10)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "Batch edit failed ({} error(s); no files written):\n{}{extra}",
+                    batch_errors.len(),
+                    shown.join("\n")
+                )
+            };
+            return AgentResult::error(msg);
         }
 
         let changed_keys: Vec<String> = order
@@ -374,6 +410,7 @@ impl RustWorkspaceBackend {
                 .and_then(Value::as_u64)
                 .map(|s| s.clamp(5, 120))
                 .unwrap_or(22);
+            let mut cargo_completed = false;
             if verify_mode == VerifyMode::Full {
                 let changed_rel_set: HashSet<String> = changed_keys
                     .iter()
@@ -389,6 +426,7 @@ impl RustWorkspaceBackend {
                 {
                     CargoCheckOutcome::Completed { changed_diags, other_errors } => {
                         verified = true;
+                        cargo_completed = true;
                         other_file_errors = other_errors;
                         for d in changed_diags {
                             let sev = d.get("severity").and_then(Value::as_str).unwrap_or("Error");
@@ -421,8 +459,16 @@ impl RustWorkspaceBackend {
             if error_count > 0 {
                 hints = enrich_rust_diagnostics(&self.inner.workspace_root, &diag_items);
             }
+
+            let _ = cargo_completed;
         }
 
+        let compile_checked = verify_mode == VerifyMode::Full && verified && !cargo_timed_out;
+        let verify_mode_str = match verify_mode {
+            VerifyMode::None => "none",
+            VerifyMode::LspOnly => "lsp-only",
+            VerifyMode::Full => "cargo",
+        };
         let import_note = if added_imports.is_empty() {
             String::new()
         } else {
@@ -441,14 +487,23 @@ impl RustWorkspaceBackend {
             .unwrap_or(22);
         let verify_note = if verify_mode == VerifyMode::None {
             String::new()
+        } else if verify_mode == VerifyMode::LspOnly {
+            let lsp_status = if verified {
+                format!("LSP: {error_count} error(s), {warning_count} warning(s)")
+            } else {
+                "rust-analyzer warming".to_string()
+            };
+            format!(
+                " VERIFY: lsp-only, compile not checked ({lsp_status}; run verify(scope=\"changed\") or build(action=\"clippy_test\") for rustc check)."
+            )
         } else if cargo_timed_out {
             format!(
-                " Diagnostics (LSP-only on touched files — incomplete; cargo check timed out >{verify_timeout_secs_note}s; run build(action=\"check\") for cross-file/test checks): {error_count} error(s), {warning_count} warning(s)."
+                " VERIFY: lsp-only, compile not checked (cargo check timed out >{verify_timeout_secs_note}s; LSP: {error_count} error(s), {warning_count} warning(s); run build(action=\"check\"))."
             )
         } else if verified {
             format!(" Diagnostics: {error_count} error(s), {warning_count} warning(s).{other_note}")
         } else {
-            " (rust-analyzer warming; run verify(scope=\"changed\") to check diagnostics)".to_string()
+            " VERIFY: lsp-only, compile not checked (rust-analyzer warming; run verify(scope=\"changed\")).".to_string()
         };
 
         let mut data = json!({
@@ -458,7 +513,9 @@ impl RustWorkspaceBackend {
             "diffs": diffs,
             "errors": error_count,
             "warnings": warning_count,
-            "verified": verified && !cargo_timed_out,
+            "verifyMode": verify_mode_str,
+            "compileChecked": compile_checked,
+            "verified": compile_checked,
         });
         if cargo_timed_out {
             data["cargoTimedOut"] = json!(true);

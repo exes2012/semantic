@@ -129,7 +129,7 @@ async fn wave4_create_file_registers_pub_mod_catches_rustc_type_error_and_undoes
 
     let backend = RustWorkspaceBackend::new(tmp.join("Cargo.toml"));
 
-    // 1. Create `src/alpha.rs` with auto `pub mod alpha;` sorted before `pub mod zebra;` + honest rustc check!
+    // 1. Create `src/alpha.rs` with auto `pub mod alpha;` sorted before `pub mod zebra;` + explicit cargo verify!
     let create_res = backend
         .handle_refactor(&json!({
             "operation": "edit",
@@ -138,6 +138,7 @@ async fn wave4_create_file_registers_pub_mod_catches_rustc_type_error_and_undoes
             "arguments": {
                 "create": true,
                 "autoImport": false,
+                "verify": "cargo",
                 "code": "pub fn answer() -> i32 {\n    42\n}"
             }
         }))
@@ -149,6 +150,7 @@ async fn wave4_create_file_registers_pub_mod_catches_rustc_type_error_and_undoes
     assert!(lib_after.starts_with("pub mod alpha;\npub mod zebra;"), "pub mod alpha must sort before zebra: {lib_after}");
     assert_eq!(create_res.data.as_ref().unwrap()["errors"], 0);
     assert_eq!(create_res.data.as_ref().unwrap()["verified"], true);
+    assert_eq!(create_res.data.as_ref().unwrap()["compileChecked"], true);
 
     // 2. Single undo removes `src/alpha.rs` AND restores `src/lib.rs`!
     let undo_id = create_res.data.as_ref().unwrap()["undoId"].as_str().unwrap().to_string();
@@ -159,7 +161,7 @@ async fn wave4_create_file_registers_pub_mod_catches_rustc_type_error_and_undoes
     assert!(!alpha_rs.exists(), "undo must delete newly created alpha.rs");
     assert_eq!(std::fs::read_to_string(&lib_rs).unwrap(), orig_lib);
 
-    // 3. Honest rustc verification catches E0308 type mismatch immediately after refactor(edit)!
+    // 3. Explicit cargo verification catches E0308 type mismatch immediately after refactor(edit)!
     let bad_edit = backend
         .handle_refactor(&json!({
             "operation": "edit",
@@ -167,6 +169,7 @@ async fn wave4_create_file_registers_pub_mod_catches_rustc_type_error_and_undoes
             "mode": "apply",
             "arguments": {
                 "autoImport": false,
+                "verify": "cargo",
                 "oldText": "    1",
                 "newText": "    \"not_an_i32\""
             }
@@ -175,6 +178,7 @@ async fn wave4_create_file_registers_pub_mod_catches_rustc_type_error_and_undoes
     assert_eq!(bad_edit.status, "ok");
     let bad_data = bad_edit.data.as_ref().unwrap();
     assert_eq!(bad_data["verified"], true);
+    assert_eq!(bad_data["compileChecked"], true);
     assert!(bad_data["errors"].as_u64().unwrap_or(0) >= 1, "rustc check must catch E0308: {bad_data}");
     let diags_str = bad_data["diagnostics"].to_string();
     assert!(diags_str.contains("E0308"), "expected E0308 in diagnostics: {diags_str}");
@@ -203,4 +207,211 @@ fn empty_edits_array_falls_through_when_single_payload_present() {
         .err()
         .expect("empty edits array without single payload must fail");
     assert!(err.contains("must not be empty"), "unexpected error: {err}");
+}
+
+#[tokio::test]
+async fn default_verify_never_reports_false_zero_on_type_or_borrow_errors() {
+    let tmp = std::env::temp_dir().join(format!(
+        "semantic-rust-lsp-honest-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(tmp.join("src")).unwrap();
+    std::fs::write(
+        tmp.join("Cargo.toml"),
+        "[package]\nname = \"honest_lsp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let lib_rs = tmp.join("src/lib.rs");
+    std::fs::write(
+        &lib_rs,
+        "pub fn make_num() -> i32 {\n    1\n}\n\npub fn borrow_demo() -> usize {\n    let s = String::from(\"hi\");\n    s.len()\n}\n",
+    )
+    .unwrap();
+
+    let backend = RustWorkspaceBackend::new(tmp.join("Cargo.toml"));
+
+    // 1. Default verify (omitted) introducing a type error (E0308).
+    let type_err = backend
+        .handle_refactor(&json!({
+            "operation": "edit",
+            "target": "src/lib.rs",
+            "mode": "apply",
+            "arguments": {
+                "autoImport": false,
+                "oldText": "    1",
+                "newText": "    \"broken_type\""
+            }
+        }))
+        .await;
+    assert_eq!(type_err.status, "ok");
+    let td = type_err.data.as_ref().unwrap();
+    assert_eq!(td["verifyMode"], "lsp-only");
+    assert_eq!(td["compileChecked"], false);
+    assert_eq!(td["verified"], false);
+    assert!(
+        !type_err.summary.contains("Diagnostics: 0 error(s)"),
+        "must never report false zero diagnostics: {}",
+        type_err.summary
+    );
+    let caught_or_marked = td["errors"].as_u64().unwrap_or(0) > 0
+        || type_err.summary.contains("VERIFY: lsp-only, compile not checked");
+    assert!(
+        caught_or_marked,
+        "type error under default verify must either be caught or explicitly marked unverified: {}",
+        type_err.summary
+    );
+    assert!(
+        type_err
+            .summary
+            .contains("VERIFY: lsp-only, compile not checked"),
+        "default lsp-only summary must carry explicit marker: {}",
+        type_err.summary
+    );
+
+    // 2. Default verify (omitted) introducing a borrow-checker use-after-move error (E0382).
+    let borrow_err = backend
+        .handle_refactor(&json!({
+            "operation": "edit",
+            "target": "src/lib.rs",
+            "mode": "apply",
+            "arguments": {
+                "autoImport": false,
+                "oldText": "    s.len()",
+                "newText": "    let moved = s;\n    s.len() + moved.len()"
+            }
+        }))
+        .await;
+    assert_eq!(borrow_err.status, "ok");
+    let bd = borrow_err.data.as_ref().unwrap();
+    assert_eq!(bd["compileChecked"], false);
+    assert_eq!(bd["verified"], false);
+    assert!(
+        borrow_err
+            .summary
+            .contains("VERIFY: lsp-only, compile not checked"),
+        "borrow error under default verify must carry explicit marker: {}",
+        borrow_err.summary
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn patch_diag_supports_occurrence_line_hint_match_listing_and_nearest_snippet() {
+    use super::patch_diag::{apply_scoped_text_patch_enhanced, OccurrenceSelector};
+
+    let src = "fn a() {\n    let v = 1;\n}\nfn b() {\n    let v = 1;\n}\nfn c() {\n    let v = 1;\n}\n";
+
+    // 1. Ambiguous match lists exact line numbers for all occurrences.
+    let amb = apply_scoped_text_patch_enhanced(
+        src,
+        None,
+        "let v = 1;",
+        "let v = 2;",
+        OccurrenceSelector::Unique,
+        None,
+    )
+    .unwrap_err();
+    assert!(amb.contains("multiple locations (3)"), "err={amb}");
+    assert!(amb.contains("L2:") && amb.contains("L5:") && amb.contains("L8:"), "err={amb}");
+
+    // 2. occurrence=2 patches only the second site.
+    let occ2 = apply_scoped_text_patch_enhanced(
+        src,
+        None,
+        "let v = 1;",
+        "let v = 2;",
+        OccurrenceSelector::Index(2),
+        None,
+    )
+    .unwrap();
+    assert_eq!(occ2.matches("let v = 2;").count(), 1);
+    assert!(occ2.contains("fn b() {\n    let v = 2;\n}"));
+
+    // 3. occurrence="all" patches all 3 sites.
+    let all = apply_scoped_text_patch_enhanced(
+        src,
+        None,
+        "let v = 1;",
+        "let v = 9;",
+        OccurrenceSelector::All,
+        None,
+    )
+    .unwrap();
+    assert_eq!(all.matches("let v = 9;").count(), 3);
+
+    // 4. lineHint disambiguates closest occurrence.
+    let hinted = apply_scoped_text_patch_enhanced(
+        src,
+        None,
+        "let v = 1;",
+        "let v = 8;",
+        OccurrenceSelector::Unique,
+        Some(8),
+    )
+    .unwrap();
+    assert!(hinted.contains("fn c() {\n    let v = 8;\n}"));
+
+    // 5. Missing oldText includes nearest matching lines from the file.
+    let miss_src = "fn compute_gain(sample_rate: u32) -> f32 {\n    let factor = sample_rate as f32 * 0.5;\n    factor\n}\n";
+    let miss = apply_scoped_text_patch_enhanced(
+        miss_src,
+        None,
+        "let factor = sample_rate as f64 * 0.25;",
+        "let factor = 1.0;",
+        OccurrenceSelector::Unique,
+        None,
+    )
+    .unwrap_err();
+    assert!(miss.contains("Nearest lines near L2"), "err={miss}");
+    assert!(miss.contains("sample_rate as f32"), "err={miss}");
+}
+
+#[tokio::test]
+async fn batch_edit_collects_all_errors_in_one_pass_without_writing() {
+    let tmp = std::env::temp_dir().join(format!(
+        "semantic-rust-batch-all-err-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(tmp.join("src")).unwrap();
+    std::fs::write(
+        tmp.join("Cargo.toml"),
+        "[package]\nname = \"batch_err\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let f1 = tmp.join("src/lib.rs");
+    let f2 = tmp.join("src/extra.rs");
+    let orig1 = "pub fn ok_one() -> i32 { 1 }\n";
+    let orig2 = "pub fn dup() -> i32 { 2 }\npub fn dup2() -> i32 { 2 }\n";
+    std::fs::write(&f1, orig1).unwrap();
+    std::fs::write(&f2, orig2).unwrap();
+
+    let backend = RustWorkspaceBackend::new(tmp.join("Cargo.toml"));
+    let res = backend
+        .handle_refactor(&json!({
+            "operation": "edit",
+            "mode": "apply",
+            "arguments": {
+                "verify": false,
+                "edits": [
+                    { "target": "src/lib.rs", "oldText": "missing_needle_one", "newText": "x" },
+                    { "target": "src/extra.rs", "oldText": "-> i32 { 2 }", "newText": "-> i32 { 3 }" }
+                ]
+            }
+        }))
+        .await;
+    assert_eq!(res.status, "error");
+    assert!(res.summary.contains("2 error(s)"), "must aggregate both errors: {}", res.summary);
+    assert!(res.summary.contains("Edit [1/2]"), "summary={}", res.summary);
+    assert!(res.summary.contains("Edit [2/2]"), "summary={}", res.summary);
+    assert_eq!(std::fs::read_to_string(&f1).unwrap(), orig1);
+    assert_eq!(std::fs::read_to_string(&f2).unwrap(), orig2);
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
