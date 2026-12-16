@@ -226,7 +226,7 @@ pub fn normalize_single_colon_file_symbol(raw: &str) -> Option<String> {
         || trimmed.contains("::")
         || trimmed.starts_with("rs:")
         || trimmed.starts_with("ts:")
-        || trimmed.starts_with("artifact://")
+        || crate::types::starts_with_ascii_ci(trimmed, "artifact://")
         || trimmed.starts_with("build-log:")
     {
         return None;

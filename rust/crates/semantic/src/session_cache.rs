@@ -93,6 +93,10 @@ impl SessionWorkingSet {
             .filter(|s| !s.is_empty())?
             .to_string();
 
+        if crate::investigate::artifact::is_investigation_artifact_target(&target) {
+            return None;
+        }
+
         let explicit_session = map
             .remove("session")
             .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
@@ -352,6 +356,9 @@ impl SessionWorkingSet {
 }
 
 fn is_cacheable_view(view: &str) -> bool {
+    if crate::investigate::views::is_investigation_view(view) {
+        return false;
+    }
     matches!(
         view,
         "auto" | "body" | "range" | "lines" | "content" | "raw" | "outline" | "skeleton" | "signature"
@@ -591,5 +598,22 @@ mod tests {
                 .unwrap()
                 .slice_sig
         );
+    }
+
+    #[test]
+    fn investigation_views_and_artifacts_are_never_cached() {
+        let ws = Path::new(".");
+        for view in ["connect", "shape", "compare", "timeline"] {
+            assert!(!is_cacheable_view(view));
+            let mut single = json!({
+                "target": "src/lib.rs",
+                "view": view
+            });
+            assert!(SessionWorkingSet::parse_read_request("read", &mut single, ws).is_none());
+        }
+        let mut art = json!({
+            "target": "artifact://investigation/abcdef123456"
+        });
+        assert!(SessionWorkingSet::parse_read_request("read", &mut art, ws).is_none());
     }
 }

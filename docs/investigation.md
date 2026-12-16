@@ -54,7 +54,9 @@ optionally confirm the edges of the final answer through the backend (`verify: t
 
 `PROVEN` (confirmed by the compiler backend via `verify: true`), `SYNTACTIC` (unique name match),
 `AMBIGUOUS(k)` (k candidate definitions share the name), `HEURISTIC` (string/config key matched to an
-identifier by normalized form, e.g. `has_wall_demo` <-> `HasWallDemo`), `UNKNOWN`. A missing result says
+identifier by normalized form, e.g. `has_wall_demo` <-> `HasWallDemo`), `WEAK` (valley path crossing a
+`DOWN -> UP` shared dependency such as a common callee or two readers of the same field; labeled
+`via shared dependency <name>` with confidence capped at `WEAK`), `UNKNOWN`. A missing result says
 what was searched ("no path within depth 4; index: 412 rust files, 37 config files; skipped: ts").
 Never present a heuristic link as a fact.
 

@@ -608,7 +608,7 @@ fn read_log_file_bounded(path: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn next_log_id() -> String {
+pub fn next_log_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
@@ -646,7 +646,7 @@ fn prune_old_logs(dir: &Path) {
     }
 }
 
-fn is_valid_log_id(id: &str) -> bool {
+pub fn is_valid_log_id(id: &str) -> bool {
     (6..=64).contains(&id.len())
         && id
             .bytes()

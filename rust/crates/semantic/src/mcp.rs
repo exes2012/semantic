@@ -423,7 +423,7 @@ pub fn tool_schemas() -> Value {
                         "items": { "type": "string" },
                         "description": "Parallel batch list of targets to read in one call with a shared character budget — supports files, symbols, explicit line ranges like [\"a.rs:10-45\", \"b.rs:280-320\"], and build log slices."
                     },
-                    "view": { "type": "string", "description": "auto | outline | skeleton | range | content | signature | body | callers | callees | references | implementations | diagnostics | members | hierarchy | impact | '40-80'" },
+                    "view": { "type": "string", "description": "auto | outline | skeleton | range | content | signature | body | callers | callees | references | implementations | diagnostics | members | hierarchy | impact | connect | shape | compare | timeline | '40-80'" },
                     "include": { "type": "string", "description": "For implementations/callers/callees/references: 'body' (enclosing/impl block up to maxLines) or 'context' (+/- contextLines around each site)." },
                     "contextLines": { "type": "integer", "description": "Lines of surrounding context per hit when include='context' (default 3, max 15)." },
                     "maxLines": { "type": "integer", "description": "Max lines per item body when include='body' (default 35, max 150)." },
@@ -432,7 +432,8 @@ pub fn tool_schemas() -> Value {
                     "endLine": { "type": "integer", "description": "1-based inclusive end line for range reads." },
                     "limit": { "type": "integer", "description": "Max items for paged views." },
                     "offset": { "type": "integer", "description": "Zero-based offset for paged views." },
-                    "depth": { "type": "integer", "description": "Traversal depth for callers/callees/impact." },
+                    "depth": { "type": "integer", "description": "Traversal depth for callers/callees/impact/connect (connect default 4, max 8)." },
+                    "verify": { "type": "boolean", "description": "Verify syntactic call edges via compiler backend for view='connect' (default false)." },
                     "budget": { "type": "integer", "description": "Optional character budget cap." },
                     "session": { "type": "string", "description": "Optional caller session ID to isolate disk-mtime-validated read deduplication." },
                     "dedup": { "type": "boolean", "description": "Enable/disable session read dedup for this call (defaults to true; set false or SEMANTIC_SESSION_DEDUP=0 to disable)." },

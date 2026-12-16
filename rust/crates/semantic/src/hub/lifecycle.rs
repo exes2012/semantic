@@ -93,9 +93,12 @@ impl Hub {
             });
         };
 
-        // Stored build log handles (`artifact://build/<id>`, `build-log:<id>`) resolve against
-        // the shared artifacts directory rather than workspace files.
-        if parse_build_log_target(&hint).is_some() {
+        // Stored build log / investigation artifact handles (`artifact://build/<id>`,
+        // `build-log:<id>`, `artifact://investigation/<id>`) resolve against the shared
+        // artifacts directory rather than workspace files.
+        if parse_build_log_target(&hint).is_some()
+            || crate::investigate::artifact::is_investigation_artifact_target(&hint)
+        {
             return Ok(ResolvedCall {
                 ctx: base_ctx,
                 params,

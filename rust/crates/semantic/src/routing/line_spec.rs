@@ -25,7 +25,7 @@ pub fn parse_target_line_col_spec(target: &str) -> TargetLineColSpec<'_> {
         || trimmed.starts_with("rs:")
         || trimmed.starts_with("ts:")
         || is_dotnet_symbol_handle(trimmed)
-        || trimmed.starts_with("artifact://")
+        || crate::types::starts_with_ascii_ci(trimmed, "artifact://")
         || trimmed.starts_with("build-log:")
     {
         return TargetLineColSpec {

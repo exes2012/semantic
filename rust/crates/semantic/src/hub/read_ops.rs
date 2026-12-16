@@ -37,10 +37,18 @@ impl WorkspaceContext {
         if parse_build_log_target(raw_target).is_some() {
             return Some(dispatch_build_log_read(raw_target, params));
         }
+        if crate::investigate::artifact::is_investigation_artifact_target(raw_target) {
+            return Some(crate::investigate::artifact::read_investigation_artifact(
+                raw_target, params,
+            ));
+        }
         let raw_view = str_param(params, "view")
             .unwrap_or("auto")
             .trim()
             .to_ascii_lowercase();
+        if crate::investigate::views::is_investigation_view(&raw_view) {
+            return None;
+        }
         let budget = params.get("budget").and_then(Value::as_u64).map(|v| v as usize);
         let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let limit = params.get("limit").and_then(Value::as_u64).map(|v| v as usize);
@@ -182,10 +190,16 @@ impl WorkspaceContext {
         params: Value,
         session_cache: Option<&SessionWorkingSet>,
     ) -> AgentResult {
-        if let Some(batch) = extract_batch_targets(&params) {
-            return self
-                .handle_read_batch(ctx_arc, batch, &params, session_cache)
-                .await;
+        let raw_view = str_param(&params, "view")
+            .unwrap_or("auto")
+            .trim()
+            .to_ascii_lowercase();
+        if !crate::investigate::views::is_investigation_view(&raw_view) {
+            if let Some(batch) = extract_batch_targets(&params) {
+                return self
+                    .handle_read_batch(ctx_arc, batch, &params, session_cache)
+                    .await;
+            }
         }
         self.handle_read_single(params).await
     }
@@ -332,17 +346,28 @@ impl WorkspaceContext {
             .unwrap_or("")
             .trim()
             .to_string();
-        if raw_target.is_empty() {
-            return AgentResult::error("target (or targets array) is required for read.");
-        }
-        if parse_build_log_target(&raw_target).is_some() {
-            return dispatch_build_log_read(&raw_target, &params);
+        if !raw_target.is_empty() {
+            if parse_build_log_target(&raw_target).is_some() {
+                return dispatch_build_log_read(&raw_target, &params);
+            }
+            if crate::investigate::artifact::is_investigation_artifact_target(&raw_target) {
+                return crate::investigate::artifact::read_investigation_artifact(
+                    &raw_target,
+                    &params,
+                );
+            }
         }
 
         let raw_view = str_param(&params, "view")
             .unwrap_or("auto")
             .trim()
             .to_ascii_lowercase();
+        if crate::investigate::views::is_investigation_view(&raw_view) {
+            return crate::investigate::views::run(&raw_view, &params, self).await;
+        }
+        if raw_target.is_empty() {
+            return AgentResult::error("target (or targets array) is required for read.");
+        }
         let budget = params.get("budget").and_then(Value::as_u64).map(|v| v as usize);
         let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
         let limit = params.get("limit").and_then(Value::as_u64).map(|v| v as usize);

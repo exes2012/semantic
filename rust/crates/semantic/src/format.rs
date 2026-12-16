@@ -282,6 +282,15 @@ fn render_read(data: &Value, out: &mut String) {
         return;
     }
 
+    // 1b. Pre-rendered investigation view / artifact pass-through
+    if data.get("investigation").and_then(Value::as_bool) == Some(true) {
+        if let Some(content) = data.get("content").and_then(Value::as_str) {
+            out.push('\n');
+            out.push_str(content.trim_end());
+            return;
+        }
+    }
+
     // 2. Direct code / range / body / skeleton string
     if let Some(skel) = data.get("skeleton").and_then(Value::as_str) {
         out.push('\n');

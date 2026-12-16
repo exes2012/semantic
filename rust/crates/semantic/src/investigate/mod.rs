@@ -1,9 +1,16 @@
+pub mod artifact;
 mod config_keys;
+mod connect;
+mod connect_verify;
 mod extract_csharp;
 mod extract_rust;
 mod extract_rust_body;
+mod graph;
+mod graph_edges;
 pub mod model;
 mod normalize;
+mod steiner;
+pub mod views;
 mod walker;
 
 #[cfg(test)]
@@ -124,12 +131,39 @@ pub struct FactIndex {
     config_toks: Vec<ConfigTok>,
     config_by_norm: HashMap<String, Vec<usize>>,
     last_stats: IndexStats,
+    generation: u64,
 }
 
 impl FactIndex {
     /// Creates an empty [`FactIndex`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Incrementally refreshes the fact index for `root`, returning an explicit error when
+    /// `root` does not exist, is not a directory, or directory walking fails without indexing files.
+    pub fn refresh_checked(&mut self, root: &Path) -> Result<IndexStats, String> {
+        if !root.exists() {
+            return Err(format!(
+                "Cannot build investigation index: workspace root '{}' does not exist.",
+                root.display()
+            ));
+        }
+        if !root.is_dir() {
+            return Err(format!(
+                "Cannot build investigation index: workspace root '{}' is not a directory.",
+                root.display()
+            ));
+        }
+        let stats = self.refresh(root);
+        if stats.total_files == 0 && stats.parse_errors > 0 {
+            return Err(format!(
+                "Failed to build investigation index for '{}': {} walk/parse error(s).",
+                root.display(),
+                stats.parse_errors
+            ));
+        }
+        Ok(stats)
     }
 
     /// Incrementally refreshes the fact index for `root` (re-parsing only files whose mtime or
@@ -285,7 +319,28 @@ impl FactIndex {
         &self.last_stats
     }
 
+    /// Monotonically increasing table generation counter bumped whenever indexed files change.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Returns all indexed definitions in stable ID order.
+    pub fn defs(&self) -> &[Def] {
+        &self.defs
+    }
+
+    /// Returns all indexed config keys and scalar value tokens.
+    pub fn config_toks(&self) -> &[ConfigTok] {
+        &self.config_toks
+    }
+
+    /// Returns all occurrences grouped by enclosing [`DefId`].
+    pub(crate) fn occs_by_def(&self) -> &[Vec<Occ>] {
+        &self.occs_by_def
+    }
+
     fn rebuild_tables(&mut self) {
+        self.generation = self.generation.wrapping_add(1).max(1);
         self.defs.clear();
         self.occs_by_def.clear();
         self.defs_by_name_map.clear();
