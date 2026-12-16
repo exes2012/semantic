@@ -2,7 +2,9 @@ use tree_sitter::Node;
 
 use super::extract_csharp::CSharpExtractor;
 use super::model::{LocalOcc, OccKind, ReceiverHint};
-use super::normalize::{clip_qualifier, compact_ws, is_identifier_like_literal};
+use super::normalize::{
+    clip_qualifier, compact_ws, is_identifier_like_literal, is_screaming_case,
+};
 use super::resolve::{
     extract_syntactic_type_name, find_child_kind, finish_receiver_hint, first_named_child,
 };
@@ -39,6 +41,8 @@ impl<'a> CSharpExtractor<'a> {
             }
             "local_function_statement" => {
                 let saved = std::mem::take(&mut self.local_types);
+                let saved_depth = self.nested_scope_depth;
+                self.nested_scope_depth += 1;
                 if let Some(c) = container {
                     self.local_types.insert("this".to_string(), c.to_string());
                 }
@@ -48,11 +52,14 @@ impl<'a> CSharpExtractor<'a> {
                 if let Some(body) = node.child_by_field_name("body") {
                     self.visit_body_node(body, enclosing_def, container, None, None, false);
                 }
+                self.nested_scope_depth = saved_depth;
                 self.local_types = saved;
                 return;
             }
             "lambda_expression" => {
                 let saved = self.local_types.clone();
+                let saved_depth = self.nested_scope_depth;
+                self.nested_scope_depth += 1;
                 if let Some(plist) = node.child_by_field_name("parameters") {
                     if plist.kind() == "parameter_list" {
                         self.bind_cs_params(plist, container);
@@ -64,6 +71,21 @@ impl<'a> CSharpExtractor<'a> {
                 if let Some(body) = node.child_by_field_name("body") {
                     self.visit_body_node(body, enclosing_def, container, None, None, false);
                 }
+                self.nested_scope_depth = saved_depth;
+                self.local_types = saved;
+                return;
+            }
+            "anonymous_method_expression" => {
+                let saved = self.local_types.clone();
+                let saved_depth = self.nested_scope_depth;
+                self.nested_scope_depth += 1;
+                let mut c = node.walk();
+                for ch in node.children(&mut c) {
+                    if ch.kind() == "block" {
+                        self.visit_body_node(ch, enclosing_def, container, None, None, false);
+                    }
+                }
+                self.nested_scope_depth = saved_depth;
                 self.local_types = saved;
                 return;
             }
@@ -121,17 +143,16 @@ impl<'a> CSharpExtractor<'a> {
                 if let Some(name_node) = node.child_by_field_name("name") {
                     let name = self.extract_simple_ident(name_node);
                     if !name.is_empty() {
-                        self.occs.push(LocalOcc {
-                            kind: OccKind::FieldRead,
+                        let mut occ = LocalOcc::simple(
+                            OccKind::FieldRead,
                             name,
-                            qualifier: cond_qualifier.map(ToOwned::to_owned),
-                            receiver_hint: cond_receiver.cloned().map(Box::new),
-                            key_arg: false,
-                            construct_fields: Vec::new(),
+                            cond_qualifier.map(ToOwned::to_owned),
                             line,
-                            local_enclosing_def: enclosing_def,
-                            test: false,
-                        });
+                            enclosing_def,
+                            false,
+                        );
+                        occ.receiver_hint = cond_receiver.cloned().map(Box::new);
+                        self.occs.push(occ);
                     }
                 }
                 return;
@@ -142,26 +163,24 @@ impl<'a> CSharpExtractor<'a> {
                     let name = self.extract_simple_ident(name_node);
                     let qualifier =
                         expr_node.map(|e| clip_qualifier(compact_ws(self.node_text(e)), 80));
-                    let receiver_hint = expr_node
-                        .and_then(|e| self.infer_cs_field_receiver(e, container))
-                        .map(Box::new);
                     if !name.is_empty() {
-                        let kind = if is_csharp_field_write(node) {
-                            OccKind::FieldWrite
+                        let is_write = is_csharp_field_write(node);
+                        if !is_write && is_screaming_case(&name) {
+                            self.record_screaming_use(enclosing_def, line, name, qualifier);
                         } else {
-                            OccKind::FieldRead
-                        };
-                        self.occs.push(LocalOcc {
-                            kind,
-                            name,
-                            qualifier,
-                            receiver_hint,
-                            key_arg: false,
-                            construct_fields: Vec::new(),
-                            line,
-                            local_enclosing_def: enclosing_def,
-                            test: false,
-                        });
+                            let receiver_hint = expr_node
+                                .and_then(|e| self.infer_cs_field_receiver(e, container))
+                                .map(Box::new);
+                            let kind = if is_write {
+                                OccKind::FieldWrite
+                            } else {
+                                OccKind::FieldRead
+                            };
+                            let mut occ =
+                                LocalOcc::simple(kind, name, qualifier, line, enclosing_def, false);
+                            occ.receiver_hint = receiver_hint;
+                            self.occs.push(occ);
+                        }
                     }
                     self.visit_generic_type_args(name_node, enclosing_def);
                 }
@@ -197,17 +216,16 @@ impl<'a> CSharpExtractor<'a> {
                     .map(|init| self.collect_initializer_fields(init))
                     .unwrap_or_default();
                 if !name.is_empty() {
-                    self.occs.push(LocalOcc {
-                        kind: OccKind::Construct,
+                    let mut occ = LocalOcc::simple(
+                        OccKind::Construct,
                         name,
-                        qualifier: qual,
-                        receiver_hint: None,
-                        key_arg: false,
-                        construct_fields,
+                        qual,
                         line,
-                        local_enclosing_def: enclosing_def,
-                        test: false,
-                    });
+                        enclosing_def,
+                        false,
+                    );
+                    occ.construct_fields = construct_fields;
+                    self.occs.push(occ);
                 }
                 if let Some(ty) = node.child_by_field_name("type") {
                     self.visit_generic_type_args(ty, enclosing_def);
@@ -228,17 +246,16 @@ impl<'a> CSharpExtractor<'a> {
                 let (name, qual) = self
                     .infer_implicit_new_type(node)
                     .unwrap_or_else(|| ("new".to_string(), None));
-                self.occs.push(LocalOcc {
-                    kind: OccKind::Construct,
+                let mut occ = LocalOcc::simple(
+                    OccKind::Construct,
                     name,
-                    qualifier: qual,
-                    receiver_hint: None,
-                    key_arg: false,
-                    construct_fields,
+                    qual,
                     line,
-                    local_enclosing_def: enclosing_def,
-                    test: false,
-                });
+                    enclosing_def,
+                    false,
+                );
+                occ.construct_fields = construct_fields;
+                self.occs.push(occ);
                 if let Some(args) = find_child_kind(node, "argument_list") {
                     self.visit_body_node(args, enclosing_def, container, None, None, false);
                 }
@@ -262,17 +279,16 @@ impl<'a> CSharpExtractor<'a> {
                         }
                     }
                     if !name.is_empty() {
-                        self.occs.push(LocalOcc {
-                            kind: OccKind::Pattern,
+                        let mut occ = LocalOcc::simple(
+                            OccKind::Pattern,
                             name,
-                            qualifier: qual,
-                            receiver_hint: None,
-                            key_arg: false,
-                            construct_fields: fields,
+                            qual,
                             line,
-                            local_enclosing_def: enclosing_def,
-                            test: false,
-                        });
+                            enclosing_def,
+                            false,
+                        );
+                        occ.construct_fields = fields;
+                        self.occs.push(occ);
                     }
                 }
             }
@@ -309,20 +325,36 @@ impl<'a> CSharpExtractor<'a> {
             "string_literal" | "verbatim_string_literal" | "raw_string_literal" => {
                 if let Some(val) = self.extract_csharp_string(node) {
                     if is_identifier_like_literal(&val) {
-                        self.occs.push(LocalOcc {
-                            kind: OccKind::Literal,
-                            name: val,
-                            qualifier: None,
-                            receiver_hint: None,
-                            key_arg: is_key_arg,
-                            construct_fields: Vec::new(),
+                        let mut occ = LocalOcc::simple(
+                            OccKind::Literal,
+                            val,
+                            None,
                             line,
-                            local_enclosing_def: enclosing_def,
-                            test: false,
-                        });
+                            enclosing_def,
+                            false,
+                        );
+                        occ.key_arg = is_key_arg;
+                        self.occs.push(occ);
                     }
                 }
                 return;
+            }
+            "identifier" => {
+                if !is_cs_binding_ident(node) {
+                    let name = compact_ws(self.node_text(node));
+                    if is_screaming_case(&name) {
+                        self.record_screaming_use(enclosing_def, line, name, None);
+                    }
+                }
+                return;
+            }
+            "return_statement" if self.nested_scope_depth == 0 => {
+                self.defs[enclosing_def].exits.returns =
+                    self.defs[enclosing_def].exits.returns.saturating_add(1);
+            }
+            "throw_statement" | "throw_expression" if self.nested_scope_depth == 0 => {
+                self.defs[enclosing_def].exits.throws =
+                    self.defs[enclosing_def].exits.throws.saturating_add(1);
             }
             _ => {}
         }
@@ -353,17 +385,16 @@ impl<'a> CSharpExtractor<'a> {
                             .child_by_field_name("expression")
                             .map(|e| clip_qualifier(compact_ws(self.node_text(e)), 80));
                         called_name = name.clone();
-                        self.occs.push(LocalOcc {
-                            kind: OccKind::Call,
+                        let mut occ = LocalOcc::simple(
+                            OccKind::Call,
                             name,
                             qualifier,
-                            receiver_hint: None,
-                            key_arg: false,
-                            construct_fields: Vec::new(),
                             line,
-                            local_enclosing_def: enclosing_def,
-                            test: false,
-                        });
+                            enclosing_def,
+                            false,
+                        );
+                        occ.is_method_call = true;
+                        self.occs.push(occ);
                         self.visit_generic_type_args(name_node, enclosing_def);
                     }
                     if let Some(expr) = func.child_by_field_name("expression") {
@@ -374,34 +405,30 @@ impl<'a> CSharpExtractor<'a> {
                     if let Some(name_node) = func.child_by_field_name("name") {
                         let name = self.extract_simple_ident(name_node);
                         called_name = name.clone();
-                        self.occs.push(LocalOcc {
-                            kind: OccKind::Call,
+                        let mut occ = LocalOcc::simple(
+                            OccKind::Call,
                             name,
-                            qualifier: cond_qualifier.map(ToOwned::to_owned),
-                            receiver_hint: None,
-                            key_arg: false,
-                            construct_fields: Vec::new(),
+                            cond_qualifier.map(ToOwned::to_owned),
                             line,
-                            local_enclosing_def: enclosing_def,
-                            test: false,
-                        });
+                            enclosing_def,
+                            false,
+                        );
+                        occ.is_method_call = true;
+                        self.occs.push(occ);
                         self.visit_generic_type_args(name_node, enclosing_def);
                     }
                 }
                 "identifier" | "generic_name" => {
                     let name = self.extract_simple_ident(func);
                     called_name = name.clone();
-                    self.occs.push(LocalOcc {
-                        kind: OccKind::Call,
+                    self.occs.push(LocalOcc::simple(
+                        OccKind::Call,
                         name,
-                        qualifier: None,
-                        receiver_hint: None,
-                        key_arg: false,
-                        construct_fields: Vec::new(),
+                        None,
                         line,
-                        local_enclosing_def: enclosing_def,
-                        test: false,
-                    });
+                        enclosing_def,
+                        false,
+                    ));
                     self.visit_generic_type_args(func, enclosing_def);
                 }
                 _ => {
@@ -574,4 +601,29 @@ fn arg_is_string_literal(arg_node: Node<'_>) -> bool {
         }
     }
     false
+}
+
+fn is_cs_binding_ident(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let is_field = |field: &str| parent.child_by_field_name(field).is_some_and(|n| n.id() == node.id());
+    match parent.kind() {
+        "variable_declarator"
+        | "parameter"
+        | "declaration_expression"
+        | "local_function_statement"
+        | "argument"
+        | "tuple_pattern" => is_field("name"),
+        "foreach_statement" => is_field("left"),
+        "lambda_expression" => is_field("parameters"),
+        "catch_declaration"
+        | "declaration_pattern"
+        | "var_pattern"
+        | "labeled_statement"
+        | "goto_statement"
+        | "name_equals"
+        | "name_colon" => true,
+        _ => false,
+    }
 }

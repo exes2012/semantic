@@ -1,8 +1,10 @@
 use tree_sitter::Node;
 
 use super::extract_rust::RustExtractor;
-use super::model::{DefKind, LocalDef, LocalOcc, OccKind};
-use super::normalize::{clip_qualifier, compact_ws, is_identifier_like_literal};
+use super::model::{DefKind, ExitCounts, LocalDef, LocalOcc, OccKind};
+use super::normalize::{
+    clip_qualifier, compact_ws, is_identifier_like_literal, is_screaming_case,
+};
 use super::resolve::extract_pattern_idents;
 
 const KEY_METHODS: &[&str] = &[
@@ -38,11 +40,15 @@ impl<'a> RustExtractor<'a> {
                         line,
                         end_line: node.end_position().row + 1,
                         decl_type: None,
+                        value: None,
                         attrs: Vec::new(),
+                        exits: ExitCounts::default(),
                         test: in_test,
                     });
                     if let Some(body) = node.child_by_field_name("body") {
                         let saved = std::mem::take(&mut self.local_types);
+                        let saved_depth = self.nested_scope_depth;
+                        self.nested_scope_depth = 0;
                         if let Some(it) = impl_type {
                             self.local_types.insert("self".to_string(), it.to_string());
                         }
@@ -50,6 +56,7 @@ impl<'a> RustExtractor<'a> {
                             self.bind_rust_params(params, impl_type);
                         }
                         self.visit_body_node(body, nested_def, impl_type, in_test, false, false);
+                        self.nested_scope_depth = saved_depth;
                         self.local_types = saved;
                     }
                 }
@@ -77,17 +84,14 @@ impl<'a> RustExtractor<'a> {
             "macro_invocation" => {
                 if let Some(mac) = node.child_by_field_name("macro") {
                     let (raw_name, qual) = self.split_path_node(mac, impl_type);
-                    self.occs.push(LocalOcc {
-                        kind: OccKind::Call,
-                        name: format!("{raw_name}!"),
-                        qualifier: qual,
-                        receiver_hint: None,
-                        key_arg: false,
-                        construct_fields: Vec::new(),
+                    self.occs.push(LocalOcc::simple(
+                        OccKind::Call,
+                        format!("{raw_name}!"),
+                        qual,
                         line,
-                        local_enclosing_def: enclosing_def,
-                        test: in_test,
-                    });
+                        enclosing_def,
+                        in_test,
+                    ));
                 }
                 let mut c = node.walk();
                 for ch in node.children(&mut c) {
@@ -112,17 +116,10 @@ impl<'a> RustExtractor<'a> {
                         } else {
                             OccKind::FieldRead
                         };
-                        self.occs.push(LocalOcc {
-                            kind,
-                            name,
-                            qualifier,
-                            receiver_hint,
-                            key_arg: false,
-                            construct_fields: Vec::new(),
-                            line,
-                            local_enclosing_def: enclosing_def,
-                            test: in_test,
-                        });
+                        let mut occ =
+                            LocalOcc::simple(kind, name, qualifier, line, enclosing_def, in_test);
+                        occ.receiver_hint = receiver_hint;
+                        self.occs.push(occ);
                     }
                 }
                 if let Some(val) = node.child_by_field_name("value") {
@@ -140,17 +137,16 @@ impl<'a> RustExtractor<'a> {
                     self.collect_struct_expr_fields(body, &mut construct_fields);
                 }
                 if !name.is_empty() {
-                    self.occs.push(LocalOcc {
-                        kind: OccKind::Construct,
+                    let mut occ = LocalOcc::simple(
+                        OccKind::Construct,
                         name,
-                        qualifier: qual,
-                        receiver_hint: None,
-                        key_arg: false,
-                        construct_fields,
+                        qual,
                         line,
-                        local_enclosing_def: enclosing_def,
-                        test: in_test,
-                    });
+                        enclosing_def,
+                        in_test,
+                    );
+                    occ.construct_fields = construct_fields;
+                    self.occs.push(occ);
                 }
                 if let Some(name_node) = node.child_by_field_name("name") {
                     self.visit_type_args_only(name_node, enclosing_def, impl_type, in_test);
@@ -189,17 +185,16 @@ impl<'a> RustExtractor<'a> {
                         if let Some(ref q) = qual {
                             self.record_type_use_root(enclosing_def, line, q, in_test);
                         }
-                        self.occs.push(LocalOcc {
-                            kind: OccKind::Pattern,
+                        let mut occ = LocalOcc::simple(
+                            OccKind::Pattern,
                             name,
-                            qualifier: qual,
-                            receiver_hint: None,
-                            key_arg: false,
-                            construct_fields: fields,
+                            qual,
                             line,
-                            local_enclosing_def: enclosing_def,
-                            test: in_test,
-                        });
+                            enclosing_def,
+                            in_test,
+                        );
+                        occ.construct_fields = fields;
+                        self.occs.push(occ);
                     }
                 }
                 let mut c = node.walk();
@@ -219,17 +214,14 @@ impl<'a> RustExtractor<'a> {
                         if let Some(ref q) = qual {
                             self.record_type_use_root(enclosing_def, line, q, in_test);
                         }
-                        self.occs.push(LocalOcc {
-                            kind: OccKind::Pattern,
+                        self.occs.push(LocalOcc::simple(
+                            OccKind::Pattern,
                             name,
-                            qualifier: qual,
-                            receiver_hint: None,
-                            key_arg: false,
-                            construct_fields: Vec::new(),
+                            qual,
                             line,
-                            local_enclosing_def: enclosing_def,
-                            test: in_test,
-                        });
+                            enclosing_def,
+                            in_test,
+                        ));
                     }
                 }
                 let ty_id = node.child_by_field_name("type").map(|n| n.id());
@@ -248,17 +240,14 @@ impl<'a> RustExtractor<'a> {
                         self.record_type_use_root(enclosing_def, line, q, in_test);
                     }
                     if in_pattern {
-                        self.occs.push(LocalOcc {
-                            kind: OccKind::Pattern,
+                        self.occs.push(LocalOcc::simple(
+                            OccKind::Pattern,
                             name,
-                            qualifier: qual,
-                            receiver_hint: None,
-                            key_arg: false,
-                            construct_fields: Vec::new(),
+                            qual,
                             line,
-                            local_enclosing_def: enclosing_def,
-                            test: in_test,
-                        });
+                            enclosing_def,
+                            in_test,
+                        ));
                     } else {
                         self.record_type_use(enclosing_def, line, name, qual, in_test);
                     }
@@ -281,6 +270,27 @@ impl<'a> RustExtractor<'a> {
                 }
                 return;
             }
+            "identifier" => {
+                if !in_pattern || is_rust_match_pattern_ident(node) {
+                    let name = compact_ws(self.node_text(node));
+                    if is_screaming_case(&name) {
+                        self.record_type_use(enclosing_def, line, name, None, in_test);
+                    }
+                }
+                return;
+            }
+            "return_expression" => {
+                if self.nested_scope_depth == 0 {
+                    self.defs[enclosing_def].exits.returns =
+                        self.defs[enclosing_def].exits.returns.saturating_add(1);
+                }
+            }
+            "try_expression" => {
+                if self.nested_scope_depth == 0 {
+                    self.defs[enclosing_def].exits.tries =
+                        self.defs[enclosing_def].exits.tries.saturating_add(1);
+                }
+            }
             "reference_expression" | "parenthesized_expression" => {
                 let mut c = node.walk();
                 for ch in node.children(&mut c) {
@@ -291,17 +301,16 @@ impl<'a> RustExtractor<'a> {
             "string_literal" | "raw_string_literal" => {
                 if let Some(val) = self.extract_rust_string(node) {
                     if is_identifier_like_literal(&val) {
-                        self.occs.push(LocalOcc {
-                            kind: OccKind::Literal,
-                            name: val,
-                            qualifier: None,
-                            receiver_hint: None,
-                            key_arg: is_key_arg,
-                            construct_fields: Vec::new(),
+                        let mut occ = LocalOcc::simple(
+                            OccKind::Literal,
+                            val,
+                            None,
                             line,
-                            local_enclosing_def: enclosing_def,
-                            test: in_test,
-                        });
+                            enclosing_def,
+                            in_test,
+                        );
+                        occ.key_arg = is_key_arg;
+                        self.occs.push(occ);
                     }
                 }
                 return;
@@ -326,10 +335,15 @@ impl<'a> RustExtractor<'a> {
             }
             "block" | "async_block" => {
                 let saved = self.local_types.clone();
+                let saved_depth = self.nested_scope_depth;
+                if node.kind() == "async_block" {
+                    self.nested_scope_depth += 1;
+                }
                 let mut c = node.walk();
                 for ch in node.children(&mut c) {
                     self.visit_body_node(ch, enclosing_def, impl_type, in_test, in_pattern, false);
                 }
+                self.nested_scope_depth = saved_depth;
                 self.local_types = saved;
                 return;
             }
@@ -390,6 +404,8 @@ impl<'a> RustExtractor<'a> {
             }
             "closure_expression" => {
                 let saved = self.local_types.clone();
+                let saved_depth = self.nested_scope_depth;
+                self.nested_scope_depth += 1;
                 let params_id = node.child_by_field_name("parameters").map(|n| n.id());
                 if let Some(params) = node.child_by_field_name("parameters") {
                     self.bind_rust_params(params, impl_type);
@@ -399,6 +415,7 @@ impl<'a> RustExtractor<'a> {
                     let child_pat = Some(ch.id()) == params_id;
                     self.visit_body_node(ch, enclosing_def, impl_type, in_test, child_pat, false);
                 }
+                self.nested_scope_depth = saved_depth;
                 self.local_types = saved;
                 return;
             }
@@ -439,17 +456,16 @@ impl<'a> RustExtractor<'a> {
                             .child_by_field_name("value")
                             .map(|v| clip_qualifier(compact_ws(self.node_text(v)), 80));
                         called_name = name.clone();
-                        self.occs.push(LocalOcc {
-                            kind: OccKind::Call,
+                        let mut occ = LocalOcc::simple(
+                            OccKind::Call,
                             name,
-                            qualifier: qual,
-                            receiver_hint: None,
-                            key_arg: false,
-                            construct_fields: Vec::new(),
+                            qual,
                             line,
-                            local_enclosing_def: enclosing_def,
-                            test: in_test,
-                        });
+                            enclosing_def,
+                            in_test,
+                        );
+                        occ.is_method_call = true;
+                        self.occs.push(occ);
                     }
                     if let Some(val) = inner_func.child_by_field_name("value") {
                         self.visit_body_node(val, enclosing_def, impl_type, in_test, false, false);
@@ -461,33 +477,27 @@ impl<'a> RustExtractor<'a> {
                     if let Some(ref q) = qual {
                         self.record_type_use_root(enclosing_def, line, q, in_test);
                     }
-                    self.occs.push(LocalOcc {
-                        kind: OccKind::Call,
+                    self.occs.push(LocalOcc::simple(
+                        OccKind::Call,
                         name,
-                        qualifier: qual,
-                        receiver_hint: None,
-                        key_arg: false,
-                        construct_fields: Vec::new(),
+                        qual,
                         line,
-                        local_enclosing_def: enclosing_def,
-                        test: in_test,
-                    });
+                        enclosing_def,
+                        in_test,
+                    ));
                     self.visit_type_args_only(inner_func, enclosing_def, impl_type, in_test);
                 }
                 "identifier" => {
                     let name = compact_ws(self.node_text(inner_func));
                     called_name = name.clone();
-                    self.occs.push(LocalOcc {
-                        kind: OccKind::Call,
+                    self.occs.push(LocalOcc::simple(
+                        OccKind::Call,
                         name,
-                        qualifier: None,
-                        receiver_hint: None,
-                        key_arg: false,
-                        construct_fields: Vec::new(),
+                        None,
                         line,
-                        local_enclosing_def: enclosing_def,
-                        test: in_test,
-                    });
+                        enclosing_def,
+                        in_test,
+                    ));
                 }
                 _ => {
                     self.visit_body_node(inner_func, enclosing_def, impl_type, in_test, false, false);
@@ -521,18 +531,27 @@ impl<'a> RustExtractor<'a> {
                 "string_literal" | "raw_string_literal" => {
                     if let Some(val) = self.extract_rust_string(ch) {
                         if is_identifier_like_literal(&val) {
-                            self.occs.push(LocalOcc {
-                                kind: OccKind::Literal,
-                                name: val,
-                                qualifier: None,
-                                receiver_hint: None,
-                                key_arg: false,
-                                construct_fields: Vec::new(),
-                                line: ch.start_position().row + 1,
-                                local_enclosing_def: enclosing_def,
-                                test: in_test,
-                            });
+                            self.occs.push(LocalOcc::simple(
+                                OccKind::Literal,
+                                val,
+                                None,
+                                ch.start_position().row + 1,
+                                enclosing_def,
+                                in_test,
+                            ));
                         }
+                    }
+                }
+                "identifier" => {
+                    let name = compact_ws(self.node_text(ch));
+                    if is_screaming_case(&name) {
+                        self.record_type_use(
+                            enclosing_def,
+                            ch.start_position().row + 1,
+                            name,
+                            None,
+                            in_test,
+                        );
                     }
                 }
                 "token_tree" => self.visit_token_tree_literals(ch, enclosing_def, in_test),
@@ -729,4 +748,27 @@ fn is_literal_or_ref_literal(node: Node<'_>) -> bool {
             .is_some_and(|v| matches!(v.kind(), "string_literal" | "raw_string_literal")),
         _ => false,
     }
+}
+
+fn is_rust_match_pattern_ident(node: Node<'_>) -> bool {
+    let mut cur = node;
+    while let Some(parent) = cur.parent() {
+        match parent.kind() {
+            "match_pattern" => return true,
+            "mut_pattern" | "ref_pattern" | "captured_pattern" | "let_declaration"
+            | "let_condition" | "parameter" | "closure_parameters" | "for_expression" => {
+                return false;
+            }
+            "or_pattern"
+            | "tuple_pattern"
+            | "slice_pattern"
+            | "reference_pattern"
+            | "parenthesized_pattern"
+            | "tuple_struct_pattern"
+            | "struct_pattern"
+            | "field_pattern" => cur = parent,
+            _ => return false,
+        }
+    }
+    false
 }

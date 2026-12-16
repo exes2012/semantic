@@ -7,7 +7,7 @@ use tempfile::TempDir;
 use super::config_keys::extract_config_tokens;
 use super::extract_csharp::extract_csharp_file;
 use super::extract_rust::extract_rust_file;
-use super::model::{ConfigTokKind, DefKind, FileLang, OccKind};
+use super::model::{ConfigTokKind, DefKind, ExitCounts, FileLang, OccKind};
 use super::{is_stop_name, normalize_ident, FactIndex, HIGH_DEGREE_CUTOFF, STOP_NAMES};
 
 #[test]
@@ -562,4 +562,229 @@ fn bench_index_repo_rust_dir() {
         warm.build_ms,
         warm.reparsed_files,
     );
+}
+
+#[test]
+fn v1a_const_values_screaming_case_uses_exits_method_flags_and_lookups() {
+    let rust_src = r#"
+pub const ENGINE_CHANNELS: usize = 2;
+pub static DEFAULT_NAME: &str = "alpha";
+pub enum Mode {
+    Fast = 10,
+    Slow,
+}
+
+pub fn use_consts(x: usize, flag: bool) -> Option<usize> {
+    let UNUSED_BINDING = 1;
+    let a = ENGINE_CHANNELS;
+    let _ = vec![DEFAULT_NAME];
+    let _single = A;
+    if flag {
+        return None;
+    }
+    let _c = || -> Option<usize> {
+        let _y = check_inner()?;
+        return Some(1);
+    };
+    let v = check_inner().ok()?;
+    match x {
+        ENGINE_CHANNELS => Some(a + v),
+        _ => Some(a),
+    }
+}
+
+fn check_inner() -> Result<usize, ()> {
+    Ok(1)
+}
+"#;
+    let (r_defs, r_occs, r_err) = extract_rust_file("src/audio.rs", rust_src);
+    assert!(!r_err);
+
+    let ec = r_defs
+        .iter()
+        .find(|d| d.kind == DefKind::Const && d.name == "ENGINE_CHANNELS")
+        .expect("ENGINE_CHANNELS");
+    assert_eq!(ec.value.as_deref(), Some("2"));
+    assert_eq!(ec.decl_type.as_deref(), Some("usize"));
+
+    let dn = r_defs
+        .iter()
+        .find(|d| d.kind == DefKind::Static && d.name == "DEFAULT_NAME")
+        .expect("DEFAULT_NAME");
+    assert_eq!(dn.value.as_deref(), Some("\"alpha\""));
+
+    let fast = r_defs
+        .iter()
+        .find(|d| d.kind == DefKind::Variant && d.name == "Fast")
+        .expect("Mode::Fast");
+    assert_eq!(fast.value.as_deref(), Some("10"));
+    let slow = r_defs
+        .iter()
+        .find(|d| d.kind == DefKind::Variant && d.name == "Slow")
+        .expect("Mode::Slow");
+    assert_eq!(slow.value, None);
+
+    let fn_idx = r_defs
+        .iter()
+        .position(|d| d.kind == DefKind::Fn && d.name == "use_consts")
+        .expect("use_consts");
+    assert_eq!(
+        r_defs[fn_idx].exits,
+        ExitCounts {
+            returns: 1,
+            tries: 1,
+            throws: 0
+        },
+        "closure return/? must not leak into outer exits"
+    );
+
+    let fn_occs: Vec<_> = r_occs
+        .iter()
+        .filter(|o| o.local_enclosing_def == fn_idx)
+        .collect();
+    let ec_uses: Vec<_> = fn_occs
+        .iter()
+        .filter(|o| o.kind == OccKind::TypeUse && o.name == "ENGINE_CHANNELS")
+        .collect();
+    assert_eq!(ec_uses.len(), 2, "let RHS + match pattern uses of ENGINE_CHANNELS");
+    assert!(fn_occs
+        .iter()
+        .any(|o| o.kind == OccKind::TypeUse && o.name == "DEFAULT_NAME"));
+    assert!(!fn_occs.iter().any(|o| o.name == "UNUSED_BINDING"));
+    assert!(!fn_occs.iter().any(|o| o.name == "A"));
+    assert!(fn_occs
+        .iter()
+        .any(|o| o.kind == OccKind::Call && o.name == "ok" && o.is_method_call));
+    assert!(fn_occs
+        .iter()
+        .any(|o| o.kind == OccKind::Call && o.name == "check_inner" && !o.is_method_call));
+
+    let cs_src = r#"
+public enum Status { Ok = 200, Unknown }
+
+public class AudioCfg
+{
+    public const int ENGINE_CHANNELS = 2;
+    public static readonly string MODE_TAG = "stereo";
+    private readonly int _instanceField = 9;
+    public static int MutableCounter = 0;
+
+    public int Compute(int x)
+    {
+        int UNUSED_LOCAL_BIND = 1;
+        var a = ENGINE_CHANNELS;
+        var b = AudioCfg.ENGINE_CHANNELS;
+        var c = MODE_TAG;
+        Helper(NAMED_ARG: x);
+        var u = this.ToString();
+        if (x < 0)
+        {
+            throw new System.ArgumentException("neg");
+        }
+        System.Func<int, int> fn1 = v => { return v + 1; };
+        switch (x)
+        {
+            case ENGINE_CHANNELS:
+                return a + b + c.Length;
+            default:
+                return fn1(x);
+        }
+    }
+
+    private void Helper(int NAMED_ARG) {}
+}
+"#;
+    let (c_defs, c_occs, c_err) = extract_csharp_file("Audio/AudioCfg.cs", cs_src);
+    assert!(!c_err);
+
+    let cs_const = c_defs
+        .iter()
+        .find(|d| d.kind == DefKind::Const && d.name == "ENGINE_CHANNELS")
+        .expect("C# const");
+    assert_eq!(cs_const.decl_type.as_deref(), Some("int"));
+    assert_eq!(cs_const.value.as_deref(), Some("2"));
+
+    let cs_static = c_defs
+        .iter()
+        .find(|d| d.kind == DefKind::Static && d.name == "MODE_TAG")
+        .expect("C# static readonly");
+    assert_eq!(cs_static.value.as_deref(), Some("\"stereo\""));
+
+    let cs_inst = c_defs
+        .iter()
+        .find(|d| d.kind == DefKind::Field && d.name == "_instanceField")
+        .expect("C# instance field");
+    assert_eq!(cs_inst.value, None);
+    let cs_mut = c_defs
+        .iter()
+        .find(|d| d.kind == DefKind::Field && d.name == "MutableCounter")
+        .expect("C# mutable static field");
+    assert_eq!(cs_mut.value, None);
+
+    let cs_ok = c_defs
+        .iter()
+        .find(|d| d.kind == DefKind::Variant && d.name == "Ok")
+        .expect("Status::Ok");
+    assert_eq!(cs_ok.value.as_deref(), Some("200"));
+
+    let compute_idx = c_defs
+        .iter()
+        .position(|d| d.kind == DefKind::Method && d.name == "Compute")
+        .expect("Compute");
+    assert_eq!(
+        c_defs[compute_idx].exits,
+        ExitCounts {
+            returns: 2,
+            tries: 0,
+            throws: 1
+        }
+    );
+    let comp_occs: Vec<_> = c_occs
+        .iter()
+        .filter(|o| o.local_enclosing_def == compute_idx)
+        .collect();
+    assert_eq!(
+        comp_occs
+            .iter()
+            .filter(|o| o.kind == OccKind::TypeUse && o.name == "ENGINE_CHANNELS")
+            .count(),
+        3
+    );
+    assert!(comp_occs
+        .iter()
+        .any(|o| o.kind == OccKind::TypeUse && o.name == "MODE_TAG"));
+    assert!(!comp_occs.iter().any(|o| o.name == "UNUSED_LOCAL_BIND"));
+    assert!(!comp_occs.iter().any(|o| o.name == "NAMED_ARG"));
+    assert!(comp_occs
+        .iter()
+        .any(|o| o.kind == OccKind::Call && o.name == "ToString" && o.is_method_call));
+    assert!(comp_occs
+        .iter()
+        .any(|o| o.kind == OccKind::Call && o.name == "Helper" && !o.is_method_call));
+
+    // FactIndex lookups for V1b: def_span, const_value, const_defs_by_name across 3 files.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/vst3.rs"), "pub const ENGINE_CHANNELS: usize = 2;\n").unwrap();
+    fs::write(root.join("src/clap.rs"), "pub const ENGINE_CHANNELS: usize = 2;\n").unwrap();
+    fs::write(
+        root.join("src/macos.rs"),
+        "pub const ENGINE_CHANNELS: usize = 2;\npub fn multi_line(\n) -> usize {\n    ENGINE_CHANNELS\n}\n#[cfg(test)]\nmod t {\n    const ENGINE_CHANNELS: usize = 9;\n}\n",
+    )
+    .unwrap();
+
+    let mut idx = FactIndex::new();
+    idx.refresh(root);
+    let ec_prod = idx.const_defs_by_name("ENGINE_CHANNELS", true);
+    assert_eq!(ec_prod.len(), 3);
+    for d in &ec_prod {
+        assert_eq!(idx.const_value(d.id), Some("2"));
+    }
+    assert_eq!(idx.const_defs_by_name("ENGINE_CHANNELS", false).len(), 4);
+
+    let ml = idx.defs_by_name("multi_line");
+    assert_eq!(ml.len(), 1);
+    assert_eq!(idx.def_span(ml[0].id), Some(("src/macos.rs", 2, 5)));
+    assert_eq!(idx.const_value(ml[0].id), None);
 }

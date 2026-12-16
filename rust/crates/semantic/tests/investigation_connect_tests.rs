@@ -858,3 +858,83 @@ async fn measure_rust_dxf_connect_views() {
 
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn connect_resolves_const_targets_and_screaming_case_use_edges() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("cs")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"const_connect_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/audio.rs"),
+        r#"pub const ENGINE_CHANNELS: usize = 2;
+
+pub fn open_audio_stream() -> usize {
+    let count = ENGINE_CHANNELS;
+    count
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("cs/EngineConfig.cs"),
+        r#"namespace Demo;
+
+public class EngineConfig
+{
+    public const int MAX_AUDIO_FRAMES = 512;
+
+    public int ReadFrames()
+    {
+        return MAX_AUDIO_FRAMES;
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let hub = Hub::discover(Some(root), None).unwrap();
+
+    let rust_res = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "connect",
+                "targets": ["open_audio_stream", "ENGINE_CHANNELS"]
+            }),
+        )
+        .await;
+    assert!(!rust_res.is_error(), "{}", rust_res.summary);
+    let rust_text = render_compact("read", &rust_res);
+    assert!(
+        rust_text.contains("open_audio_stream")
+            && rust_text.contains("uses ENGINE_CHANNELS")
+            && rust_text.contains("1 hop, all SYNTACTIC"),
+        "expected SCREAMING_CASE TypeUse edge to ENGINE_CHANNELS:\n{rust_text}"
+    );
+
+    let cs_res = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "connect",
+                "targets": ["EngineConfig::ReadFrames", "MAX_AUDIO_FRAMES"]
+            }),
+        )
+        .await;
+    assert!(!cs_res.is_error(), "{}", cs_res.summary);
+    let cs_text = render_compact("read", &cs_res);
+    assert!(
+        cs_text.contains("EngineConfig::ReadFrames")
+            && cs_text.contains("uses EngineConfig::MAX_AUDIO_FRAMES")
+            && cs_text.contains("1 hop, all SYNTACTIC"),
+        "expected C# SCREAMING_CASE TypeUse edge to MAX_AUDIO_FRAMES:\n{cs_text}"
+    );
+
+    hub.shutdown().await;
+}

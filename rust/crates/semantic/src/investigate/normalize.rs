@@ -89,3 +89,68 @@ pub(super) fn clip_qualifier(s: String, max_chars: usize) -> String {
     out.push('…');
     out
 }
+
+/// Returns `true` when `s` is a non-trivial SCREAMING_CASE identifier (`[A-Z][A-Z0-9_]*` with >= 2 uppercase letters).
+pub(super) fn is_screaming_case(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_uppercase() {
+        return false;
+    }
+    let mut alpha = 1usize;
+    for ch in chars {
+        if ch.is_ascii_uppercase() {
+            alpha += 1;
+        } else if !ch.is_ascii_digit() && ch != '_' {
+            return false;
+        }
+    }
+    alpha >= 2
+}
+
+/// Returns `true` for ubiquitous/wrapper calls that should be elided in timeline, compare diff, and connect summaries.
+pub(super) fn is_trivial_call(callee_display: &str, tail_name: &str) -> bool {
+    if super::is_stop_name(tail_name) {
+        return true;
+    }
+    if matches!(
+        tail_name,
+        "as_deref"
+            | "as_deref_mut"
+            | "as_ref"
+            | "and_then"
+            | "unwrap_or"
+            | "unwrap_or_default"
+            | "unwrap_or_else"
+            | "map_err"
+            | "ok_or"
+            | "ok_or_else"
+            | "or"
+            | "copied"
+            | "cloned"
+            | "flatten"
+            | "to_owned"
+            | "to_string"
+            | "format!"
+            | "Some"
+            | "None"
+            | "Ok"
+            | "Err"
+    ) {
+        return true;
+    }
+    matches!(callee_display, "PathBuf::from" | "std::path::PathBuf::from")
+}
+
+/// Shortens a receiver expression to `<= 28` chars by keeping its trailing `.member` when long.
+pub(super) fn shorten_receiver_text(raw: &str) -> String {
+    if raw.chars().count() <= 28 {
+        raw.to_string()
+    } else if let Some((_, tail)) = raw.rsplit_once('.') {
+        format!("…{tail}")
+    } else {
+        super::resolve::clip_chars(raw, 28)
+    }
+}

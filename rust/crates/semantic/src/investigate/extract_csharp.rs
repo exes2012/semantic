@@ -2,9 +2,12 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::{Node, Parser};
 
-use super::model::{DefKind, LocalDef, LocalImplTrait, LocalOcc, OccKind};
+use super::model::{DefKind, ExitCounts, LocalDef, LocalImplTrait, LocalOcc, OccKind};
 use super::normalize::compact_ws;
-use super::resolve::{extract_csharp_string_node, extract_syntactic_type_name, find_child_kind};
+use super::resolve::{
+    clip_chars, extract_csharp_string_node, extract_syntactic_type_name, find_child_kind,
+    first_named_child,
+};
 
 pub(super) struct CSharpExtractor<'a> {
     pub(super) bytes: &'a [u8],
@@ -13,6 +16,7 @@ pub(super) struct CSharpExtractor<'a> {
     pub(super) impl_traits: Vec<LocalImplTrait>,
     pub(super) seen_type_uses: HashSet<(usize, usize, String, Option<String>)>,
     pub(super) local_types: HashMap<String, String>,
+    pub(super) nested_scope_depth: usize,
 }
 
 /// Extracts C# definitions, occurrences, and base/interface types using `tree-sitter-c-sharp`.
@@ -39,6 +43,7 @@ pub(super) fn extract_csharp_file_full(
         impl_traits: Vec::new(),
         seen_type_uses: HashSet::new(),
         local_types: HashMap::new(),
+        nested_scope_depth: 0,
     };
     ext.collect_items(root, None);
     (ext.defs, ext.occs, ext.impl_traits, had_error)
@@ -117,7 +122,9 @@ impl<'a> CSharpExtractor<'a> {
                         line: child.start_position().row + 1,
                         end_line: child.end_position().row + 1,
                         decl_type: None,
+                        value: None,
                         attrs,
+                        exits: ExitCounts::default(),
                         test: false,
                     });
                     if child.kind() == "record_declaration" {
@@ -170,10 +177,14 @@ impl<'a> CSharpExtractor<'a> {
                         line: child.start_position().row + 1,
                         end_line: child.end_position().row + 1,
                         decl_type: self.field_text(child, "returns"),
+                        value: None,
                         attrs,
+                        exits: ExitCounts::default(),
                         test: false,
                     });
                     self.local_types.clear();
+                    let saved_depth = self.nested_scope_depth;
+                    self.nested_scope_depth = 0;
                     if let Some(c) = container {
                         self.local_types.insert("this".to_string(), c.to_string());
                     }
@@ -186,6 +197,7 @@ impl<'a> CSharpExtractor<'a> {
                     if let Some(body) = child.child_by_field_name("body") {
                         self.visit_body_node(body, def_idx, container, None, None, false);
                     }
+                    self.nested_scope_depth = saved_depth;
                     self.local_types.clear();
                 }
                 "property_declaration" => {
@@ -207,10 +219,14 @@ impl<'a> CSharpExtractor<'a> {
                         line: child.start_position().row + 1,
                         end_line: child.end_position().row + 1,
                         decl_type,
+                        value: None,
                         attrs,
+                        exits: ExitCounts::default(),
                         test: false,
                     });
                     self.local_types.clear();
+                    let saved_depth = self.nested_scope_depth;
+                    self.nested_scope_depth = 0;
                     if let Some(c) = container {
                         self.local_types.insert("this".to_string(), c.to_string());
                     }
@@ -220,10 +236,21 @@ impl<'a> CSharpExtractor<'a> {
                     if let Some(val) = child.child_by_field_name("value") {
                         self.visit_body_node(val, def_idx, container, None, None, false);
                     }
+                    self.nested_scope_depth = saved_depth;
                     self.local_types.clear();
                 }
                 "field_declaration" => {
                     let attrs = self.collect_attrs(child);
+                    let is_const = has_cs_modifier(child, self.bytes, "const");
+                    let is_static_readonly = has_cs_modifier(child, self.bytes, "static")
+                        && has_cs_modifier(child, self.bytes, "readonly");
+                    let def_kind = if is_const {
+                        DefKind::Const
+                    } else if is_static_readonly {
+                        DefKind::Static
+                    } else {
+                        DefKind::Field
+                    };
                     let Some(var_decl) = find_child_kind(child, "variable_declaration") else {
                         continue;
                     };
@@ -236,19 +263,26 @@ impl<'a> CSharpExtractor<'a> {
                         let Some(name) = self.field_text(vchild, "name") else {
                             continue;
                         };
+                        let value = if is_const || is_static_readonly {
+                            self.extract_cs_value(vchild)
+                        } else {
+                            None
+                        };
                         let qualified = match container {
                             Some(c) => format!("{c}::{name}"),
                             None => name.clone(),
                         };
                         self.defs.push(LocalDef {
-                            kind: DefKind::Field,
+                            kind: def_kind,
                             name,
                             qualified,
                             container: container.map(ToOwned::to_owned),
                             line: child.start_position().row + 1,
                             end_line: child.end_position().row + 1,
                             decl_type: decl_type.clone(),
+                            value,
                             attrs: attrs.clone(),
+                            exits: ExitCounts::default(),
                             test: false,
                         });
                     }
@@ -262,6 +296,10 @@ impl<'a> CSharpExtractor<'a> {
                         None => name.clone(),
                     };
                     let attrs = self.collect_attrs(child);
+                    let value = self
+                        .field_text(child, "value")
+                        .map(|s| clip_chars(&s, 120))
+                        .or_else(|| self.extract_cs_value(child));
                     self.defs.push(LocalDef {
                         kind: DefKind::Variant,
                         name,
@@ -270,7 +308,9 @@ impl<'a> CSharpExtractor<'a> {
                         line: child.start_position().row + 1,
                         end_line: child.end_position().row + 1,
                         decl_type: None,
+                        value,
                         attrs,
+                        exits: ExitCounts::default(),
                         test: false,
                     });
                 }
@@ -301,7 +341,9 @@ impl<'a> CSharpExtractor<'a> {
                 line: ch.start_position().row + 1,
                 end_line: ch.end_position().row + 1,
                 decl_type,
+                value: None,
                 attrs,
+                exits: ExitCounts::default(),
                 test: false,
             });
         }
@@ -361,6 +403,52 @@ impl<'a> CSharpExtractor<'a> {
         None
     }
 
+    fn extract_cs_value(&self, node: Node<'_>) -> Option<String> {
+        let rhs = if let Some(eq) = find_child_kind(node, "equals_value_clause") {
+            let mut c = eq.walk();
+            let found = eq
+                .named_children(&mut c)
+                .find(|ch| !matches!(ch.kind(), "comment"))
+                .or_else(|| first_named_child(eq));
+            found?
+        } else {
+            let mut c = node.walk();
+            let mut saw_eq = false;
+            let mut found = None;
+            for ch in node.children(&mut c) {
+                if ch.kind() == "=" {
+                    saw_eq = true;
+                } else if saw_eq && ch.is_named() && ch.kind() != "comment" {
+                    found = Some(ch);
+                    break;
+                }
+            }
+            found?
+        };
+        let txt = compact_ws(self.node_text(rhs));
+        (!txt.is_empty()).then(|| clip_chars(&txt, 120))
+    }
+
+    pub(super) fn record_screaming_use(
+        &mut self,
+        enclosing_def: usize,
+        line: usize,
+        name: String,
+        qualifier: Option<String>,
+    ) {
+        let key = (enclosing_def, line, name.clone(), qualifier.clone());
+        if self.seen_type_uses.insert(key) {
+            self.occs.push(LocalOcc::simple(
+                OccKind::TypeUse,
+                name,
+                qualifier,
+                line,
+                enclosing_def,
+                false,
+            ));
+        }
+    }
+
     pub(super) fn record_csharp_type_use(&mut self, ty_node: Node<'_>, enclosing_def: usize) {
         if matches!(ty_node.kind(), "predefined_type" | "implicit_type") {
             return;
@@ -372,17 +460,14 @@ impl<'a> CSharpExtractor<'a> {
         let line = ty_node.start_position().row + 1;
         let key = (enclosing_def, line, name.clone(), qual.clone());
         if self.seen_type_uses.insert(key) {
-            self.occs.push(LocalOcc {
-                kind: OccKind::TypeUse,
+            self.occs.push(LocalOcc::simple(
+                OccKind::TypeUse,
                 name,
-                qualifier: qual,
-                receiver_hint: None,
-                key_arg: false,
-                construct_fields: Vec::new(),
+                qual,
                 line,
-                local_enclosing_def: enclosing_def,
-                test: false,
-            });
+                enclosing_def,
+                false,
+            ));
         }
         self.visit_generic_type_args(ty_node, enclosing_def);
     }
@@ -450,4 +535,12 @@ impl<'a> CSharpExtractor<'a> {
     pub(super) fn extract_csharp_string(&self, node: Node<'_>) -> Option<String> {
         extract_csharp_string_node(node, self.bytes)
     }
+}
+
+fn has_cs_modifier(node: Node<'_>, bytes: &[u8], kw: &str) -> bool {
+    let mut c = node.walk();
+    let found = node
+        .children(&mut c)
+        .any(|ch| ch.kind() == "modifier" && compact_ws(ch.utf8_text(bytes).unwrap_or("")) == kw);
+    found
 }

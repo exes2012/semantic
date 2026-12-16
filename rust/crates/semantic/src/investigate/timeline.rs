@@ -139,30 +139,7 @@ impl EventCollector {
 }
 
 pub(super) fn is_trivial_timeline_call(callee_display: &str, tail_name: &str) -> bool {
-    if super::is_stop_name(tail_name) {
-        return true;
-    }
-    if matches!(
-        tail_name,
-        "as_deref"
-            | "as_ref"
-            | "and_then"
-            | "unwrap_or"
-            | "unwrap_or_default"
-            | "unwrap_or_else"
-            | "map_err"
-            | "ok_or"
-            | "ok_or_else"
-            | "to_owned"
-            | "to_string"
-            | "format!"
-            | "Some"
-            | "Ok"
-            | "Err"
-    ) {
-        return true;
-    }
-    matches!(callee_display, "PathBuf::from" | "std::path::PathBuf::from")
+    super::normalize::is_trivial_call(callee_display, tail_name)
 }
 
 /// Executes `read(view="timeline", ...)` via an on-demand tree-sitter parse of one function body.
@@ -434,13 +411,7 @@ fn resolve_timeline_target(
 }
 
 pub(super) fn shorten_receiver_text(raw: &str) -> String {
-    if raw.chars().count() <= 28 {
-        raw.to_string()
-    } else if let Some((_, tail)) = raw.rsplit_once('.') {
-        format!("…{tail}")
-    } else {
-        clip_chars(raw, 28)
-    }
+    super::normalize::shorten_receiver_text(raw)
 }
 
 pub(super) fn format_call_text(callee: &str, args: &str) -> String {

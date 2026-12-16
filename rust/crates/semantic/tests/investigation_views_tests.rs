@@ -603,12 +603,16 @@ async fn compare_startline_acceptance_diff_vs_all_and_artifacts() {
         diff_text.contains("startLine | top-level + arguments | top-level only"),
         "expected exact acceptance table row:\n{diff_text}"
     );
-    // Shared items excluded in diff mode
+    // Shared items and trivial calls excluded in diff mode
     assert!(
         !diff_text.contains("\nsharedKey |")
             && !diff_text.contains("\nshared_helper |")
-            && !diff_text.contains("\nmode |"),
-        "shared items must be hidden when include=diff:\n{diff_text}"
+            && !diff_text.contains("\nmode |")
+            && !diff_text.contains("\nSome |")
+            && !diff_text.contains("\nor |")
+            && !diff_text.contains("\nand_then |")
+            && !diff_text.contains("\nis_none |"),
+        "shared items and trivial calls must be hidden when include=diff:\n{diff_text}"
     );
     // Early exits: return (1) + ? (1) = 2 (closure return excluded!) vs 0
     assert!(
@@ -1171,6 +1175,137 @@ async fn questions_batch_normalization_limits_partial_artifacts_cache_and_capabi
             && desc.contains("how does A reach B / what fields and who uses them / how do these differ / what happens in which order"),
         "read tool description missing investigation guidance: {desc}"
     );
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn compare_drops_trivial_calls_unless_include_all_and_index_captures_consts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("cs")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"v1a_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"use std::path::PathBuf;
+
+pub const ENGINE_CHANNELS: usize = 2;
+pub static SETTLE_LABEL: &str = "settle";
+
+pub fn domain_alpha(_s: &str) {}
+pub fn domain_beta(_s: &str) {}
+
+pub fn handler_alpha(opt: Option<&str>, fallback: Option<&str>, raw: &str) -> Option<String> {
+    domain_alpha(raw);
+    let _p = PathBuf::from(raw);
+    let _f = format!("{raw}");
+    opt.as_ref()
+        .map(|s| s.to_owned())
+        .or(fallback.map(|s| s.to_string()))
+        .or_else(|| Some("x".to_string()))
+}
+
+pub fn handler_beta(raw: &str) -> Option<String> {
+    domain_beta(raw);
+    Some(raw.to_string())
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("cs/Constants.cs"),
+        r#"namespace Demo;
+
+public class Constants
+{
+    public const int ENGINE_CHANNELS = 2;
+    public static readonly string DEFAULT_PROFILE = "exec";
+}
+"#,
+    )
+    .unwrap();
+
+    let hub = Hub::discover(Some(root), None).unwrap();
+
+    // 1. Default compare (include="diff") drops trivial calls (Some, map, or, as_ref, from, format!, to_owned)
+    let diff_res = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "compare",
+                "targets": ["handler_alpha", "handler_beta"],
+                "budget": 4000
+            }),
+        )
+        .await;
+    assert!(!diff_res.is_error(), "{}", diff_res.summary);
+    let diff_text = render_compact("read", &diff_res);
+    assert!(
+        diff_text.contains("domain_alpha | yes | —")
+            && diff_text.contains("domain_beta | — | yes"),
+        "expected non-trivial domain calls in diff:\n{diff_text}"
+    );
+    for trivial in [
+        "\nSome |",
+        "\nmap |",
+        "\nor |",
+        "\nor_else |",
+        "\nas_ref |",
+        "\nfrom |",
+        "\nformat! |",
+        "\nto_owned |",
+        "\nto_string |",
+    ] {
+        assert!(
+            !diff_text.contains(trivial),
+            "trivial call {trivial:?} must be dropped in compare include=diff:\n{diff_text}"
+        );
+    }
+
+    // 2. include="all" retains trivial calls
+    let all_res = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "compare",
+                "targets": ["handler_alpha", "handler_beta"],
+                "include": "all",
+                "budget": 4000
+            }),
+        )
+        .await;
+    assert!(!all_res.is_error(), "{}", all_res.summary);
+    let all_text = render_compact("read", &all_res);
+    for expected in [
+        "\nSome |",
+        "\nmap |",
+        "\nor |",
+        "\nas_ref |",
+        "\nfrom |",
+    ] {
+        assert!(
+            all_text.contains(expected),
+            "include=all must keep trivial call {expected:?}:\n{all_text}"
+        );
+    }
+
+    // 3. FactIndex lookups expose const values (Rust + C#) and def end lines
+    let mut idx = semantic::investigate::FactIndex::new();
+    idx.refresh(root);
+    let consts = idx.const_defs_by_name("ENGINE_CHANNELS", true);
+    assert_eq!(consts.len(), 2);
+    assert!(consts.iter().all(|d| idx.const_value(d.id) == Some("2")));
+    let prof = idx.const_defs_by_name("DEFAULT_PROFILE", true);
+    assert_eq!(prof.len(), 1);
+    assert_eq!(idx.const_value(prof[0].id), Some("\"exec\""));
+    let ha = idx.defs_by_name("handler_alpha");
+    assert_eq!(ha.len(), 1);
+    assert!(idx.def_span(ha[0].id).is_some_and(|(_, s, e)| e > s));
 
     hub.shutdown().await;
 }

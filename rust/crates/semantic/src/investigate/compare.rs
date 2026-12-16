@@ -14,6 +14,7 @@ use super::artifact::{
 use super::compare_csharp::extract_csharp_fn_profile;
 use super::compare_rust::extract_rust_fn_profile;
 use super::model::{Def, DefId, IndexStats, OccKind};
+use super::normalize::is_trivial_call;
 use super::resolve::{
     def_kind_label, extract_targets_param, format_index_footer, is_callable_def_kind, param_bool,
     param_str, param_usize, resolve_defs_on_index, suggest_nearest_defs, with_parsed_def_node,
@@ -76,7 +77,7 @@ struct FunctionProfile {
     params: BTreeMap<String, String>,
     keys: BTreeMap<String, KeyUsage>,
     fields: BTreeMap<String, FieldUsage>,
-    calls: BTreeMap<String, usize>,
+    calls: BTreeMap<String, (usize, bool)>,
     early_exits: usize,
 }
 
@@ -318,7 +319,7 @@ fn build_profiles(
         };
 
         let mut fields: BTreeMap<String, FieldUsage> = BTreeMap::new();
-        let mut calls: BTreeMap<String, usize> = BTreeMap::new();
+        let mut calls: BTreeMap<String, (usize, bool)> = BTreeMap::new();
         for occ in &indexed_occs[idx] {
             match occ.kind {
                 OccKind::FieldRead => {
@@ -332,7 +333,19 @@ fn build_profiles(
                     entry.first_line.get_or_insert(occ.line);
                 }
                 OccKind::Call => {
-                    calls.entry(occ.name.clone()).or_insert(occ.line);
+                    let callee_display = match occ.qualifier.as_deref() {
+                        Some(q) if occ.is_method_call => format!("{q}.{}", occ.name),
+                        Some(q) => format!("{q}::{}", occ.name),
+                        None => occ.name.clone(),
+                    };
+                    let trivial = is_trivial_call(&callee_display, &occ.name);
+                    calls
+                        .entry(occ.name.clone())
+                        .and_modify(|(ln, all_trivial)| {
+                            *ln = (*ln).min(occ.line);
+                            *all_trivial = *all_trivial && trivial;
+                        })
+                        .or_insert((occ.line, trivial));
                 }
                 _ => {}
             }
@@ -466,7 +479,11 @@ fn build_comparison_rows(profiles: &[FunctionProfile], include_all: bool) -> Vec
     // 3. Calls third
     let mut all_calls: BTreeSet<String> = BTreeSet::new();
     for p in profiles {
-        all_calls.extend(p.calls.keys().cloned());
+        for (name, &(_, is_trivial)) in &p.calls {
+            if include_all || !is_trivial {
+                all_calls.insert(name.clone());
+            }
+        }
     }
     for call in all_calls {
         let cells: Vec<String> = profiles
@@ -483,8 +500,7 @@ fn build_comparison_rows(profiles: &[FunctionProfile], include_all: bool) -> Vec
             let site = profiles.iter().find_map(|p| {
                 p.calls
                     .get(&call)
-                    .copied()
-                    .map(|ln| (p.def.file.clone(), ln, format!("call {call} in {}", p.col_name)))
+                    .map(|&(ln, _)| (p.def.file.clone(), ln, format!("call {call} in {}", p.col_name)))
             });
             rows.push(TableRow {
                 section: SectionKind::Calls,

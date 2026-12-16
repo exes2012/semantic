@@ -24,6 +24,20 @@ pub enum DefKind {
     TypeAlias,
 }
 
+/// Counts of direct early-exit expressions inside a callable definition (excluding nested closures/lambdas).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExitCounts {
+    pub returns: u16,
+    pub tries: u16,
+    pub throws: u16,
+}
+
+impl ExitCounts {
+    pub fn is_empty(self) -> bool {
+        self.returns == 0 && self.tries == 0 && self.throws == 0
+    }
+}
+
 /// An indexed code definition (type, function, method, field, variant, etc.).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Def {
@@ -36,7 +50,9 @@ pub struct Def {
     pub line: usize,
     pub end_line: usize,
     pub decl_type: Option<String>,
+    pub value: Option<String>,
     pub attrs: Vec<String>,
+    pub exits: ExitCounts,
     pub test: bool,
 }
 
@@ -69,6 +85,7 @@ pub struct Occ {
     pub qualifier: Option<String>,
     pub receiver_hint: Option<Box<ReceiverHint>>,
     pub key_arg: bool,
+    pub is_method_call: bool,
     pub construct_fields: Vec<String>,
     pub file: String,
     pub line: usize,
@@ -148,7 +165,9 @@ pub(super) struct LocalDef {
     pub line: usize,
     pub end_line: usize,
     pub decl_type: Option<String>,
+    pub value: Option<String>,
     pub attrs: Vec<String>,
+    pub exits: ExitCounts,
     pub test: bool,
 }
 
@@ -160,10 +179,35 @@ pub(super) struct LocalOcc {
     pub qualifier: Option<String>,
     pub receiver_hint: Option<Box<ReceiverHint>>,
     pub key_arg: bool,
+    pub is_method_call: bool,
     pub construct_fields: Vec<String>,
     pub line: usize,
     pub local_enclosing_def: usize,
     pub test: bool,
+}
+
+impl LocalOcc {
+    pub(super) fn simple(
+        kind: OccKind,
+        name: String,
+        qualifier: Option<String>,
+        line: usize,
+        local_enclosing_def: usize,
+        test: bool,
+    ) -> Self {
+        Self {
+            kind,
+            name,
+            qualifier,
+            receiver_hint: None,
+            key_arg: false,
+            is_method_call: false,
+            construct_fields: Vec::new(),
+            line,
+            local_enclosing_def,
+            test,
+        }
+    }
 }
 
 /// Per-file trait/interface implementation before global file attachment.

@@ -56,7 +56,11 @@ pub(super) fn emit_occ_edges(
             let raw_cands: Vec<&Def> = index
                 .defs_by_name(&occ.name)
                 .into_iter()
-                .filter(|d| matches!(d.kind, DefKind::Field | DefKind::Property))
+                .filter(|d| {
+                    matches!(d.kind, DefKind::Field | DefKind::Property)
+                        || (occ.kind == OccKind::FieldRead
+                            && matches!(d.kind, DefKind::Const | DefKind::Static))
+                })
                 .collect();
             let narrowed = narrow_by_qualifier(raw_cands, occ, enclosing_def);
             add_target_edges(
@@ -124,6 +128,8 @@ pub(super) fn emit_occ_edges(
                             | DefKind::Record
                             | DefKind::Enum
                             | DefKind::TypeAlias
+                            | DefKind::Const
+                            | DefKind::Static
                     )
                 })
                 .collect();

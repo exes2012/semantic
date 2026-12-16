@@ -2,9 +2,11 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::{Node, Parser};
 
-use super::model::{DefKind, LocalDef, LocalImplTrait, LocalOcc, OccKind, ReceiverHint};
+use super::model::{DefKind, ExitCounts, LocalDef, LocalImplTrait, LocalOcc, OccKind, ReceiverHint};
 use super::normalize::compact_ws;
-use super::resolve::{extract_pattern_idents, extract_syntactic_type_name, finish_receiver_hint};
+use super::resolve::{
+    clip_chars, extract_pattern_idents, extract_syntactic_type_name, finish_receiver_hint,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum ContainerKind<'a> {
@@ -34,6 +36,7 @@ pub(super) struct RustExtractor<'a> {
     pub(super) impl_traits: Vec<LocalImplTrait>,
     pub(super) seen_type_uses: HashSet<(usize, usize, String, Option<String>)>,
     pub(super) local_types: HashMap<String, String>,
+    pub(super) nested_scope_depth: usize,
 }
 
 /// Extracts Rust definitions, occurrences, and trait impls using `tree-sitter-rust`.
@@ -61,6 +64,7 @@ pub(super) fn extract_rust_file_full(
         impl_traits: Vec::new(),
         seen_type_uses: HashSet::new(),
         local_types: HashMap::new(),
+        nested_scope_depth: 0,
     };
     let mut mod_stack = Vec::new();
     ext.collect_items(root, &mut mod_stack, None, false);
@@ -107,7 +111,9 @@ impl<'a> RustExtractor<'a> {
             line: node.start_position().row + 1,
             end_line: node.end_position().row + 1,
             decl_type,
+            value: None,
             attrs,
+            exits: ExitCounts::default(),
             test,
         });
         idx
@@ -269,6 +275,8 @@ impl<'a> RustExtractor<'a> {
                     if let Some(body) = child.child_by_field_name("body") {
                         let impl_ty = container.and_then(ContainerKind::impl_type);
                         let saved_locals = std::mem::take(&mut self.local_types);
+                        let saved_depth = self.nested_scope_depth;
+                        self.nested_scope_depth = 0;
                         if let Some(it) = impl_ty {
                             self.local_types.insert("self".to_string(), it.to_string());
                         }
@@ -276,6 +284,7 @@ impl<'a> RustExtractor<'a> {
                             self.bind_rust_params(params, impl_ty);
                         }
                         self.visit_body_node(body, def_idx, impl_ty, fn_test, false, false);
+                        self.nested_scope_depth = saved_depth;
                         self.local_types = saved_locals;
                     }
                 }
@@ -305,8 +314,13 @@ impl<'a> RustExtractor<'a> {
                         _ => DefKind::TypeAlias,
                     };
                     let decl_type = self.field_text(child, "type");
+                    let value = if matches!(kind, DefKind::Const | DefKind::Static) {
+                        self.field_text(child, "value").map(|s| clip_chars(&s, 120))
+                    } else {
+                        None
+                    };
                     let (c_name, qualified) = container_qual(container, mod_stack, &name);
-                    self.push_def(
+                    let idx = self.push_def(
                         kind,
                         name,
                         qualified,
@@ -316,6 +330,7 @@ impl<'a> RustExtractor<'a> {
                         attrs,
                         item_test,
                     );
+                    self.defs[idx].value = value;
                 }
                 "macro_definition" => {
                     let Some(name) = self.field_text(child, "name") else {
@@ -399,7 +414,8 @@ impl<'a> RustExtractor<'a> {
                 "enum_variant" => {
                     let attrs = std::mem::take(&mut pending_attrs);
                     if let Some(name) = self.field_text(child, "name") {
-                        self.push_def(
+                        let value = self.field_text(child, "value").map(|s| clip_chars(&s, 120));
+                        let idx = self.push_def(
                             DefKind::Variant,
                             name.clone(),
                             format!("{enum_name}::{name}"),
@@ -409,6 +425,7 @@ impl<'a> RustExtractor<'a> {
                             attrs,
                             in_test,
                         );
+                        self.defs[idx].value = value;
                     }
                 }
                 _ => pending_attrs.clear(),
@@ -470,6 +487,7 @@ impl<'a> RustExtractor<'a> {
             qualifier,
             receiver_hint: None,
             key_arg: false,
+            is_method_call: false,
             construct_fields: Vec::new(),
             line,
             local_enclosing_def: enclosing_def,

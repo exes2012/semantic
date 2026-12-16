@@ -32,7 +32,7 @@ use std::path::Path;
 use std::time::Instant;
 
 pub use model::{
-    ConfigTok, ConfigTokKind, Def, DefId, DefKind, ImplTrait, IndexStats, Occ, OccKind,
+    ConfigTok, ConfigTokKind, Def, DefId, DefKind, ExitCounts, ImplTrait, IndexStats, Occ, OccKind,
     ReceiverHint,
 };
 pub use normalize::normalize_ident;
@@ -280,6 +280,27 @@ impl FactIndex {
         Vec::new()
     }
 
+    /// Returns `(file, start_line, end_line)` for `id`.
+    pub fn def_span(&self, id: DefId) -> Option<(&str, usize, usize)> {
+        self.def(id).map(|d| (d.file.as_str(), d.line, d.end_line))
+    }
+
+    /// Returns captured constant/static/discriminant expression text for `id`, if any.
+    pub fn const_value(&self, id: DefId) -> Option<&str> {
+        self.def(id).and_then(|d| d.value.as_deref())
+    }
+
+    /// Looks up all `Const` / `Static` definitions matching `name` across files.
+    pub fn const_defs_by_name(&self, name: &str, exclude_tests: bool) -> Vec<&Def> {
+        self.defs_by_name(name)
+            .into_iter()
+            .filter(|d| {
+                matches!(d.kind, DefKind::Const | DefKind::Static)
+                    && (!exclude_tests || !d.test)
+            })
+            .collect()
+    }
+
     /// Looks up a definition by its [`DefId`].
     pub fn def(&self, id: DefId) -> Option<&Def> {
         self.defs.get(id as usize)
@@ -386,7 +407,9 @@ impl FactIndex {
                     line: ld.line,
                     end_line: ld.end_line,
                     decl_type: ld.decl_type.clone(),
+                    value: ld.value.clone(),
                     attrs: ld.attrs.clone(),
+                    exits: ld.exits,
                     test: ld.test,
                 });
                 self.occs_by_def.push(Vec::new());
@@ -422,6 +445,7 @@ impl FactIndex {
                     qualifier: lo.qualifier.clone(),
                     receiver_hint: lo.receiver_hint.clone(),
                     key_arg: lo.key_arg,
+                    is_method_call: lo.is_method_call,
                     construct_fields: lo.construct_fields.clone(),
                     file: rel_path.clone(),
                     line: lo.line,
