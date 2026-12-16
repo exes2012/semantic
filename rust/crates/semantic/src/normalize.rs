@@ -1,12 +1,24 @@
 //! Centralized incoming MCP tool argument normalization.
 //!
 //! Guards against common LLM serialization quirks observed in production telemetry:
-//! 1. `arguments` sent as a JSON-encoded string (`"{\"oldText\":...}"`) instead of an object.
-//! 2. `arguments` sent as `null` or `[null]` (when schema lacked nested `properties`).
-//! 3. Flat edit fields (`oldText`, `newText`, `code`, `edits`, etc.) passed at top level.
+//! 1. `arguments` / `arguments.edits` / `edits[i]` sent as JSON-encoded strings.
+//! 2. `arguments` sent as `null` or `[null]` (dropped client payload detection + flat promotion).
+//! 3. Flat edit fields (`oldText`, `newText`, `code`, `edits`, etc.) passed at top level,
+//!    and `arguments.target` / `path` / `file` hoisting for `refactor(operation="edit")`.
 //! 4. Single-colon file+symbol syntax (`path/foo.rs:my_fn`) instead of double-colon (`path/foo.rs::my_fn`).
 
+mod edit_shapes;
+mod rename_hint;
+
+pub use edit_shapes::{
+    capabilities_backends_json, is_refactor_edit_params, rejected_edit_args_for_backend,
+    supported_edit_args_for_backend, validate_edit_args_for_backend,
+};
+pub use rename_hint::{detect_manual_rename_hint, detect_rename_pair_from_edits};
+
 use serde_json::{Map, Value};
+
+use crate::types::AgentResult;
 
 const REFACTOR_ARG_KEYS: &[&str] = &[
     "code",
@@ -16,6 +28,7 @@ const REFACTOR_ARG_KEYS: &[&str] = &[
     "new_text",
     "content",
     "position",
+    "action",
     "create",
     "overwrite",
     "namespace",
@@ -35,6 +48,7 @@ const REFACTOR_ARG_KEYS: &[&str] = &[
     "declaration",
     "occurrence",
     "lineHint",
+    "line_hint",
     "items",
     "ranges",
     "visibility",
@@ -47,66 +61,91 @@ const KNOWN_CODE_EXTENSIONS: &[&str] = &[".rs", ".cs", ".ts", ".tsx", ".js", ".j
 
 /// Normalizes top-level tool arguments in-place before routing/dedup.
 pub fn normalize_tool_arguments(tool_name: &str, params: &mut Value) {
+    if let Err(err) = normalize_inner(tool_name, params, false) {
+        eprintln!("[semantic] normalize warning: {}", err.summary);
+    }
+}
+
+/// Normalizes tool arguments and rejects dropped payloads or malformed JSON-string payloads
+/// before hub routing.
+pub fn normalize_and_validate_tool_arguments(
+    tool_name: &str,
+    params: &mut Value,
+) -> Result<(), Box<AgentResult>> {
+    normalize_inner(tool_name, params, true)
+}
+
+fn normalize_inner(
+    tool_name: &str,
+    params: &mut Value,
+    strict: bool,
+) -> Result<(), Box<AgentResult>> {
     let Some(map) = params.as_object_mut() else {
-        return;
+        return Ok(());
     };
     let tool = tool_name.to_ascii_lowercase();
 
-    // 1. Unwrap stringified JSON `arguments` or sanitize null / `[null]`.
-    if let Some(raw_args) = map.get("arguments").cloned() {
-        match raw_args {
-            Value::String(ref s) => {
-                let trimmed = s.trim();
-                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-                    if parsed.is_object() {
-                        map.insert("arguments".to_string(), parsed);
-                    } else if parsed.is_array() && tool == "refactor" {
-                        let non_null: Vec<Value> = parsed
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .filter(|v| v.is_object())
-                            .cloned()
-                            .collect();
-                        if !non_null.is_empty() {
-                            let mut obj = Map::new();
-                            obj.insert("edits".to_string(), Value::Array(non_null));
-                            map.insert("arguments".to_string(), Value::Object(obj));
-                        } else {
-                            map.remove("arguments");
-                        }
-                    }
-                }
-            }
-            Value::Null => {
-                map.remove("arguments");
-            }
-            Value::Array(arr) => {
-                let objs: Vec<Value> = arr.into_iter().filter(|v| v.is_object()).collect();
-                if objs.is_empty() {
-                    map.remove("arguments");
-                } else if tool == "refactor" {
-                    let mut obj = Map::new();
-                    obj.insert("edits".to_string(), Value::Array(objs));
-                    map.insert("arguments".to_string(), Value::Object(obj));
-                } else if objs.len() == 1 {
-                    map.insert("arguments".to_string(), objs.into_iter().next().unwrap());
-                } else {
-                    map.remove("arguments");
-                }
-            }
-            _ => {}
+    // 1. Unwrap stringified JSON `arguments`, `edits`, and `edits[i]`.
+    if let Err(msg) = edit_shapes::unwrap_json_strings(&tool, map, strict) {
+        return Err(Box::new(AgentResult::error(msg)));
+    }
+
+    // 2. Detect client-dropped payloads before removing null / [null] placeholders.
+    let dropped_res = edit_shapes::detect_dropped_payload(&tool, map);
+    if strict {
+        if let Some(err_res) = dropped_res {
+            return Err(Box::new(err_res));
         }
     }
 
-    // 2. For `refactor`, promote flat top-level edit keys into `arguments` when absent there.
+    // 3. Sanitize null / array `arguments` when NOT a dropped payload (e.g. flat fields exist).
+    if dropped_res.is_none() {
+        if let Some(raw_args) = map.get("arguments").cloned() {
+            match raw_args {
+                Value::Null => {
+                    map.remove("arguments");
+                }
+                Value::Array(mut arr) => {
+                    if tool == "refactor" {
+                        if let Err(msg) = edit_shapes::unwrap_edit_items(&mut arr, strict) {
+                            return Err(Box::new(AgentResult::error(msg)));
+                        }
+                    }
+                    let objs: Vec<Value> = arr.into_iter().filter(|v| v.is_object()).collect();
+                    if objs.is_empty() {
+                        map.remove("arguments");
+                    } else if tool == "refactor" {
+                        let mut obj = Map::new();
+                        obj.insert("edits".to_string(), Value::Array(objs));
+                        map.insert("arguments".to_string(), Value::Object(obj));
+                    } else if objs.len() == 1 {
+                        map.insert("arguments".to_string(), objs.into_iter().next().unwrap());
+                    } else {
+                        map.remove("arguments");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 4. For `refactor`, promote flat top-level edit keys into `arguments` when absent/null there,
+    //    then hoist `arguments.target|path|file`, top-level `edits`, and `edits[i].path|file`.
     if tool == "refactor" {
         let mut to_promote: Vec<(String, Value)> = Vec::new();
         for &key in REFACTOR_ARG_KEYS {
+            if key == "edits" {
+                continue;
+            }
             if let Some(val) = map.get(key) {
-                if !val.is_null() {
-                    to_promote.push((key.to_string(), val.clone()));
+                if val.is_null() {
+                    continue;
                 }
+                // Top-level `format: "json"|"compact"|"text"` is MCP output format, not formatter bool.
+                if key == "format" && !is_bool_or_bool_str(val) {
+                    continue;
+                }
+                to_promote.push((key.to_string(), val.clone()));
             }
         }
         if !to_promote.is_empty() {
@@ -115,13 +154,16 @@ pub fn normalize_tool_arguments(tool_name: &str, params: &mut Value) {
                 .or_insert_with(|| Value::Object(Map::new()));
             if let Some(args_obj) = args_val.as_object_mut() {
                 for (k, v) in to_promote {
-                    args_obj.entry(k).or_insert(v);
+                    if args_obj.get(&k).is_none_or(Value::is_null) {
+                        args_obj.insert(k, v);
+                    }
                 }
             }
         }
+        edit_shapes::hoist_refactor_edit_shapes(map);
     }
 
-    // 3. Normalize single-colon `path/file.rs:symbol_ident` -> `path/file.rs::symbol_ident`
+    // 5. Normalize single-colon `path/file.rs:symbol_ident` -> `path/file.rs::symbol_ident`
     //    on `read` and `refactor` targets (never touching numeric line ranges or Windows drives).
     if matches!(tool.as_str(), "read" | "refactor") {
         if let Some(Value::String(t)) = map.get("target") {
@@ -148,7 +190,31 @@ pub fn normalize_tool_arguments(tool_name: &str, params: &mut Value) {
                 }
             }
         }
+        if tool == "refactor" {
+            if let Some(Value::Object(args_obj)) = map.get_mut("arguments") {
+                if let Some(Value::Array(arr)) = args_obj.get_mut("edits") {
+                    for item in arr.iter_mut() {
+                        if let Some(obj) = item.as_object_mut() {
+                            if let Some(Value::String(s)) = obj.get("target") {
+                                if let Some(fixed) = normalize_single_colon_file_symbol(s) {
+                                    obj.insert("target".to_string(), Value::String(fixed));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+
+    Ok(())
+}
+
+fn is_bool_or_bool_str(val: &Value) -> bool {
+    val.is_boolean()
+        || val.as_str().is_some_and(|s| {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "false")
+        })
 }
 
 /// Converts `path/file.rs:resolve_track` -> `path/file.rs::resolve_track` when the suffix after
@@ -248,5 +314,230 @@ mod tests {
             normalize_single_colon_file_symbol("src/lib.rs::resolve_track"),
             None
         );
+    }
+
+    #[test]
+    fn hoists_arguments_target_path_file_for_refactor_edit_only() {
+        let mut p = json!({
+            "operation": "edit",
+            "arguments": {
+                "target": "crates/rdaw-ai/tests/ai_suite/main.rs",
+                "oldText": "mod stage3_ai;",
+                "newText": "mod stage3_ai;\nmod studio_acceptance;"
+            },
+            "mode": "apply"
+        });
+        normalize_and_validate_tool_arguments("refactor", &mut p).unwrap();
+        assert_eq!(p["target"], "crates/rdaw-ai/tests/ai_suite/main.rs");
+        assert!(p["arguments"].get("target").is_none());
+
+        let mut p_path = json!({
+            "operation": "edit",
+            "arguments": { "path": "src/a.rs", "oldText": "a", "newText": "b" }
+        });
+        normalize_and_validate_tool_arguments("refactor", &mut p_path).unwrap();
+        assert_eq!(p_path["target"], "src/a.rs");
+
+        let mut p_file = json!({
+            "operation": "edit",
+            "arguments": { "file": "src/b.rs", "oldText": "a", "newText": "b" }
+        });
+        normalize_and_validate_tool_arguments("refactor", &mut p_file).unwrap();
+        assert_eq!(p_file["target"], "src/b.rs");
+
+        // Does not overwrite existing top-level target.
+        let mut p_keep = json!({
+            "operation": "edit",
+            "target": "src/top.rs",
+            "arguments": { "target": "src/inner.rs", "oldText": "a", "newText": "b" }
+        });
+        normalize_and_validate_tool_arguments("refactor", &mut p_keep).unwrap();
+        assert_eq!(p_keep["target"], "src/top.rs");
+
+        // Does not hoist for non-edit refactor operations.
+        let mut p_rename = json!({
+            "operation": "rename",
+            "arguments": { "target": "should_not_hoist", "newName": "b" }
+        });
+        normalize_and_validate_tool_arguments("refactor", &mut p_rename).unwrap();
+        assert!(p_rename.get("target").is_none());
+
+        // Hoists per-item path/file -> target inside arguments.edits[i] and top-level edits -> arguments.edits.
+        let mut p_batch = json!({
+            "operation": "edit",
+            "edits": [
+                { "path": "src/one.rs", "oldText": "x", "newText": "y" },
+                { "file": "src/two.rs", "oldText": "x", "newText": "y" }
+            ]
+        });
+        normalize_and_validate_tool_arguments("refactor", &mut p_batch).unwrap();
+        assert!(p_batch.get("edits").is_none());
+        assert_eq!(p_batch["arguments"]["edits"][0]["target"], "src/one.rs");
+        assert_eq!(p_batch["arguments"]["edits"][1]["target"], "src/two.rs");
+    }
+
+    #[test]
+    fn unwraps_json_strings_and_reports_item_parse_failures() {
+        let mut p = json!({
+            "operation": "edit",
+            "arguments": {
+                "edits": "[{\"path\":\"src/lib.rs\",\"oldText\":\"a\",\"newText\":\"b\"}]"
+            }
+        });
+        normalize_and_validate_tool_arguments("refactor", &mut p).unwrap();
+        assert_eq!(p["arguments"]["edits"][0]["target"], "src/lib.rs");
+
+        let mut p_items = json!({
+            "operation": "edit",
+            "arguments": {
+                "edits": [
+                    "{\"file\":\"src/lib.rs\",\"oldText\":\"a\",\"newText\":\"b\"}"
+                ]
+            }
+        });
+        normalize_and_validate_tool_arguments("refactor", &mut p_items).unwrap();
+        assert_eq!(p_items["arguments"]["edits"][0]["target"], "src/lib.rs");
+
+        let mut p_bad = json!({
+            "operation": "edit",
+            "arguments": {
+                "edits": ["{not valid json"]
+            }
+        });
+        let err = normalize_and_validate_tool_arguments("refactor", &mut p_bad).unwrap_err();
+        assert!(err.summary.contains("arguments.edits[0] must be an object"), "{}", err.summary);
+        assert!(err.summary.contains("string"), "{}", err.summary);
+    }
+
+    #[test]
+    fn detects_dropped_client_payloads_for_refactor_and_read() {
+        let mut ref_drop = json!({
+            "operation": "edit",
+            "arguments": [null],
+            "target": null,
+            "edits": null
+        });
+        let err = normalize_and_validate_tool_arguments("refactor", &mut ref_drop).unwrap_err();
+        assert!(err.summary.contains("arguments=[null]"), "{}", err.summary);
+        assert!(err.summary.contains("target=null"), "{}", err.summary);
+        assert_eq!(err.data.as_ref().unwrap()["clientPayloadDropped"], true);
+
+        let mut read_drop = json!({ "targets": [null] });
+        let r_err = normalize_and_validate_tool_arguments("read", &mut read_drop).unwrap_err();
+        assert!(r_err.summary.contains("targets=[null]"), "{}", r_err.summary);
+        assert_eq!(r_err.data.as_ref().unwrap()["clientPayloadDropped"], true);
+    }
+
+    #[test]
+    fn rename_hint_pure_detector_handles_positive_and_negative_cases() {
+        // Positive: 2 edits renaming old_fn -> new_fn.
+        assert_eq!(
+            detect_rename_pair_from_edits(&[
+                ("let x = old_fn(a);", "let x = new_fn(a);"),
+                ("pub fn old_fn(v: i32) -> i32 {", "pub fn new_fn(v: i32) -> i32 {"),
+            ]),
+            Some(("old_fn".to_string(), "new_fn".to_string()))
+        );
+
+        // Positive: 1 edit with >= 2 occurrences of the same identifier substitution.
+        assert_eq!(
+            detect_rename_pair_from_edits(&[(
+                "let a = compute_gain(1) + compute_gain(2);",
+                "let a = calc_gain(1) + calc_gain(2);"
+            )]),
+            Some(("compute_gain".to_string(), "calc_gain".to_string()))
+        );
+
+        // Negative: single one-off substitution.
+        assert_eq!(
+            detect_rename_pair_from_edits(&[("let x = old_fn(a);", "let x = new_fn(a);")]),
+            None
+        );
+
+        // Negative: mixed logic / literal edit.
+        assert_eq!(
+            detect_rename_pair_from_edits(&[
+                ("let x = old_fn(1);", "let x = new_fn(1);"),
+                ("let y = old_fn(2);", "let y = new_fn(3);"),
+            ]),
+            None
+        );
+
+        // Negative: statement added.
+        assert_eq!(
+            detect_rename_pair_from_edits(&[
+                ("old_fn();", "new_fn();"),
+                ("old_fn();", "new_fn(); extra();"),
+            ]),
+            None
+        );
+
+        // Negative: string literal change.
+        assert_eq!(
+            detect_rename_pair_from_edits(&[
+                ("let a = \"old_fn\";", "let a = \"new_fn\";"),
+                ("let b = \"old_fn\";", "let b = \"new_fn\";"),
+            ]),
+            None
+        );
+    }
+
+    #[test]
+    fn backend_edit_validation_allows_verify_and_only_rejects_selector_args() {
+        // C# allows verify/verifyTimeoutSec/format/workspace/mode/path/file without error or hint.
+        let cs_ok = json!({
+            "operation": "edit",
+            "target": "Program.cs",
+            "arguments": {
+                "oldText": "=> 42;",
+                "newText": "=> 99;",
+                "verify": false,
+                "verifyTimeoutSec": 22,
+                "format": false,
+                "autoImport": false,
+                "workspace": ".",
+                "mode": "apply",
+                "path": "Program.cs",
+                "file": "Program.cs"
+            }
+        });
+        assert_eq!(validate_edit_args_for_backend("csharp", &cs_ok), Ok(None));
+
+        // C# rejects occurrence / lineHint / line_hint.
+        for bad_key in ["occurrence", "lineHint", "line_hint"] {
+            let mut cs_bad = json!({
+                "operation": "edit",
+                "target": "Program.cs",
+                "arguments": { "oldText": "=> 42;", "newText": "=> 99;" }
+            });
+            cs_bad["arguments"][bad_key] = json!(2);
+            let err = validate_edit_args_for_backend("csharp", &cs_bad).unwrap_err();
+            assert!(
+                err.starts_with(&format!("UNSUPPORTED_ARGUMENT: csharp edit does not support {bad_key}")),
+                "{err}"
+            );
+        }
+
+        // Known-unsupported non-selector arg (e.g. registerMod on TS/C#) -> Ok(Some(Ignored hint)).
+        let ts_reg = json!({
+            "operation": "edit",
+            "target": "src/a.ts",
+            "arguments": { "oldText": "a", "newText": "b", "registerMod": true }
+        });
+        let hint = validate_edit_args_for_backend("typescript", &ts_reg)
+            .unwrap()
+            .expect("expected Ignored hint for registerMod on typescript");
+        assert!(hint.contains("Ignored") && hint.contains("registerMod"), "{hint}");
+
+        // Unknown typo key on Rust -> Ok(Some(Ignored hint)).
+        let rust_unknown = json!({
+            "operation": "edit",
+            "target": "src/lib.rs",
+            "arguments": { "oldText": "a", "newText": "b", "customTypoFlag": 1 }
+        });
+        let r_hint = validate_edit_args_for_backend("rust", &rust_unknown)
+            .unwrap()
+            .expect("expected Ignored hint for unknown key on rust");
+        assert!(r_hint.contains("Ignored") && r_hint.contains("customTypoFlag"), "{r_hint}");
     }
 }

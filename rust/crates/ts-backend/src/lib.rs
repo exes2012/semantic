@@ -11,6 +11,7 @@ pub mod build;
 pub mod lsp;
 pub mod reads;
 pub mod refactor;
+pub(crate) mod refactor_edit_match;
 pub mod syntax;
 
 pub use backend::TsWorkspaceBackend;

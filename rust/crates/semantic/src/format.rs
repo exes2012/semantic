@@ -250,8 +250,10 @@ fn render_search(data: &Value, out: &mut String) {
 }
 
 fn render_read(data: &Value, out: &mut String) {
-    // 0. Session working-set dedup receipt (summary already explains everything cleanly).
-    if data.get("dedup").and_then(Value::as_bool) == Some(true) {
+    // 0. Session working-set dedup receipt or dropped-payload error (summary already explains everything cleanly).
+    if data.get("dedup").and_then(Value::as_bool) == Some(true)
+        || data.get("clientPayloadDropped").and_then(Value::as_bool) == Some(true)
+    {
         return;
     }
 

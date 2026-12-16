@@ -38,6 +38,7 @@ impl WorkspaceContext {
         let op = str_param(&params, "operation")
             .unwrap_or("")
             .to_ascii_lowercase();
+        let rename_hint = crate::normalize::detect_manual_rename_hint(&params);
         let target = str_param(&params, "target")
             .or_else(|| first_batch_edit_target(&params))
             .map(ToOwned::to_owned);
@@ -55,6 +56,12 @@ impl WorkspaceContext {
         let mut res = self
             .forward_with_bare_symbol_fallback("refactor", params, target.as_deref())
             .await;
+
+        if let Some(hint) = rename_hint {
+            if !res.is_error() && !res.status.eq_ignore_ascii_case("unchanged") {
+                append_result_hint(&mut res, hint);
+            }
+        }
 
         // After applying/committing a rename, run a ~5ms ripgrep residual scan for the old identifier
         // so agents immediately know whether comments/strings/uncompiled files still mention it.
@@ -477,6 +484,24 @@ impl WorkspaceContext {
         if tool == "read" && !unit.kind.is_rust() {
             degrade_read_line_col_params(&self.units, &mut params);
         }
+        let mut ignored_args_hint: Option<String> = None;
+        if tool == "refactor" && crate::normalize::is_refactor_edit_params(&params) {
+            let backend_name = if unit.kind.is_rust() {
+                Some("rust")
+            } else if unit.kind.is_frontend() {
+                Some("typescript")
+            } else if unit.kind.is_dotnet() {
+                Some("csharp")
+            } else {
+                None
+            };
+            if let Some(backend) = backend_name {
+                match crate::normalize::validate_edit_args_for_backend(backend, &params) {
+                    Ok(hint) => ignored_args_hint = hint,
+                    Err(msg) => return AgentResult::error(msg),
+                }
+            }
+        }
 
         let key = unit.alias.to_ascii_lowercase();
         let mut res = if let Some(rust_backend) = self.rust_backends.get(&key) {
@@ -492,6 +517,12 @@ impl WorkspaceContext {
                 unit.kind.as_str()
             ))
         };
+
+        if let Some(hint) = ignored_args_hint {
+            if !res.is_error() {
+                append_result_hint(&mut res, hint);
+            }
+        }
 
         if self.semantic_unit_count() > 1 && !res.is_error() {
             if let Some(ref mut data) = res.data {
@@ -673,6 +704,20 @@ impl WorkspaceContext {
     }
 }
 
+
+fn append_result_hint(res: &mut AgentResult, hint: String) {
+    let data = res.data.get_or_insert_with(|| json!({}));
+    if let Value::Object(ref mut map) = data {
+        let entry = map
+            .entry("hints".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Value::Array(ref mut arr) = entry {
+            if !arr.iter().any(|v| v.as_str() == Some(hint.as_str())) {
+                arr.push(Value::String(hint));
+            }
+        }
+    }
+}
 
 fn degrade_read_line_col_params(units: &[WorkspaceUnit], params: &mut Value) {
     if let Some(map) = params.as_object_mut() {

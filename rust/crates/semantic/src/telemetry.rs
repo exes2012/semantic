@@ -187,8 +187,42 @@ fn extract_target_hint(params: &Value) -> Option<String> {
     None
 }
 
+fn collect_anomaly_reasons(
+    res: &AgentResult,
+    is_error: bool,
+    output_chars: usize,
+    duration_ms: u64,
+) -> Vec<&'static str> {
+    let mut reasons: Vec<&'static str> = Vec::new();
+    if is_error {
+        reasons.push("error");
+    }
+    if res
+        .data
+        .as_ref()
+        .and_then(|d| d.get("clientPayloadDropped"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        reasons.push("client_payload_dropped");
+    }
+    if res.degraded {
+        reasons.push("degraded");
+    }
+    if duration_ms >= SLOW_CALL_THRESHOLD_MS {
+        reasons.push("slow");
+    }
+    if output_chars >= crate::client_budget::current_budget().near_spill {
+        reasons.push("near_spill");
+    }
+    if is_result_truncated(res) {
+        reasons.push("truncated");
+    }
+    reasons
+}
+
 /// Zero-I/O-on-happy-path passive anomaly logger called once per MCP `tools/call`.
-/// Records ONLY errors, degraded fallbacks, slow calls (>=5s), near-spills (>=9.5 KB), or truncations.
+/// Records ONLY errors, dropped payloads, degraded fallbacks, slow calls (>=5s), near-spills (>=9.5 KB), or truncations.
 /// Never stores raw source code blobs or secret payloads.
 pub fn record_call_anomaly(
     tool: &str,
@@ -208,22 +242,7 @@ pub fn record_call_anomaly(
         return;
     }
 
-    let mut reasons: Vec<&'static str> = Vec::new();
-    if is_error {
-        reasons.push("error");
-    }
-    if res.degraded {
-        reasons.push("degraded");
-    }
-    if duration_ms >= SLOW_CALL_THRESHOLD_MS {
-        reasons.push("slow");
-    }
-    if output_chars >= crate::client_budget::current_budget().near_spill {
-        reasons.push("near_spill");
-    }
-    if is_result_truncated(res) {
-        reasons.push("truncated");
-    }
+    let reasons = collect_anomaly_reasons(res, is_error, output_chars, duration_ms);
     if reasons.is_empty() {
         return;
     }
@@ -290,22 +309,7 @@ fn record_call_anomaly_in_dir(
     if tool_lower == "workspace" && matches!(op.as_str(), "feedback" | "telemetry") {
         return;
     }
-    let mut reasons: Vec<&'static str> = Vec::new();
-    if is_error {
-        reasons.push("error");
-    }
-    if res.degraded {
-        reasons.push("degraded");
-    }
-    if duration_ms >= SLOW_CALL_THRESHOLD_MS {
-        reasons.push("slow");
-    }
-    if output_chars >= crate::client_budget::current_budget().near_spill {
-        reasons.push("near_spill");
-    }
-    if is_result_truncated(res) {
-        reasons.push("truncated");
-    }
+    let reasons = collect_anomaly_reasons(res, is_error, output_chars, duration_ms);
     if reasons.is_empty() {
         return;
     }
@@ -728,5 +732,28 @@ mod tests {
             compact.contains("transcriptAudit:") && compact.contains("sessions=12") && compact.contains("shellBypass=6"),
             "expected transcriptAudit block in compact telemetry:\n{compact}"
         );
+    }
+
+    #[test]
+    fn dropped_client_payload_records_client_payload_dropped_reason() {
+        let dir = tempdir().unwrap();
+        let ws = PathBuf::from(r"C:\repo\demo-app");
+        let mut err = AgentResult::error("The call reached the server with empty arguments (arguments=[null], target=null).");
+        err.data = Some(json!({ "clientPayloadDropped": true }));
+        record_call_anomaly_in_dir(
+            dir.path(),
+            "refactor",
+            &json!({ "operation": "edit", "arguments": [null], "target": null }),
+            &ws,
+            &err,
+            true,
+            180,
+            12,
+        );
+
+        let report = handle_telemetry_report_in_dir(dir.path(), &json!({ "action": "telemetry" }));
+        let data = report.data.as_ref().unwrap();
+        assert_eq!(data["byReason"]["client_payload_dropped"], 1);
+        assert_eq!(data["byReason"]["error"], 1);
     }
 }

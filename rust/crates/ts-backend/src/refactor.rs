@@ -16,6 +16,7 @@ use crate::backend::{
     get_arg_str, get_bool, get_str, PendingTsTransaction, TsWorkspaceBackend, UndoTsTransaction,
 };
 use crate::lsp::TsLspClient;
+use crate::refactor_edit_match::{apply_patch_enhanced, parse_ts_edit_specs};
 use crate::syntax::{
     find_html_member_references, is_ts_or_js_file, is_tsx_or_jsx_file, parse_ts_declarations,
     resolve_angular_companion,
@@ -27,16 +28,6 @@ struct WorkingTsFile {
     original: String,
     current: String,
     is_new: bool,
-}
-
-struct TsEditSpec {
-    target: String,
-    position: String,
-    code: String,
-    old_text: Option<String>,
-    new_text: Option<String>,
-    create: bool,
-    overwrite: bool,
 }
 
 impl TsWorkspaceBackend {
@@ -197,7 +188,25 @@ impl TsWorkspaceBackend {
             let wf = working.get_mut(&key).unwrap();
             let updated = if let Some(ref old_text) = spec.old_text {
                 let new_text = spec.new_text.as_deref().unwrap_or("");
-                match apply_patch_indent_tolerant(&wf.current, old_text, new_text) {
+                let span_lines = if let Some((s, e)) = line_range {
+                    Some((s, e))
+                } else if let Some(ref sname) = sym_name {
+                    let decls = parse_ts_declarations(&wf.current, is_tsx_or_jsx_file(&wf.full_path));
+                    decls
+                        .into_iter()
+                        .find(|d| d.name == *sname)
+                        .map(|d| (d.start_line, d.end_line))
+                } else {
+                    None
+                };
+                match apply_patch_enhanced(
+                    &wf.current,
+                    span_lines,
+                    old_text,
+                    new_text,
+                    spec.occurrence,
+                    spec.line_hint,
+                ) {
                     Ok(u) => u,
                     Err(e) => return AgentResult::error(format!("{label}: {e}")),
                 }
@@ -1057,173 +1066,6 @@ impl TsWorkspaceBackend {
         }
         Err(format!("Edit target not found: '{trimmed}'."))
     }
-}
-
-fn parse_ts_edit_specs(
-    op: &str,
-    default_target: &str,
-    params: &Value,
-) -> Result<Vec<TsEditSpec>, String> {
-    let args = params.get("arguments").filter(|v| v.is_object());
-    let edits_arr = params
-        .get("edits")
-        .or_else(|| args.and_then(|a| a.get("edits")))
-        .and_then(Value::as_array);
-    if let Some(arr) = edits_arr {
-        if arr.is_empty() {
-            let has_single_payload = get_arg_str(params, "oldText").is_some()
-                || get_arg_str(params, "old_text").is_some()
-                || get_arg_str(params, "code").is_some()
-                || get_arg_str(params, "newText").is_some()
-                || get_arg_str(params, "new_text").is_some()
-                || get_arg_str(params, "content").is_some();
-            if !has_single_payload {
-                return Err("arguments.edits must not be empty.".to_string());
-            }
-        } else {
-            let mut specs = Vec::with_capacity(arr.len());
-            for (i, item) in arr.iter().enumerate() {
-                let tgt = item
-                    .get("target")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(default_target);
-                if tgt.is_empty() {
-                    return Err(format!("Edit [{}] requires target.", i + 1));
-                }
-                specs.push(parse_single_spec(op, tgt, item)?);
-            }
-            return Ok(specs);
-        }
-    }
-    if default_target.is_empty() {
-        return Err("refactor(edit) requires target or arguments.edits.".to_string());
-    }
-    let container = args.unwrap_or(params);
-    Ok(vec![parse_single_spec(op, default_target, container)?])
-}
-
-fn parse_single_spec(op: &str, target: &str, obj: &Value) -> Result<TsEditSpec, String> {
-    let create = obj
-        .get("create")
-        .and_then(Value::as_bool)
-        .unwrap_or(op == "create_file");
-    let overwrite = obj
-        .get("overwrite")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let position = obj
-        .get("position")
-        .and_then(Value::as_str)
-        .unwrap_or(if op == "add_member" {
-            "add_member"
-        } else {
-            "replace"
-        })
-        .trim()
-        .to_ascii_lowercase();
-    let old_text = obj
-        .get("oldText")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    let new_text = obj
-        .get("newText")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    let code = obj
-        .get("code")
-        .or_else(|| obj.get("newText"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    Ok(TsEditSpec {
-        target: target.to_string(),
-        position,
-        code,
-        old_text,
-        new_text,
-        create,
-        overwrite,
-    })
-}
-
-fn apply_patch_indent_tolerant(full: &str, old_text: &str, new_text: &str) -> Result<String, String> {
-    if old_text.is_empty() {
-        return Err("oldText must not be empty.".to_string());
-    }
-    let matches: Vec<usize> = full.match_indices(old_text).map(|(i, _)| i).collect();
-    if matches.len() == 1 {
-        let idx = matches[0];
-        let mut out = String::with_capacity(full.len() + new_text.len());
-        out.push_str(&full[..idx]);
-        out.push_str(new_text);
-        out.push_str(&full[idx + old_text.len()..]);
-        return Ok(out);
-    }
-    if matches.len() > 1 {
-        return Err(format!(
-            "oldText matched {} locations; provide more surrounding lines.",
-            matches.len()
-        ));
-    }
-
-    // Indent-tolerant fallback: match trimmed non-empty line sequence uniquely.
-    let eol = if full.contains("\r\n") { "\r\n" } else { "\n" };
-    let file_lines: Vec<&str> = full.split('\n').map(|l| l.trim_end_matches('\r')).collect();
-    let pat_lines: Vec<&str> = old_text
-        .split('\n')
-        .map(|l| l.trim_end_matches('\r'))
-        .collect();
-    let pat_len = pat_lines.len();
-    if pat_len == 0 || pat_len > file_lines.len() {
-        return Err("oldText was not found in target file.".to_string());
-    }
-    let mut hit_starts = Vec::new();
-    for start in 0..=file_lines.len() - pat_len {
-        let ok = (0..pat_len).all(|k| file_lines[start + k].trim() == pat_lines[k].trim());
-        if ok {
-            hit_starts.push(start);
-        }
-    }
-    if hit_starts.is_empty() {
-        return Err("oldText was not found in target file.".to_string());
-    }
-    if hit_starts.len() > 1 {
-        return Err(format!(
-            "oldText matched {} locations (ignoring indent); provide more context.",
-            hit_starts.len()
-        ));
-    }
-    let start = hit_starts[0];
-    let target_indent: String = file_lines[start]
-        .chars()
-        .take_while(|c| *c == ' ' || *c == '\t')
-        .collect();
-    let old_base_indent = pat_lines
-        .iter()
-        .find(|l| !l.trim().is_empty())
-        .map(|l| l.chars().take_while(|c| *c == ' ' || *c == '\t').count())
-        .unwrap_or(0);
-    let rep_lines: Vec<String> = new_text
-        .split('\n')
-        .map(|l| {
-            let clean = l.trim_end_matches('\r');
-            if clean.trim().is_empty() {
-                String::new()
-            } else {
-                let lead = clean.chars().take_while(|c| *c == ' ' || *c == '\t').count();
-                let rel_strip = lead.min(old_base_indent);
-                format!("{target_indent}{}", &clean[rel_strip..])
-            }
-        })
-        .collect();
-
-    let mut result_lines: Vec<String> = Vec::with_capacity(file_lines.len() + rep_lines.len());
-    result_lines.extend(file_lines[..start].iter().map(|s| s.to_string()));
-    result_lines.extend(rep_lines);
-    result_lines.extend(file_lines[start + pat_len..].iter().map(|s| s.to_string()));
-    Ok(result_lines.join(eol))
 }
 
 fn replace_line_range(full: &str, start_1: usize, end_1: usize, code: &str) -> String {

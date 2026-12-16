@@ -661,6 +661,7 @@ impl WorkspaceContext {
                 "cleanup": ["auto_import", "format", "code-actions", "safe"],
                 "verify": ["syntax", "semantic", "analyzers", "cargo", "ngc", "tsc"],
                 "build": ["check", "typecheck", "build", "rebuild", "restore", "lint", "test", "clippy", "build_test", "clippy_test", "check_test", "fmt", "fmt_check"],
+                "backends": crate::normalize::capabilities_backends_json(),
             }),
         )
     }

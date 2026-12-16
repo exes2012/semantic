@@ -644,12 +644,18 @@ impl Hub {
         params: Value,
         session_cache: Option<&SessionWorkingSet>,
     ) -> AgentResult {
-        let params = if params.is_object() {
+        let mut params = if params.is_object() {
             params
         } else {
             Value::Object(Map::new())
         };
         let tool_lower = tool.to_ascii_lowercase();
+
+        if let Err(err_res) =
+            crate::normalize::normalize_and_validate_tool_arguments(&tool_lower, &mut params)
+        {
+            return *err_res;
+        }
 
         if tool_lower == "workspace" {
             return self.handle_workspace(params).await;
