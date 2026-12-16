@@ -453,6 +453,21 @@ async fn handle_pipe_connection(
                 }),
             )
         }
+        "warmup" => {
+            skip_bg_attach = true;
+            state.backend.start_warmup();
+            AgentResult::ok(
+                format!(
+                    "Rust daemon warmup started (rust-analyzer={}).",
+                    state.backend.status_detail()
+                ),
+                json!({
+                    "ok": true,
+                    "started": state.backend.is_lsp_started(),
+                    "warm": state.backend.is_warm(),
+                }),
+            )
+        }
         "lease" => {
             skip_bg_attach = true;
             match parse_hub_pid(&req.params) {
@@ -576,6 +591,7 @@ pub struct RustDaemonClient {
     spawned_pid: std::sync::Mutex<Option<u32>>,
     req_seq: Arc<AtomicU64>,
     warm_hint: AtomicBool,
+    warmup_sent: AtomicBool,
     has_active_bg_build: AtomicBool,
     leased: Arc<AtomicBool>,
     lease_unsupported: Arc<AtomicBool>,
@@ -597,6 +613,7 @@ impl RustDaemonClient {
             spawned_pid: std::sync::Mutex::new(None),
             req_seq: Arc::new(AtomicU64::new(1)),
             warm_hint: AtomicBool::new(false),
+            warmup_sent: AtomicBool::new(false),
             has_active_bg_build: AtomicBool::new(false),
             leased: Arc::new(AtomicBool::new(false)),
             lease_unsupported: Arc::new(AtomicBool::new(false)),
@@ -605,12 +622,17 @@ impl RustDaemonClient {
         }
     }
 
+    pub fn is_warmup_sent(&self) -> bool {
+        self.warmup_sent.load(Ordering::Acquire)
+    }
+
     pub fn has_spawned_or_connected(&self) -> bool {
         self.spawned_pid
             .lock()
             .map(|g| g.is_some())
             .unwrap_or(false)
             || self.leased.load(Ordering::Acquire)
+            || self.warmup_sent.load(Ordering::Acquire)
     }
 
     async fn send_lease_best_effort(&self) {
@@ -697,9 +719,13 @@ impl RustDaemonClient {
         };
         let mut guard = self.last_daemon_pid.lock().unwrap_or_else(|e| e.into_inner());
         if *guard != Some(pid) {
+            let had_prev = guard.is_some();
             *guard = Some(pid);
             self.leased.store(false, Ordering::Release);
             self.lease_unsupported.store(false, Ordering::Release);
+            if had_prev {
+                self.warmup_sent.store(false, Ordering::Release);
+            }
         }
     }
 
@@ -782,20 +808,54 @@ impl RustDaemonClient {
         }
     }
 
-    /// Idempotently spawns the detached `--rust-daemon` process in the background (non-blocking).
+    /// Idempotently spawns the detached `--rust-daemon` process if needed and triggers
+    /// `rust-analyzer` warmup via a one-shot `"warmup"` RPC (non-blocking).
     pub async fn start_warmup_background(&self) {
-        let _guard = self.launch_lock.lock().await;
-        if self.probe_pipe_exists() || self.is_own_spawned_pid_alive() {
+        if self.warmup_sent.swap(true, Ordering::AcqRel) {
             return;
         }
-        match self.spawn_daemon_detached() {
-            Ok(child) => {
-                *self.spawned_pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(child.pid());
+        if let Err(e) = self.ensure_ready().await {
+            self.warmup_sent.store(false, Ordering::Release);
+            eprintln!(
+                "[semantic] rust daemon prewarm skipped for '{}': {e}",
+                self.entry_point.display()
+            );
+            return;
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            self.send_rpc_once("warmup", json!({})),
+        )
+        .await
+        {
+            Ok(Ok(res)) if !res.is_error() => {}
+            Ok(Ok(res)) if is_unknown_method_error(&res.summary) => {
+                // Backward compatibility with an older daemon binary lacking `"warmup"`.
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    self.send_rpc_once("workspace", json!({ "action": "status" })),
+                )
+                .await;
             }
-            Err(e) => {
+            Ok(Ok(res)) => {
+                self.warmup_sent.store(false, Ordering::Release);
                 eprintln!(
-                    "[semantic] rust daemon prewarm skipped for '{}': {e}",
-                    self.entry_point.display()
+                    "[semantic] rust daemon warmup RPC failed on '{}': {}",
+                    self.pipe_path, res.summary
+                );
+            }
+            Ok(Err(e)) => {
+                self.warmup_sent.store(false, Ordering::Release);
+                eprintln!(
+                    "[semantic] rust daemon warmup RPC error on '{}': {e}",
+                    self.pipe_path
+                );
+            }
+            Err(_) => {
+                self.warmup_sent.store(false, Ordering::Release);
+                eprintln!(
+                    "[semantic] rust daemon warmup RPC timed out on '{}'",
+                    self.pipe_path
                 );
             }
         }
@@ -819,7 +879,22 @@ impl RustDaemonClient {
                 }
             }
         }
+        let is_non_semantic_search = method.eq_ignore_ascii_case("search")
+            && params
+                .get("kind")
+                .or_else(|| params.get("arguments").and_then(|a| a.get("kind")))
+                .and_then(Value::as_str)
+                .is_some_and(|k| {
+                    matches!(
+                        k.trim().to_ascii_lowercase().as_str(),
+                        "text" | "regex" | "file" | "files"
+                    )
+                });
+        let warms_ra = !method.eq_ignore_ascii_case("shutdown") && !is_non_semantic_search;
         if let Ok(res) = self.send_rpc_once(method, params.clone()).await {
+            if warms_ra {
+                self.warmup_sent.store(true, Ordering::Release);
+            }
             if !res.degraded && !res.is_error() {
                 self.warm_hint.store(true, Ordering::Relaxed);
             }
@@ -894,6 +969,7 @@ impl RustDaemonClient {
     /// Sends graceful `"shutdown"` to the shared Rust daemon (called only on explicit close/shutdown).
     pub async fn shutdown_remote(&self) {
         self.leased.store(false, Ordering::Release);
+        self.warmup_sent.store(false, Ordering::Release);
         if !self.probe_pipe_exists() {
             return;
         }
@@ -1413,6 +1489,61 @@ mod tests {
         );
 
         let _ = client.send_rpc_once("shutdown", json!({})).await;
+        let _ = tokio::time::timeout(Duration::from_secs(4), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn start_warmup_background_sends_warmup_rpc_once_and_starts_daemon_lsp() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"daemon_warmup_fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn ping() -> i32 { 1 }\n").unwrap();
+
+        let backend = Arc::new(RustWorkspaceBackend::new(root.join("Cargo.toml")));
+        assert!(!backend.is_lsp_started());
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pipe = format!(r"\\.\pipe\semantic-daemon-warmup-{}-{nonce}", std::process::id());
+        let srv_pipe = pipe.clone();
+        let srv_backend = Arc::clone(&backend);
+        let server_task = tokio::spawn(async move {
+            serve_rust_daemon_on_pipe_with_options(
+                &srv_pipe,
+                srv_backend,
+                Some(Duration::from_secs(60)),
+                Duration::from_secs(5),
+                Duration::from_millis(50),
+            )
+            .await
+        });
+
+        let client = RustDaemonClient::with_pipe_path(root.join("Cargo.toml"), pipe);
+        for _ in 0..40 {
+            if client.send_rpc_once("health", json!({})).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert!(!backend.is_lsp_started(), "health RPC must NOT trigger RA warmup");
+        client.start_warmup_background().await;
+        assert!(client.is_warmup_sent());
+        assert!(
+            backend.is_lsp_started(),
+            "start_warmup_background must send 'warmup' RPC and trigger daemon RA startup"
+        );
+        // Second call is an idempotent atomic no-op.
+        client.start_warmup_background().await;
+
+        client.shutdown_remote().await;
         let _ = tokio::time::timeout(Duration::from_secs(4), server_task).await;
     }
 }

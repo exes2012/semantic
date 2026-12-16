@@ -96,6 +96,13 @@ impl WorkspaceContext {
             }
             res
         };
+        if let Some(ref path) = resolved_path {
+            let route_target = fallback_info
+                .as_ref()
+                .map(|fb| fb.resolved_rel.as_str())
+                .unwrap_or(raw_target);
+            self.maybe_warmup_rust_for_path(path, route_target);
+        }
 
         if let Some((start, end)) = explicit_range {
             let path = match resolved_path {
@@ -416,6 +423,13 @@ impl WorkspaceContext {
             }
             res
         };
+        if let Some(ref path) = resolved_path {
+            let route_target = fallback_info
+                .as_ref()
+                .map(|fb| fb.resolved_rel.as_str())
+                .unwrap_or(raw_target.as_str());
+            self.maybe_warmup_rust_for_path(path, route_target);
+        }
 
         if let Some((start, end)) = explicit_range {
             let Some(path) = resolved_path else {

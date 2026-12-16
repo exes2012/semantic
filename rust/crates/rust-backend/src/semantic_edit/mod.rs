@@ -1,9 +1,15 @@
+mod crate_def_index;
 mod lsp_budget;
 mod patch;
 mod patch_diag;
 mod post_edit;
+mod rust_scope_bindings;
+mod rust_scope_walk;
 mod spec;
 mod stage;
+mod syntax_auto_import;
+#[cfg(test)]
+mod syntax_auto_import_tests;
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +36,7 @@ use self::spec::{
     parse_bool_arg, parse_semantic_edit_specs, parse_verify_mode, VerifyMode, WorkingFile,
 };
 use self::stage::PendingModRegistration;
+use self::syntax_auto_import::AutoImportBatchState;
 
 impl RustWorkspaceBackend {
     /// Surgical symbol/range semantic editing for Rust (`refactor(operation="edit"|"apply_patch"|"add_member"|"create_file")`),
@@ -261,6 +268,14 @@ impl RustWorkspaceBackend {
 
         // Preview mode strictly never touches disk (AGENTS.md Preview Isolation).
         if !matches!(mode, "apply" | "commit") {
+            if auto_import && self.current_lsp().is_none_or(|c| !c.is_warm()) {
+                self.preview_syntax_auto_imports(
+                    &working,
+                    &changed_keys,
+                    &mut checks_skipped,
+                    &mut hints,
+                );
+            }
             let diffs = self.build_compact_diffs(&orig_pairs, &prepared);
             let seq = self.inner.tx_counter.fetch_add(1, Ordering::Relaxed);
             let tx_id = format!("tx:{seq:04}");
@@ -319,10 +334,7 @@ impl RustWorkspaceBackend {
         }
 
         let lsp_budget = LspEditBudget::start(resolve_edit_lsp_budget());
-        let mut added_imports: Vec<String> = Vec::new();
-        let mut ambiguous_imports: Vec<String> = Vec::new();
-        let mut seen_added = HashSet::new();
-        let mut seen_ambig = HashSet::new();
+        let mut import_state = AutoImportBatchState::default();
         let push_skipped = |reason: String, list: &mut Vec<String>| {
             if !list.iter().any(|s| s == &reason) {
                 list.push(reason);
@@ -347,42 +359,55 @@ impl RustWorkspaceBackend {
                             lsp_budget,
                         )
                         .await;
-                    if let Some(reason) = outcome.skipped_reason {
-                        push_skipped(reason, &mut checks_skipped);
-                    }
-                    if outcome.text != current_text {
-                        match self
-                            .write_files_atomically(
-                                &[(full_path.clone(), outcome.text.clone())],
-                                &[(full_path.clone(), current_text.clone())],
+                    if outcome.skipped_reason.as_deref() == Some("auto-import skipped (LSP unavailable)")
+                        && outcome.added.is_empty()
+                    {
+                        let stats = self
+                            .apply_syntax_auto_import_in_file(
+                                &full_path,
+                                &orig_snapshot,
+                                &current_text,
                                 Some(c),
                             )
-                            .await
-                        {
-                            Ok(()) => {
-                                current_text = outcome.text;
-                                for a in outcome.added {
-                                    if seen_added.insert(a.clone()) {
-                                        added_imports.push(a);
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                eprintln!(
-                                    "[rust-backend] auto-import write failed for '{}': {err}",
-                                    full_path.display()
-                                );
-                                if let Some(diags) = outcome.fresh_diags {
-                                    reusable_lsp_diags.insert(k.clone(), diags);
-                                }
-                            }
+                            .await;
+                        current_text = stats.text.clone();
+                        if !stats.added.is_empty() {
+                            reusable_lsp_diags.remove(k);
                         }
-                    } else if let Some(diags) = outcome.fresh_diags {
-                        reusable_lsp_diags.insert(k.clone(), diags);
-                    }
-                    for amb in outcome.ambiguous {
-                        if seen_ambig.insert(amb.clone()) {
-                            ambiguous_imports.push(amb);
+                        import_state.record_syntax(&stats, &mut hints);
+                    } else {
+                        if let Some(reason) = outcome.skipped_reason {
+                            push_skipped(reason, &mut checks_skipped);
+                        }
+                        if outcome.text != current_text {
+                            match self
+                                .write_files_atomically(
+                                    &[(full_path.clone(), outcome.text.clone())],
+                                    &[(full_path.clone(), current_text.clone())],
+                                    Some(c),
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    current_text = outcome.text;
+                                    import_state.record_ra(outcome.added, outcome.ambiguous);
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "[rust-backend] auto-import write failed for '{}': {err}",
+                                        full_path.display()
+                                    );
+                                    if let Some(diags) = outcome.fresh_diags {
+                                        reusable_lsp_diags.insert(k.clone(), diags);
+                                    }
+                                    import_state.record_ra(Vec::new(), outcome.ambiguous);
+                                }
+                            }
+                        } else {
+                            if let Some(diags) = outcome.fresh_diags {
+                                reusable_lsp_diags.insert(k.clone(), diags);
+                            }
+                            import_state.record_ra(Vec::new(), outcome.ambiguous);
                         }
                     }
                 }
@@ -425,10 +450,30 @@ impl RustWorkspaceBackend {
                 }
             }
         } else if auto_import {
-            push_skipped(
-                "auto-import skipped (LSP warming)".to_string(),
-                &mut checks_skipped,
-            );
+            for k in &changed_keys {
+                let (full_path, orig_snapshot, current_text) = {
+                    let wf = &working[k];
+                    (wf.full_path.clone(), wf.original.clone(), wf.current.clone())
+                };
+                let stats = self
+                    .apply_syntax_auto_import_in_file(&full_path, &orig_snapshot, &current_text, None)
+                    .await;
+                if let Some(wf) = working.get_mut(k) {
+                    wf.current = stats.text.clone();
+                }
+                import_state.record_syntax(&stats, &mut hints);
+            }
+            if import_state.syntax_added_imports.is_empty()
+                && !import_state.unresolved_external.is_empty()
+            {
+                push_skipped(
+                    format!(
+                        "auto-import (syntax index, RA warming): external symbol(s) not indexed ({})",
+                        import_state.unresolved_external.join(", ")
+                    ),
+                    &mut checks_skipped,
+                );
+            }
         }
 
         let undo_id = self.store_undo_with_created(label.clone(), undo_originals, created_files);
@@ -579,11 +624,7 @@ impl RustWorkspaceBackend {
             VerifyMode::LspOnly => "lsp-only",
             VerifyMode::Full => "cargo",
         };
-        let import_note = if added_imports.is_empty() {
-            String::new()
-        } else {
-            format!(" Auto-imported: {}.", added_imports.join(", "))
-        };
+        let import_note = import_state.format_import_note();
         let other_note = if other_file_errors > 0 {
             format!(" (+{other_file_errors} error(s) in other files of the crate)")
         } else {
@@ -652,11 +693,11 @@ impl RustWorkspaceBackend {
         if other_file_errors > 0 {
             data["otherFileErrors"] = json!(other_file_errors);
         }
-        if !added_imports.is_empty() {
-            data["addedImports"] = json!(added_imports);
+        if !import_state.added_imports.is_empty() {
+            data["addedImports"] = json!(import_state.added_imports);
         }
-        if !ambiguous_imports.is_empty() {
-            data["ambiguousImports"] = json!(ambiguous_imports);
+        if !import_state.ambiguous_imports.is_empty() {
+            data["ambiguousImports"] = json!(import_state.ambiguous_imports);
         }
         if !diag_items.is_empty() {
             data["diagnostics"] = json!(diag_items.into_iter().take(25).collect::<Vec<_>>());

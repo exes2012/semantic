@@ -217,7 +217,7 @@ pub(super) fn format_use_group(prefix: &str, mod_path: &str, names: &[&str]) -> 
 }
 
 /// Inserts `use_lines` cleanly after the last top-level `use` statement (or after inner `//!` docs).
-pub(super) fn insert_use_lines(source: &str, use_lines: &[String], line_ending: &str) -> String {
+pub(crate) fn insert_use_lines(source: &str, use_lines: &[String], line_ending: &str) -> String {
     if use_lines.is_empty() {
         return source.to_string();
     }

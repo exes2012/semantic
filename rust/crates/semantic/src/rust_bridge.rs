@@ -44,6 +44,9 @@ impl RustBackendHandle {
         match self {
             Self::InProcess(b) => b.start_warmup(),
             Self::Daemon(d) => {
+                if d.is_warmup_sent() {
+                    return;
+                }
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     let client = Arc::clone(d);
                     handle.spawn(async move {

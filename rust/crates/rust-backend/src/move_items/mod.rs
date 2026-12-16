@@ -9,7 +9,7 @@
 //! - `tx.rs`        — preview transaction & atomic apply/undo commit
 
 mod conflicts;
-mod insert;
+pub(crate) mod insert;
 pub(crate) mod plan;
 pub(crate) mod refs;
 mod tx;

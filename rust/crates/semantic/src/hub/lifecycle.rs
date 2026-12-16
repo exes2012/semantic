@@ -624,6 +624,36 @@ fn rebase_dir_or_glob(old_root: &Path, new_root: &Path, raw: &str) -> Option<Str
     }
 }
 
+impl WorkspaceContext {
+    pub(super) fn start_rust_unit_warmup(&self, unit: &crate::types::WorkspaceUnit) {
+        if !unit.kind.is_rust() {
+            return;
+        }
+        let key = unit.alias.to_ascii_lowercase();
+        if let Some(rb) = self.rust_backends.get(&key) {
+            rb.start_warmup();
+        }
+    }
+
+    pub(super) fn maybe_warmup_rust_for_path(&self, path: &Path, route_target: &str) {
+        if !path.is_file()
+            || !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+        {
+            return;
+        }
+        if let crate::routing::RouteDecision::Unit(unit) = crate::routing::route_unit(
+            &self.units,
+            &self.anchor.root,
+            Some(route_target),
+            self.active_alias().as_deref(),
+        ) {
+            self.start_rust_unit_warmup(unit);
+        }
+    }
+}
+
 pub(super) fn tag_rebound_root(res: &mut AgentResult, root: &Path) {
     let root_str = root.to_string_lossy().to_string();
     match res.data {

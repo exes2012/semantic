@@ -2,6 +2,7 @@ use std::fs;
 use std::time::Duration;
 
 use semantic::hub::Hub;
+use semantic::types::AgentResultExt;
 use serde_json::json;
 
 #[tokio::test]
@@ -50,13 +51,13 @@ pub fn callee_beta(v: i32) -> i32 {
         "read(view=connect) must NOT spawn rust-analyzer"
     );
 
-    let outline = hub
-        .dispatch("read", json!({ "target": "src/lib.rs", "view": "outline" }))
+    let cargo_toml_read = hub
+        .dispatch("read", json!({ "target": "Cargo.toml", "view": "content" }))
         .await;
-    assert_eq!(outline.status, "ok");
+    assert_eq!(cargo_toml_read.status, "ok");
     assert!(
         !hub.any_rust_lsp_started(),
-        "cold read(view=outline) must NOT spawn rust-analyzer"
+        "reading non-.rs Cargo.toml must NOT spawn rust-analyzer"
     );
 
     let text = hub
@@ -77,15 +78,142 @@ pub fn callee_beta(v: i32) -> i32 {
         "workspace(action=status) must NOT spawn rust-analyzer"
     );
 
-    // Routing a request directly to the Rust backend triggers lazy RA warmup.
-    let sym_search = hub
-        .dispatch("search", json!({ "query": "caller_alpha", "kind": "symbol" }))
+    // Hub fast-path read(view=range) on a .rs file triggers non-blocking RA warmup.
+    let range_read = hub
+        .dispatch(
+            "read",
+            json!({ "target": "src/lib.rs", "view": "range", "startLine": 1, "endLine": 5 }),
+        )
         .await;
-    assert_eq!(sym_search.status, "ok");
+    assert_eq!(range_read.status, "ok");
     assert!(
         hub.any_rust_lsp_started(),
-        "first request routed to Rust backend must trigger rust-analyzer warmup"
+        "read(view=range) on a .rs file must trigger rust-analyzer warmup"
     );
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn hub_rs_fast_reads_trigger_warmup_while_investigation_and_artifacts_do_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"warmup_fast_fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub fn alpha(x: i32) -> i32 { beta(x) }\npub fn beta(v: i32) -> i32 { v + 1 }\n",
+    )
+    .unwrap();
+
+    for (view, extra) in [
+        ("range", json!({ "startLine": 1, "endLine": 2 })),
+        ("content", json!({})),
+        ("outline", json!({})),
+    ] {
+        let hub = Hub::discover(Some(root), None).expect("discover");
+        let questions = hub
+            .dispatch(
+                "read",
+                json!({ "questions": [{ "id": "q1", "view": "shape", "target": "alpha" }] }),
+            )
+            .await;
+        assert!(!questions.is_error(), "questions failed: {}", questions.summary);
+        assert!(
+            !hub.any_rust_lsp_started(),
+            "read(questions=...) must NOT trigger RA warmup"
+        );
+
+        let missing_art = hub
+            .dispatch("read", json!({ "target": "artifact://build/nonexistent" }))
+            .await;
+        assert!(missing_art.is_error());
+        assert!(
+            !hub.any_rust_lsp_started(),
+            "read(artifact://...) must NOT trigger RA warmup"
+        );
+
+        let mut req = json!({ "target": "src/lib.rs", "view": view });
+        if let (Some(dst), Some(src)) = (req.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        let res = hub.dispatch("read", req).await;
+        assert_eq!(res.status, "ok", "read(view={view}) failed: {}", res.summary);
+        assert!(
+            hub.any_rust_lsp_started(),
+            "read(view={view}) on a .rs file must trigger RA warmup"
+        );
+        hub.shutdown().await;
+    }
+
+    // Symbol search also triggers RA warmup, whereas text/regex/file searches and shape/compare/timeline do not.
+    let hub2 = Hub::discover(Some(root), None).expect("discover hub2");
+    for (tool, params) in [
+        ("read", json!({ "target": "alpha", "view": "shape" })),
+        ("read", json!({ "target": "alpha", "view": "timeline" })),
+        ("read", json!({ "targets": ["alpha", "beta"], "view": "compare" })),
+        ("search", json!({ "query": "beta", "kind": "regex" })),
+        ("search", json!({ "query": "lib.rs", "kind": "file" })),
+    ] {
+        let r = hub2.dispatch(tool, params).await;
+        assert!(!r.is_error(), "{tool} failed: {}", r.summary);
+        assert!(!hub2.any_rust_lsp_started(), "{tool} must NOT start RA warmup");
+    }
+    let sym = hub2
+        .dispatch("search", json!({ "query": "alpha", "kind": "symbol" }))
+        .await;
+    assert!(!sym.is_error(), "symbol search failed: {}", sym.summary);
+    assert!(hub2.any_rust_lsp_started(), "symbol search must trigger RA warmup");
+    hub2.shutdown().await;
+}
+
+#[tokio::test]
+async fn hub_edit_uses_syntax_auto_import_and_triggers_warmup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"hub_syntax_ai_fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/models.rs"), "pub struct Widget { pub id: i32 }\n").unwrap();
+    let lib_rs = root.join("src/lib.rs");
+    fs::write(&lib_rs, "pub mod models;\n\npub fn make() -> i32 {\n    1\n}\n").unwrap();
+
+    let hub = Hub::discover(Some(root), None).expect("discover");
+    assert!(!hub.any_rust_lsp_started());
+
+    let res = hub
+        .dispatch(
+            "refactor",
+            json!({
+                "operation": "edit",
+                "target": "src/lib.rs",
+                "mode": "apply",
+                "arguments": {
+                    "oldText": "pub fn make() -> i32 {\n    1\n}",
+                    "newText": "pub fn make() -> Widget {\n    Widget { id: 1 }\n}"
+                }
+            }),
+        )
+        .await;
+    assert!(!res.is_error(), "hub refactor edit failed: {}", res.summary);
+    assert!(hub.any_rust_lsp_started(), "edit on .rs file must trigger RA warmup");
+    assert!(
+        res.summary
+            .contains("auto-import (syntax index, RA warming): added use crate::models::Widget"),
+        "expected syntax auto-import summary, got: {}",
+        res.summary
+    );
+    let updated = fs::read_to_string(&lib_rs).unwrap();
+    assert!(updated.contains("use crate::models::Widget;"), "updated:\n{updated}");
 
     hub.shutdown().await;
 }
@@ -101,7 +229,6 @@ mod windows_pipe_tests {
     use rust_backend::RustWorkspaceBackend;
     use semantic::dotnet_client::{pipe_path_for, DotnetDaemonClient};
     use semantic::rust_daemon::{serve_rust_daemon_on_pipe_with_options, RustDaemonClient};
-    use semantic::types::AgentResultExt;
     use serde_json::Value;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::windows::named_pipe::ServerOptions;

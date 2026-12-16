@@ -233,7 +233,15 @@ impl RustWorkspaceBackend {
         let is_reload = lower == "workspace"
             && get_str(&params, "action")
                 .is_some_and(|a| a.trim().eq_ignore_ascii_case("reload"));
+        let is_non_semantic_search = lower == "search"
+            && get_str(&params, "kind").is_some_and(|k| {
+                matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "text" | "regex" | "file" | "files"
+                )
+            });
         if !is_reload
+            && !is_non_semantic_search
             && matches!(
                 lower.as_str(),
                 "workspace"

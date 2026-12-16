@@ -279,6 +279,50 @@ fn render_unified_hunks(old_lines: &[&str], new_lines: &[&str], ops: &[DiffOp]) 
     out
 }
 
+/// Returns 1-based line numbers of inserted or modified lines in `after` relative to `before`.
+pub(crate) fn collect_inserted_line_numbers(before: &str, after: &str) -> Vec<usize> {
+    let old_lines: Vec<&str> = before.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+    if old_lines == new_lines {
+        return Vec::new();
+    }
+    if old_lines.is_empty() {
+        return (1..=new_lines.len()).collect();
+    }
+
+    let mut prefix = 0usize;
+    let min_len = old_lines.len().min(new_lines.len());
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < (old_lines.len() - prefix)
+        && suffix < (new_lines.len() - prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    if new_mid.is_empty() {
+        return Vec::new();
+    }
+    if old_mid.is_empty() {
+        return (prefix + 1..=new_lines.len() - suffix).collect();
+    }
+    if let Some(ops) = myers_diff(old_mid, new_mid, prefix) {
+        return ops
+            .into_iter()
+            .filter_map(|op| match op {
+                DiffOp::Insert(ni) => Some(ni + 1),
+                _ => None,
+            })
+            .collect();
+    }
+    (prefix + 1..=new_lines.len() - suffix).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
