@@ -68,11 +68,19 @@ impl RustBackendHandle {
         }
     }
 
-    /// Releases local in-process resources (kills embedded `rust-analyzer`), while leaving
-    /// a shared detached `--rust-daemon` warm for subsequent sessions/subagents.
+    pub fn is_lsp_started(&self) -> bool {
+        match self {
+            Self::InProcess(b) => b.is_lsp_started(),
+            Self::Daemon(d) => d.has_spawned_or_connected(),
+        }
+    }
+
+    /// Releases local in-process resources (kills embedded `rust-analyzer`), and releases this
+    /// hub's lease on any connected shared `--rust-daemon`.
     pub async fn shutdown_local(&self) {
-        if let Self::InProcess(b) = self {
-            b.shutdown().await;
+        match self {
+            Self::InProcess(b) => b.shutdown().await,
+            Self::Daemon(d) => d.release_lease_best_effort().await,
         }
     }
 

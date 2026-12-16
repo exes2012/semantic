@@ -91,8 +91,22 @@ pub async fn run_bounded_command(
 
     // Bind to a dedicated Windows Job Object so killing or dropping terminates descendants too.
     let job = WindowsJobObject::new();
-    if let Some(ref j) = job {
-        let _ = j.attach_child(&child);
+    match job.as_ref() {
+        Some(j) => {
+            if !j.attach_child(&child) {
+                eprintln!(
+                    "[rust-backend] warning: failed to attach bounded command (pid={:?}) to Windows Job Object",
+                    child.id()
+                );
+            }
+        }
+        None if cfg!(windows) => {
+            eprintln!(
+                "[rust-backend] warning: Windows Job Object unavailable for bounded command (pid={:?})",
+                child.id()
+            );
+        }
+        None => {}
     }
 
     let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));

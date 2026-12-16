@@ -147,7 +147,7 @@ impl RustLspClient {
     /// and completes the LSP `initialize` + `initialized` handshake.
     pub async fn start(workspace_root: PathBuf) -> Result<Self, LspError> {
         let root = normalize_path(&workspace_root);
-        let binary = resolve_rust_analyzer_binary();
+        let binary = resolve_rust_analyzer_binary_for(Some(&root)).await;
 
         let mut cmd = Command::new(&binary);
         cmd.current_dir(&root)
@@ -162,9 +162,25 @@ impl RustLspClient {
             .spawn()
             .map_err(|e| LspError::Io(format!("Failed to start '{binary}': {e}")))?;
 
+        // Minimize attach race on Windows: assign to Job Object immediately after spawn
+        // (and rely on direct binary resolution above so there is no rustup proxy grandchild).
         let job = WindowsJobObject::new();
-        if let Some(ref j) = job {
-            j.attach_child(&child);
+        match job.as_ref() {
+            Some(j) => {
+                if !j.attach_child(&child) {
+                    eprintln!(
+                        "[rust-backend] warning: failed to attach rust-analyzer (pid={:?}) to Windows Job Object",
+                        child.id()
+                    );
+                }
+            }
+            None if cfg!(windows) => {
+                eprintln!(
+                    "[rust-backend] warning: Windows Job Object unavailable for rust-analyzer (pid={:?})",
+                    child.id()
+                );
+            }
+            None => {}
         }
 
         let stdin = child
@@ -906,18 +922,87 @@ fn mark_closed(shared: &Arc<LspShared>) {
     shared.warm_notify.notify_waiters();
 }
 
-fn resolve_rust_analyzer_binary() -> String {
+static RUSTUP_RUST_ANALYZER_CACHE: tokio::sync::OnceCell<Option<PathBuf>> =
+    tokio::sync::OnceCell::const_new();
+
+fn default_rust_analyzer_fallback() -> String {
+    if cfg!(windows) {
+        "rust-analyzer.exe".to_string()
+    } else {
+        "rust-analyzer".to_string()
+    }
+}
+
+async fn probe_rustup_rust_analyzer(cwd: Option<&Path>) -> Option<PathBuf> {
+    let rustup_bin = if cfg!(windows) { "rustup.exe" } else { "rustup" };
+    let mut cmd = Command::new(rustup_bin);
+    if let Some(dir) = cwd.filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    }
+    cmd.args(["which", "rust-analyzer"]);
+    let fallback = default_rust_analyzer_fallback();
+    match crate::process_exec::run_bounded_command(
+        cmd,
+        Duration::from_secs(5),
+        crate::process_exec::resolve_pipe_grace(),
+    )
+    .await
+    {
+        Ok(out) if !out.timed_out && out.exit_code == 0 => {
+            let candidate = out.stdout.lines().next().unwrap_or("").trim();
+            if !candidate.is_empty() && Path::new(candidate).is_file() {
+                return Some(PathBuf::from(candidate));
+            }
+            eprintln!(
+                "[rust-backend] 'rustup which rust-analyzer' returned invalid path '{candidate}'; falling back to '{fallback}'"
+            );
+            None
+        }
+        Ok(out) if out.timed_out => {
+            eprintln!(
+                "[rust-backend] 'rustup which rust-analyzer' timed out after 5s; falling back to '{fallback}'"
+            );
+            None
+        }
+        Ok(out) => {
+            let detail = out.stderr.trim();
+            eprintln!(
+                "[rust-backend] 'rustup which rust-analyzer' failed (exit {}): {}; falling back to '{fallback}'",
+                out.exit_code,
+                if detail.is_empty() { "no stderr" } else { detail }
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!(
+                "[rust-backend] failed to execute 'rustup which rust-analyzer': {e}; falling back to '{fallback}'"
+            );
+            None
+        }
+    }
+}
+
+/// Resolves the direct `rust-analyzer` binary path (honoring `MCP_RUST_ANALYZER_BIN`, otherwise
+/// running `rustup which rust-analyzer` once with a timeout and caching it so Windows Job Object
+/// termination reaches the real language server rather than a `rustup` proxy).
+pub async fn resolve_rust_analyzer_binary() -> String {
+    resolve_rust_analyzer_binary_for(None).await
+}
+
+async fn resolve_rust_analyzer_binary_for(cwd: Option<&Path>) -> String {
     if let Ok(env_bin) = std::env::var("MCP_RUST_ANALYZER_BIN") {
         let trimmed = env_bin.trim();
         if !trimmed.is_empty() && Path::new(trimmed).is_file() {
             return trimmed.to_string();
         }
     }
-    if cfg!(windows) {
-        "rust-analyzer.exe".to_string()
-    } else {
-        "rust-analyzer".to_string()
+    let cached = RUSTUP_RUST_ANALYZER_CACHE
+        .get_or_init(|| async move { probe_rustup_rust_analyzer(cwd).await })
+        .await;
+    if let Some(path) = cached {
+        return path.to_string_lossy().into_owned();
     }
+    default_rust_analyzer_fallback()
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {

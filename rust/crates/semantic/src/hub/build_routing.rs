@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -13,9 +12,6 @@ use crate::routing::{route_unit, split_known_alias, RouteDecision};
 use crate::types::WorkspaceUnit;
 
 use super::WorkspaceContext;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Result of inferring the owning unit for a `build` request.
 pub(super) struct InferredBuildUnit<'a> {
@@ -325,22 +321,29 @@ pub(super) async fn infer_build_unit_from_git_status<'a>(
 ) -> Option<InferredBuildUnit<'a>> {
     let mut cmd = Command::new("git");
     cmd.current_dir(anchor_root)
-        .args(["status", "--porcelain", "-uall"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+        .args(["status", "--porcelain", "-uall"]);
 
-    let output = tokio::time::timeout(Duration::from_secs(2), cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
+    let output = match rust_backend::process_exec::run_bounded_command(
+        cmd,
+        Duration::from_secs(2),
+        Duration::from_millis(150),
+    )
+    .await
+    {
+        Ok(out) if !out.timed_out && out.exit_code == 0 => out,
+        Ok(out) => {
+            if out.timed_out {
+                eprintln!("[semantic] git status (build routing) timed out after 2s");
+            }
+            return None;
+        }
+        Err(e) => {
+            eprintln!("[semantic] git status (build routing) failed: {e}");
+            return None;
+        }
+    };
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let paths = parse_git_porcelain_paths(&stdout);
+    let paths = parse_git_porcelain_paths(&output.stdout);
     select_unique_unit_from_paths(anchor_root, units, &paths, action)
 }
 

@@ -35,6 +35,8 @@ semantic provides compiler-exact navigation, refactoring, and fast verification 
 /// Runs the newline-delimited JSON-RPC 2.0 MCP server over stdin/stdout.
 /// Strictly keeps stdout for MCP frames; diagnostics go exclusively to stderr.
 pub async fn serve_stdio(hub: Arc<Hub>) -> i32 {
+    // Prewarm only the shared single-instance C# daemon; rust-analyzer starts lazily on the first
+    // request routed to the Rust backend (see WorkspaceContext::start_prewarm).
     hub.start_prewarm();
 
     let idle_secs = std::env::var("SEMANTIC_IDLE_EVICT_SECS")

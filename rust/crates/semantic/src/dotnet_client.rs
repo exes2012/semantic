@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
+use crate::daemon_lease::is_unknown_method_error;
 use crate::types::{canonical_windows_key, AgentResult, AgentResultExt};
 
 /// Computes the canonical 16-char lowercase hex hash for a solution/project path,
@@ -68,7 +69,7 @@ struct RpcError {
 struct RpcResponse {
     #[allow(dead_code)]
     id: Option<String>,
-    result: Option<AgentResult>,
+    result: Option<Value>,
     error: Option<RpcError>,
 }
 
@@ -91,6 +92,9 @@ pub struct DotnetDaemonClient {
     degraded_hint: AtomicBool,
     has_active_bg_build: AtomicBool,
     auto_restore_info: std::sync::Mutex<Option<Value>>,
+    leased: AtomicBool,
+    lease_unsupported: AtomicBool,
+    lease_unsupported_logged: AtomicBool,
 }
 
 impl DotnetDaemonClient {
@@ -113,6 +117,9 @@ impl DotnetDaemonClient {
             degraded_hint: AtomicBool::new(false),
             has_active_bg_build: AtomicBool::new(false),
             auto_restore_info: std::sync::Mutex::new(None),
+            leased: AtomicBool::new(false),
+            lease_unsupported: AtomicBool::new(false),
+            lease_unsupported_logged: AtomicBool::new(false),
         }
     }
 
@@ -231,6 +238,12 @@ impl DotnetDaemonClient {
                 self.degraded_hint.store(degraded, Ordering::Relaxed);
                 self.capture_daemon_metadata(&res);
                 self.warm_hint.store(ready, Ordering::Relaxed);
+                if ready
+                    && !self.leased.load(Ordering::Acquire)
+                    && !self.lease_unsupported.load(Ordering::Acquire)
+                {
+                    self.send_lease_best_effort().await;
+                }
                 ready
             }
             _ => {
@@ -243,6 +256,8 @@ impl DotnetDaemonClient {
     /// Background pre-warm helper: spawns the daemon detached ONLY if not already running/loading/spawned.
     pub async fn start_warmup_background(&self) {
         let _guard = self.launch_lock.lock().await;
+        self.leased.store(false, Ordering::Release);
+        self.lease_unsupported.store(false, Ordering::Release);
         if self.probe_pipe_exists()
             || self.is_loading_marker_live()
             || self.is_own_spawned_pid_alive()
@@ -263,12 +278,104 @@ impl DotnetDaemonClient {
         }
     }
 
+
+    async fn send_lease_best_effort(&self) {
+        if self.lease_unsupported.load(Ordering::Acquire) {
+            return;
+        }
+        let pid = std::process::id();
+        match tokio::time::timeout(
+            Duration::from_secs(1),
+            self.send_rpc_once("lease", json!({ "hubPid": pid })),
+        )
+        .await
+        {
+            Ok(Ok(res)) if !res.is_error() => {
+                self.leased.store(true, Ordering::Release);
+            }
+            Ok(Ok(res)) if is_unknown_method_error(&res.summary) => {
+                self.lease_unsupported.store(true, Ordering::Release);
+                if !self.lease_unsupported_logged.swap(true, Ordering::AcqRel) {
+                    eprintln!(
+                        "[semantic] [debug] C# daemon '{}' does not support 'lease' ({}); continuing without lease.",
+                        self.pipe_path, res.summary
+                    );
+                }
+            }
+            Ok(Ok(res)) => {
+                eprintln!(
+                    "[semantic] C# daemon lease failed on '{}': {}",
+                    self.pipe_path, res.summary
+                );
+            }
+            Ok(Err(e)) => {
+                eprintln!(
+                    "[semantic] C# daemon lease RPC error on '{}': {e}",
+                    self.pipe_path
+                );
+            }
+            Err(_) => {
+                eprintln!(
+                    "[semantic] C# daemon lease RPC timed out on '{}'",
+                    self.pipe_path
+                );
+            }
+        }
+    }
+
+    /// Best-effort `"release"` RPC when a hub shuts down gracefully.
+    pub async fn release_lease_best_effort(&self) {
+        if !self.leased.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if self.lease_unsupported.load(Ordering::Acquire) || !self.probe_pipe_exists() {
+            return;
+        }
+        let pid = std::process::id();
+        match tokio::time::timeout(
+            Duration::from_millis(500),
+            self.send_rpc_once("release", json!({ "hubPid": pid })),
+        )
+        .await
+        {
+            Ok(Ok(res)) if !res.is_error() => {}
+            Ok(Ok(res)) if is_unknown_method_error(&res.summary) => {}
+            Ok(Ok(res)) => {
+                eprintln!(
+                    "[semantic] C# daemon release failed on '{}': {}",
+                    self.pipe_path, res.summary
+                );
+            }
+            Ok(Err(e)) => {
+                eprintln!(
+                    "[semantic] C# daemon release RPC error on '{}': {e}",
+                    self.pipe_path
+                );
+            }
+            Err(_) => {
+                eprintln!(
+                    "[semantic] C# daemon release RPC timed out on '{}'",
+                    self.pipe_path
+                );
+            }
+        }
+    }
+
     /// Ensures the daemon is running and sends one NDJSON RPC request, returning `AgentResult` directly.
     pub async fn call_tool(&self, method: &str, params: Value) -> AgentResult {
+        if method.eq_ignore_ascii_case("shutdown") {
+            self.leased.store(false, Ordering::Release);
+        }
         // Fast path: if pipe is already listening, call immediately without taking launch_lock.
         if let Ok(res) = self.send_rpc_once(method, params.clone()).await {
             self.warm_hint.store(true, Ordering::Relaxed);
             self.capture_daemon_metadata(&res);
+            if !method.eq_ignore_ascii_case("shutdown")
+                && !self.leased.load(Ordering::Acquire)
+                && !self.lease_unsupported.load(Ordering::Acquire)
+            {
+                self.send_lease_best_effort().await;
+            }
             return res;
         }
 
@@ -297,7 +404,11 @@ impl DotnetDaemonClient {
 
     async fn ensure_ready(&self, allow_auto_restore: bool) -> Result<(), String> {
         let _guard = self.launch_lock.lock().await;
+        self.leased.store(false, Ordering::Release);
+        self.lease_unsupported.store(false, Ordering::Release);
         if self.probe_pipe_exists() && !self.is_loading_marker_live() {
+
+            self.send_lease_best_effort().await;
             return Ok(());
         }
 
@@ -320,11 +431,13 @@ impl DotnetDaemonClient {
 
         loop {
             if self.probe_pipe_exists() && !self.is_loading_marker_live() {
+
                 if let Ok(res) = self.send_rpc_once("health", json!({})).await {
                     if !res.is_error() {
                         self.warm_hint.store(true, Ordering::Relaxed);
                         self.degraded_hint.store(res.degraded, Ordering::Relaxed);
                         self.capture_daemon_metadata(&res);
+                        self.send_lease_best_effort().await;
                         return Ok(());
                     }
                 }
@@ -374,7 +487,7 @@ impl DotnetDaemonClient {
         let Some(pid) = *guard else {
             return false;
         };
-        if is_pid_alive(pid) {
+        if crate::daemon_lease::is_pid_alive(pid) {
             true
         } else {
             *guard = None;
@@ -428,7 +541,7 @@ impl DotnetDaemonClient {
         if let Ok(text) = std::fs::read_to_string(&self.loading_marker) {
             if let Ok(marker) = serde_json::from_str::<LoadingMarker>(&text) {
                 if let Some(pid) = marker.pid {
-                    if is_pid_alive(pid) {
+                    if crate::daemon_lease::is_pid_alive(pid) {
                         return true;
                     }
                     // Dead PID -> clean up stale marker immediately.
@@ -524,8 +637,16 @@ impl DotnetDaemonClient {
         if let Some(err) = rpc.error {
             return Ok(AgentResult::error(err.message));
         }
-        rpc.result
-            .ok_or_else(|| "Daemon response missing both 'result' and 'error'.".to_string())
+        let Some(result_val) = rpc.result else {
+            return Err("Daemon response missing both 'result' and 'error'.".to_string());
+        };
+        if let Ok(agent_res) = serde_json::from_value::<AgentResult>(result_val.clone()) {
+            return Ok(agent_res);
+        }
+        if result_val.get("ok").and_then(Value::as_bool) == Some(true) {
+            return Ok(AgentResult::ok("ok", result_val));
+        }
+        Err("Daemon response has invalid 'result' payload.".to_string())
     }
 
     #[cfg(not(windows))]
@@ -869,27 +990,4 @@ fn classify_launch(path: PathBuf) -> DaemonLaunch {
     } else {
         DaemonLaunch::Exe(path)
     }
-}
-
-#[cfg(windows)]
-pub(crate) fn is_pid_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return false;
-        }
-        let mut exit_code: u32 = 0;
-        let ok = GetExitCodeProcess(handle, &mut exit_code);
-        CloseHandle(handle);
-        ok != 0 && exit_code == STILL_ACTIVE as u32
-    }
-}
-
-#[cfg(not(windows))]
-pub(crate) fn is_pid_alive(_pid: u32) -> bool {
-    false
 }

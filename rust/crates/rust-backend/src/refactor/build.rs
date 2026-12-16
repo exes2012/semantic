@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 
 use crate::backend::{get_arg_str, get_str, get_usize, RustWorkspaceBackend};
-use crate::cargo::{run_cargo, CargoRunOptions};
+use crate::cargo::{run_cargo_tracked, CargoRunOptions};
 use crate::{parse_str_list, AgentResult};
 
 use super::{DEFAULT_VERIFY_LIMIT, MAX_VERIFY_LIMIT};
@@ -118,7 +118,7 @@ impl RustWorkspaceBackend {
             let soft_total =
                 soft_timeout_param.unwrap_or_else(crate::bg_build::resolve_soft_build_timeout);
             let lint_action = if is_check_combo { "check" } else { "clippy" };
-            let lint_res = run_cargo(
+            let lint_res = run_cargo_tracked(
                 &self.inner.workspace_root,
                 CargoRunOptions {
                     action: lint_action,
@@ -155,6 +155,7 @@ impl RustWorkspaceBackend {
                     timeout_secs,
                     soft_timeout_override: Some(soft_total),
                 },
+                Some(&self.inner.bg_builds),
             )
             .await;
             let lint_still_running = lint_res
@@ -179,7 +180,7 @@ impl RustWorkspaceBackend {
             let remaining_soft = soft_total
                 .saturating_sub(combo_started.elapsed())
                 .max(std::time::Duration::from_millis(500));
-            let test_res = run_cargo(
+            let test_res = run_cargo_tracked(
                 &self.inner.workspace_root,
                 CargoRunOptions {
                     action: "test",
@@ -216,6 +217,7 @@ impl RustWorkspaceBackend {
                     timeout_secs,
                     soft_timeout_override: Some(remaining_soft),
                 },
+                Some(&self.inner.bg_builds),
             )
             .await;
             let mut merged_data = test_res.data.unwrap_or_else(|| json!({}));
@@ -237,7 +239,7 @@ impl RustWorkspaceBackend {
             };
         }
 
-        run_cargo(
+        run_cargo_tracked(
             &self.inner.workspace_root,
             CargoRunOptions {
                 action: &action,
@@ -274,6 +276,7 @@ impl RustWorkspaceBackend {
                 timeout_secs,
                 soft_timeout_override: soft_timeout_param,
             },
+            Some(&self.inner.bg_builds),
         )
         .await
     }

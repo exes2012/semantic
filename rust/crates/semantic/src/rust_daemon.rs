@@ -9,7 +9,11 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, Notify};
 
-use crate::dotnet_client::{is_pid_alive, spawn_detached_no_inherit, v2_state_dir, DetachedChild};
+use crate::daemon_lease::{
+    is_pid_alive, is_unknown_method_error, orphan_grace_from_env, DaemonLeaseSet,
+    LEASE_SWEEP_INTERVAL,
+};
+use crate::dotnet_client::{spawn_detached_no_inherit, v2_state_dir, DetachedChild};
 use crate::types::{canonical_windows_key, AgentResult, AgentResultExt};
 use rust_backend::RustWorkspaceBackend;
 
@@ -158,7 +162,6 @@ pub async fn run_rust_daemon(entry_point: &Path) -> i32 {
     write_daemon_registry(&registry_path, &root, &pipe_path);
 
     let backend = Arc::new(RustWorkspaceBackend::new(entry_point.to_path_buf()));
-    backend.start_warmup();
 
     let idle_secs = std::env::var("SEMANTIC_RUST_DAEMON_IDLE_SECS")
         .ok()
@@ -195,6 +198,7 @@ struct DaemonServerState {
     shutting_down: AtomicBool,
     in_flight: AtomicUsize,
     last_activity_secs: AtomicU64,
+    leases: std::sync::Mutex<DaemonLeaseSet>,
 }
 
 struct InFlightCounter(Arc<DaemonServerState>);
@@ -218,13 +222,34 @@ impl Drop for InFlightCounter {
     }
 }
 
-/// Runs the NDJSON Windows Named Pipe server loop on `pipe_path` until `"shutdown"` RPC or idle timeout.
+/// Runs the NDJSON Windows Named Pipe server loop on `pipe_path` until `"shutdown"` RPC,
+/// orphan lease expiration, or idle timeout.
 /// Exported so integration tests can spin up isolated named-pipe daemons directly in-process.
 #[cfg(windows)]
 pub async fn serve_rust_daemon_on_pipe(
     pipe_path: &str,
     backend: Arc<RustWorkspaceBackend>,
     idle_ttl: Option<Duration>,
+) -> Result<(), String> {
+    serve_rust_daemon_on_pipe_with_options(
+        pipe_path,
+        backend,
+        idle_ttl,
+        orphan_grace_from_env(),
+        LEASE_SWEEP_INTERVAL,
+    )
+    .await
+}
+
+/// Runs the NDJSON Windows Named Pipe server loop with explicit orphan grace and sweep intervals.
+/// Exported for deterministic daemon lease integration tests.
+#[cfg(windows)]
+pub async fn serve_rust_daemon_on_pipe_with_options(
+    pipe_path: &str,
+    backend: Arc<RustWorkspaceBackend>,
+    idle_ttl: Option<Duration>,
+    orphan_grace: Duration,
+    sweep_interval: Duration,
 ) -> Result<(), String> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
@@ -239,29 +264,89 @@ pub async fn serve_rust_daemon_on_pipe(
         shutting_down: AtomicBool::new(false),
         in_flight: AtomicUsize::new(0),
         last_activity_secs: AtomicU64::new(unix_now_secs()),
+        leases: std::sync::Mutex::new(DaemonLeaseSet::new()),
     });
 
-    let watchdog = idle_ttl.map(|ttl| {
+    let watchdog = {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
-            let poll = (ttl / 4).clamp(Duration::from_millis(100), Duration::from_secs(30));
-            let ttl_secs = ttl.as_secs().max(1);
+            let mut poll = sweep_interval.max(Duration::from_millis(25));
+            if let Some(ttl) = idle_ttl {
+                poll = poll.min((ttl / 4).clamp(Duration::from_millis(25), Duration::from_secs(10)));
+            }
+            if orphan_grace < poll * 2 {
+                poll = poll.min(
+                    (orphan_grace / 4).clamp(Duration::from_millis(25), Duration::from_secs(10)),
+                );
+            }
             loop {
                 tokio::time::sleep(poll).await;
                 if st.shutting_down.load(Ordering::Acquire) {
                     return;
                 }
-                if st.in_flight.load(Ordering::Acquire) == 0 {
-                    let last = st.last_activity_secs.load(Ordering::Acquire);
-                    if unix_now_secs().saturating_sub(last) >= ttl_secs {
+
+                // Probe OS PID liveness outside the lease mutex.
+                let pids = {
+                    let leases = st.leases.lock().unwrap_or_else(|e| e.into_inner());
+                    leases.pids()
+                };
+                let dead_pids: Vec<u32> =
+                    pids.into_iter().filter(|&p| !is_pid_alive(p)).collect();
+
+                let now = Instant::now();
+                let active_bg = rust_backend::bg_build::active_bg_build_count();
+                let in_flight = st.in_flight.load(Ordering::Acquire);
+                if active_bg > 0 {
+                    st.last_activity_secs
+                        .store(unix_now_secs(), Ordering::Release);
+                }
+
+                let (ever_leased, orphan_ready) = {
+                    let mut leases = st.leases.lock().unwrap_or_else(|e| e.into_inner());
+                    if !dead_pids.is_empty() {
+                        let dropped =
+                            leases.drop_dead_with(now, |pid| !dead_pids.contains(&pid));
+                        if !dropped.is_empty() {
+                            eprintln!(
+                                "[semantic --rust-daemon] dropped dead hub lease PID(s): {:?} (remaining={})",
+                                dropped,
+                                leases.active_count()
+                            );
+                        }
+                    }
+                    (
+                        leases.ever_leased(),
+                        leases.should_shutdown_orphan(now, orphan_grace, active_bg, in_flight),
+                    )
+                };
+
+                if ever_leased {
+                    if orphan_ready {
+                        eprintln!(
+                            "[semantic --rust-daemon] all hub leases empty for >= {}s; shutting down.",
+                            orphan_grace.as_secs()
+                        );
                         st.shutting_down.store(true, Ordering::Release);
                         st.shutdown_notify.notify_waiters();
                         return;
                     }
+                } else if let Some(ttl) = idle_ttl {
+                    let ttl_secs = ttl.as_secs().max(1);
+                    if in_flight == 0 && active_bg == 0 {
+                        let last = st.last_activity_secs.load(Ordering::Acquire);
+                        if unix_now_secs().saturating_sub(last) >= ttl_secs {
+                            eprintln!(
+                                "[semantic --rust-daemon] idle TTL ({ttl_secs}s) expired; shutting down."
+                            );
+                            st.shutting_down.store(true, Ordering::Release);
+                            st.shutdown_notify.notify_waiters();
+                            return;
+                        }
+                    }
                 }
             }
         })
-    });
+    };
 
     loop {
         let notified = state.shutdown_notify.notified();
@@ -295,15 +380,14 @@ pub async fn serve_rust_daemon_on_pipe(
         }
     }
 
-    if let Some(handle) = watchdog {
-        handle.abort();
-    }
+    watchdog.abort();
 
     // Briefly wait for active RPCs to finish writing their responses before closing.
     let drain_deadline = Instant::now() + Duration::from_secs(2);
     while state.in_flight.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    state.backend.shutdown().await;
     Ok(())
 }
 
@@ -345,11 +429,17 @@ async fn handle_pipe_connection(
 
     let method_lower = req.method.trim().to_ascii_lowercase();
     let mut trigger_shutdown = false;
+    let mut skip_bg_attach = false;
 
     let mut result = match method_lower.as_str() {
         "health" => {
             let warm = state.backend.is_warm();
             let detail = state.backend.status_detail();
+            let lease_count = state
+                .leases
+                .lock()
+                .map(|l| l.active_count())
+                .unwrap_or(0);
             AgentResult::ok(
                 format!("Rust daemon ready (rust-analyzer={detail})."),
                 json!({
@@ -358,18 +448,52 @@ async fn handle_pipe_connection(
                     "detail": detail,
                     "pid": std::process::id(),
                     "lspPid": state.backend.lsp_pid(),
+                    "leases": lease_count,
                     "activeBgBuilds": rust_backend::bg_build::active_bg_build_count(),
                 }),
             )
         }
+        "lease" => {
+            skip_bg_attach = true;
+            match parse_hub_pid(&req.params) {
+                Ok(hub_pid) => {
+                    let count = {
+                        let mut leases = state.leases.lock().unwrap_or_else(|e| e.into_inner());
+                        leases.register(hub_pid, Instant::now())
+                    };
+                    AgentResult::ok(
+                        format!("Registered lease for hub PID {hub_pid} (leases={count})."),
+                        json!({ "ok": true, "leases": count }),
+                    )
+                }
+                Err(msg) => AgentResult::error(msg),
+            }
+        }
+        "release" => {
+            skip_bg_attach = true;
+            match parse_hub_pid(&req.params) {
+                Ok(hub_pid) => {
+                    let count = {
+                        let mut leases = state.leases.lock().unwrap_or_else(|e| e.into_inner());
+                        leases.release(hub_pid, Instant::now())
+                    };
+                    AgentResult::ok(
+                        format!("Released lease for hub PID {hub_pid} (leases={count})."),
+                        json!({ "ok": true }),
+                    )
+                }
+                Err(msg) => AgentResult::error(msg),
+            }
+        }
         "shutdown" => {
+            skip_bg_attach = true;
             trigger_shutdown = true;
             AgentResult::ok("Rust daemon shutting down.", json!({ "shuttingDown": true }))
         }
         _ => state.backend.handle_tool(&req.method, req.params).await,
     };
 
-    if !trigger_shutdown {
+    if !skip_bg_attach {
         let completed_bg = rust_backend::bg_build::take_any_completed_bg_builds();
         crate::bg_verify_hook::attach_bg_builds(&mut result, completed_bg);
     }
@@ -385,6 +509,19 @@ async fn handle_pipe_connection(
         state.shutting_down.store(true, Ordering::Release);
         state.shutdown_notify.notify_waiters();
     }
+}
+
+fn parse_hub_pid(params: &Value) -> Result<u32, String> {
+    let raw = params
+        .get("hubPid")
+        .or_else(|| params.get("request").and_then(|r| r.get("hubPid")))
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "lease/release requires numeric 'hubPid'.".to_string())?;
+    let pid = u32::try_from(raw)
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| "lease/release 'hubPid' must be a non-zero u32.".to_string())?;
+    Ok(pid)
 }
 
 #[cfg(windows)]
@@ -430,6 +567,10 @@ pub struct RustDaemonClient {
     req_seq: AtomicU64,
     warm_hint: AtomicBool,
     has_active_bg_build: AtomicBool,
+    leased: AtomicBool,
+    lease_unsupported: AtomicBool,
+    lease_unsupported_logged: AtomicBool,
+    last_daemon_pid: std::sync::Mutex<Option<u32>>,
 }
 
 impl RustDaemonClient {
@@ -447,6 +588,118 @@ impl RustDaemonClient {
             req_seq: AtomicU64::new(1),
             warm_hint: AtomicBool::new(false),
             has_active_bg_build: AtomicBool::new(false),
+            leased: AtomicBool::new(false),
+            lease_unsupported: AtomicBool::new(false),
+            lease_unsupported_logged: AtomicBool::new(false),
+            last_daemon_pid: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn has_spawned_or_connected(&self) -> bool {
+        self.spawned_pid
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+            || self.leased.load(Ordering::Acquire)
+    }
+
+    async fn send_lease_best_effort(&self) {
+        if self.lease_unsupported.load(Ordering::Acquire) {
+            return;
+        }
+        let pid = std::process::id();
+        match tokio::time::timeout(
+            Duration::from_secs(1),
+            self.send_rpc_once("lease", json!({ "hubPid": pid })),
+        )
+        .await
+        {
+            Ok(Ok(res)) if !res.is_error() => {
+                self.leased.store(true, Ordering::Release);
+            }
+            Ok(Ok(res)) if is_unknown_method_error(&res.summary) => {
+                self.lease_unsupported.store(true, Ordering::Release);
+                if !self.lease_unsupported_logged.swap(true, Ordering::AcqRel) {
+                    eprintln!(
+                        "[semantic] [debug] rust daemon '{}' does not support 'lease' ({}); continuing without lease.",
+                        self.pipe_path, res.summary
+                    );
+                }
+            }
+            Ok(Ok(res)) => {
+                eprintln!(
+                    "[semantic] rust daemon lease failed on '{}': {}",
+                    self.pipe_path, res.summary
+                );
+            }
+            Ok(Err(e)) => {
+                eprintln!(
+                    "[semantic] rust daemon lease RPC error on '{}': {e}",
+                    self.pipe_path
+                );
+            }
+            Err(_) => {
+                eprintln!(
+                    "[semantic] rust daemon lease RPC timed out on '{}'",
+                    self.pipe_path
+                );
+            }
+        }
+    }
+
+    /// Best-effort `"release"` RPC when a hub shuts down gracefully.
+    pub async fn release_lease_best_effort(&self) {
+        if !self.leased.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if self.lease_unsupported.load(Ordering::Acquire) || !self.probe_pipe_exists() {
+            return;
+        }
+        let pid = std::process::id();
+        match tokio::time::timeout(
+            Duration::from_millis(500),
+            self.send_rpc_once("release", json!({ "hubPid": pid })),
+        )
+        .await
+        {
+            Ok(Ok(res)) if !res.is_error() => {}
+            Ok(Ok(res)) if is_unknown_method_error(&res.summary) => {}
+            Ok(Ok(res)) => {
+                eprintln!(
+                    "[semantic] rust daemon release failed on '{}': {}",
+                    self.pipe_path, res.summary
+                );
+            }
+            Ok(Err(e)) => {
+                eprintln!(
+                    "[semantic] rust daemon release RPC error on '{}': {e}",
+                    self.pipe_path
+                );
+            }
+            Err(_) => {
+                eprintln!(
+                    "[semantic] rust daemon release RPC timed out on '{}'",
+                    self.pipe_path
+                );
+            }
+        }
+    }
+
+    fn note_daemon_pid(&self, res: &AgentResult) {
+        let Some(pid) = res
+            .data
+            .as_ref()
+            .and_then(|d| d.get("pid"))
+            .and_then(Value::as_u64)
+            .and_then(|p| u32::try_from(p).ok())
+        else {
+            return;
+        };
+        let mut guard = self.last_daemon_pid.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard != Some(pid) {
+            *guard = Some(pid);
+            self.leased.store(false, Ordering::Release);
+            self.lease_unsupported.store(false, Ordering::Release);
         }
     }
 
@@ -509,6 +762,7 @@ impl RustDaemonClient {
         .await
         {
             Ok(Ok(res)) if !res.is_error() => {
+                self.note_daemon_pid(&res);
                 let warm = res
                     .data
                     .as_ref()
@@ -516,6 +770,9 @@ impl RustDaemonClient {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 self.warm_hint.store(warm, Ordering::Relaxed);
+                if !self.leased.load(Ordering::Acquire) && !self.lease_unsupported.load(Ordering::Acquire) {
+                    self.send_lease_best_effort().await;
+                }
                 warm
             }
             _ => {
@@ -569,6 +826,12 @@ impl RustDaemonClient {
             {
                 self.has_active_bg_build.store(true, Ordering::Release);
             }
+            if !method.eq_ignore_ascii_case("shutdown")
+                && !self.leased.load(Ordering::Acquire)
+                && !self.lease_unsupported.load(Ordering::Acquire)
+            {
+                self.send_lease_best_effort().await;
+            }
             return res;
         }
 
@@ -619,6 +882,7 @@ impl RustDaemonClient {
 
     /// Sends graceful `"shutdown"` to the shared Rust daemon (called only on explicit close/shutdown).
     pub async fn shutdown_remote(&self) {
+        self.leased.store(false, Ordering::Release);
         if !self.probe_pipe_exists() {
             return;
         }
@@ -632,9 +896,12 @@ impl RustDaemonClient {
 
     async fn ensure_ready(&self) -> Result<(), String> {
         let _guard = self.launch_lock.lock().await;
+        self.leased.store(false, Ordering::Release);
+        self.lease_unsupported.store(false, Ordering::Release);
         if self.probe_pipe_exists() {
             if let Ok(res) = self.send_rpc_once("health", json!({})).await {
                 if !res.is_error() {
+                    self.note_daemon_pid(&res);
                     let warm = res
                         .data
                         .as_ref()
@@ -642,6 +909,7 @@ impl RustDaemonClient {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     self.warm_hint.store(warm, Ordering::Relaxed);
+                    self.send_lease_best_effort().await;
                     return Ok(());
                 }
             }
@@ -661,6 +929,7 @@ impl RustDaemonClient {
             if self.probe_pipe_exists() {
                 if let Ok(res) = self.send_rpc_once("health", json!({})).await {
                     if !res.is_error() {
+                        self.note_daemon_pid(&res);
                         let warm = res
                             .data
                             .as_ref()
@@ -668,6 +937,7 @@ impl RustDaemonClient {
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
                         self.warm_hint.store(warm, Ordering::Relaxed);
+                        self.send_lease_best_effort().await;
                         return Ok(());
                     }
                 }
@@ -801,14 +1071,26 @@ impl RustDaemonClient {
         }
 
         let trimmed = resp_line.trim_start_matches('\u{feff}').trim();
-        let rpc: RpcResponse = serde_json::from_str(trimmed)
+        let rpc: Value = serde_json::from_str(trimmed)
             .map_err(|e| format!("Invalid NDJSON response from Rust daemon: {e}"))?;
 
-        if let Some(err) = rpc.error {
-            return Ok(AgentResult::error(err.message));
+        if let Some(err) = rpc.get("error").filter(|v| !v.is_null()) {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Rust daemon RPC error");
+            return Ok(AgentResult::error(msg));
         }
-        rpc.result
-            .ok_or_else(|| "Rust daemon response missing both 'result' and 'error'.".to_string())
+        let Some(result_val) = rpc.get("result").filter(|v| !v.is_null()).cloned() else {
+            return Err("Rust daemon response missing both 'result' and 'error'.".to_string());
+        };
+        if let Ok(agent_res) = serde_json::from_value::<AgentResult>(result_val.clone()) {
+            return Ok(agent_res);
+        }
+        if result_val.get("ok").and_then(Value::as_bool) == Some(true) {
+            return Ok(AgentResult::ok("ok", result_val));
+        }
+        Err("Invalid NDJSON 'result' payload from Rust daemon.".to_string())
     }
 
     #[cfg(not(windows))]

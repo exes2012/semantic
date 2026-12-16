@@ -354,8 +354,22 @@ async fn run_bg_cargo_with_lock_watch(
     };
 
     let job = WindowsJobObject::new();
-    if let Some(ref j) = job {
-        let _ = j.attach_child(&child);
+    match job.as_ref() {
+        Some(j) => {
+            if !j.attach_child(&child) {
+                eprintln!(
+                    "[rust-backend] warning: failed to attach bg_verify cargo (pid={:?}) to Windows Job Object",
+                    child.id()
+                );
+            }
+        }
+        None if cfg!(windows) => {
+            eprintln!(
+                "[rust-backend] warning: Windows Job Object unavailable for bg_verify cargo (pid={:?})",
+                child.id()
+            );
+        }
+        None => {}
     }
 
     let stdout_buf = Arc::new(Mutex::new(String::new()));
@@ -720,7 +734,7 @@ mod tests {
         let mut holder = ext_cmd.spawn().expect("spawn external cargo lock holder");
         let holder_job = WindowsJobObject::new();
         if let Some(ref j) = holder_job {
-            let _ = j.attach_child(&holder);
+            assert!(j.attach_child(&holder), "attach test lock holder to Job Object");
         }
 
         // Wait until Cargo has created `target/.cargo-lock` (up to 5s).

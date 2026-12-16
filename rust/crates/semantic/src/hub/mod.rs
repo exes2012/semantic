@@ -176,9 +176,9 @@ impl WorkspaceContext {
                 continue;
             }
             let key = unit.alias.to_ascii_lowercase();
-            if let Some(backend) = self.rust_backends.get(&key) {
-                backend.start_warmup();
-                started += 1;
+            if self.rust_backends.contains_key(&key) {
+                // rust-analyzer starts lazily on the first request routed to the Rust backend.
+                continue;
             } else if let Some(client) = self.dotnet_clients.get(&key) {
                 let client = Arc::clone(client);
                 tokio::spawn(async move {
@@ -200,6 +200,12 @@ impl WorkspaceContext {
             let b = Arc::clone(backend);
             set.spawn(async move {
                 b.shutdown_local().await;
+            });
+        }
+        for client in self.dotnet_clients.values() {
+            let d = Arc::clone(client);
+            set.spawn(async move {
+                d.release_lease_best_effort().await;
             });
         }
         for ts in self.ts_backends.values() {
@@ -447,6 +453,19 @@ impl Hub {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .len()
+    }
+
+    /// True if any loaded context has initiated `rust-analyzer` warmup or spawned a Rust daemon.
+    #[doc(hidden)]
+    pub fn any_rust_lsp_started(&self) -> bool {
+        let guard = self.contexts.read().unwrap_or_else(|e| e.into_inner());
+        guard.values().any(|entry| {
+            entry
+                .ctx
+                .rust_backends
+                .values()
+                .any(|rb| rb.is_lsp_started())
+        })
     }
 
     /// Evicts non-primary contexts idle longer than `idle_ttl` (skipping any context with active in-flight calls),

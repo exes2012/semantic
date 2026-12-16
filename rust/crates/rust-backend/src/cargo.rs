@@ -1,11 +1,12 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::process::Command;
+use tokio::task::JoinHandle;
 
 use crate::bg_build::{
     format_partial_running_log, resolve_soft_build_timeout, run_soft_bounded_command,
@@ -16,7 +17,9 @@ use crate::cargo_summary::{
     build_cargo_test_result, combine_test_streams, count_test_totals,
     format_cargo_test_completion_summary,
 };
-use crate::process_exec::{resolve_build_timeout, resolve_pipe_grace, BoundedOutput};
+use crate::process_exec::{
+    resolve_build_timeout, resolve_pipe_grace, run_bounded_command, BoundedOutput,
+};
 use crate::uri::{enumerate_workspace_files, normalize_path, relative_path};
 use crate::AgentResult;
 
@@ -27,9 +30,6 @@ pub const STRICT_CLIPPY_LINTS: &[&str] = &[
     "clippy::panic",
     "clippy::await_holding_lock",
 ];
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Metadata for one Cargo workspace package/crate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,21 +90,19 @@ pub fn discover_crates_fallback(workspace_root: &Path) -> Vec<RustCrateInfo> {
 async fn run_cargo_metadata(workspace_root: &Path) -> Result<Vec<RustCrateInfo>, String> {
     let mut cmd = Command::new(cargo_binary());
     cmd.current_dir(workspace_root)
-        .args(["metadata", "--no-deps", "--format-version", "1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+        .args(["metadata", "--no-deps", "--format-version", "1"]);
 
-    let output = cmd
-        .output()
+    let output = run_bounded_command(cmd, Duration::from_secs(30), resolve_pipe_grace())
         .await
         .map_err(|e| format!("Failed to launch cargo metadata: {e}"))?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    if output.timed_out {
+        return Err("cargo metadata timed out after 30s".to_string());
+    }
+    if output.exit_code != 0 {
+        return Err(output.stderr);
     }
 
-    let root: Value = serde_json::from_slice(&output.stdout)
+    let root: Value = serde_json::from_str(&output.stdout)
         .map_err(|e| format!("Invalid cargo metadata JSON: {e}"))?;
 
     let member_ids: HashSet<String> = root
@@ -438,6 +436,16 @@ pub fn build_cargo_args(opts: &CargoRunOptions<'_>) -> Vec<String> {
 
 /// Runs `cargo check | build | test | clippy` and returns a compact, explicitly paginated `AgentResult`.
 pub async fn run_cargo(workspace_root: &Path, opts: CargoRunOptions<'_>) -> AgentResult {
+    run_cargo_tracked(workspace_root, opts, None).await
+}
+
+/// Runs `cargo` and registers any handed-off background continuation `JoinHandle` in `bg_handles`
+/// so `RustWorkspaceBackend::shutdown` can abort the continuation and tear down its Job Object.
+pub async fn run_cargo_tracked(
+    workspace_root: &Path,
+    opts: CargoRunOptions<'_>,
+    bg_handles: Option<&Mutex<Vec<JoinHandle<()>>>>,
+) -> AgentResult {
     let args = build_cargo_args(&opts);
     let CargoRunOptions {
         action,
@@ -534,6 +542,7 @@ pub async fn run_cargo(workspace_root: &Path, opts: CargoRunOptions<'_>) -> Agen
                 partial,
                 *bg,
                 timeout,
+                bg_handles,
             );
         }
         Err(e) => {
@@ -752,6 +761,7 @@ fn handoff_cargo_to_background(
     partial: BoundedOutput,
     bg: crate::bg_build::BackgroundProcess,
     hard_timeout: Duration,
+    bg_handles: Option<&Mutex<Vec<JoinHandle<()>>>>,
 ) -> AgentResult {
     let label = format!("cargo {action}{scope_label}");
     let partial_body = if action == "test" {
@@ -811,7 +821,7 @@ fn handoff_cargo_to_background(
         let action_owned = action.to_string();
         let label_owned = label.clone();
         let hard_secs = hard_timeout.as_secs();
-        spawn_bg_build_continuation(
+        let handle = spawn_bg_build_continuation(
             workspace_root.to_path_buf(),
             id,
             handle,
@@ -848,6 +858,12 @@ fn handoff_cargo_to_background(
                 (final_summary, raw)
             },
         );
+        if let Some(handles) = bg_handles {
+            if let Ok(mut guard) = handles.lock() {
+                guard.retain(|h| !h.is_finished());
+                guard.push(handle);
+            }
+        }
     }
 
     let mut data = json!({
@@ -1043,17 +1059,13 @@ pub async fn run_rustfmt(
 ) -> AgentResult {
     let is_preview = mode != "apply" && mode != "commit";
     let mut cmd = Command::new(rustfmt_binary());
-    cmd.current_dir(workspace_root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.current_dir(workspace_root);
     if is_preview {
         cmd.arg("--check");
     }
     cmd.arg(full_path);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let output = match cmd.output().await {
+    let output = match run_bounded_command(cmd, Duration::from_secs(15), resolve_pipe_grace()).await {
         Ok(out) => out,
         Err(e) => {
             let mut res = AgentResult::error(format!("Failed to execute rustfmt: {e}"));
@@ -1067,12 +1079,13 @@ pub async fn run_rustfmt(
             return res;
         }
     };
+    if output.timed_out {
+        return AgentResult::error("rustfmt timed out after 15s (process tree terminated).");
+    }
 
     let rel = relative_path(workspace_root, full_path);
-    let exit_code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let detail = format!("{stdout}{stderr}").trim().to_string();
+    let exit_code = output.exit_code;
+    let detail = format!("{}{}", output.stdout, output.stderr).trim().to_string();
 
     if is_preview {
         let needs_format = exit_code != 0;
@@ -1130,22 +1143,23 @@ pub async fn run_rustfmt(
 /// Returns git-modified `.rs` files inside `workspace_root` (best effort, never fails).
 pub async fn git_modified_rust_files(workspace_root: &Path) -> Vec<PathBuf> {
     let mut cmd = Command::new("git");
-    cmd.current_dir(workspace_root)
-        .args(["status", "--porcelain"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.current_dir(workspace_root).args(["status", "--porcelain"]);
 
-    let Ok(Ok(output)) = tokio::time::timeout(std::time::Duration::from_secs(3), cmd.output()).await
-    else {
-        return Vec::new();
+    let output = match run_bounded_command(cmd, Duration::from_secs(3), resolve_pipe_grace()).await {
+        Ok(out) if !out.timed_out && out.exit_code == 0 => out,
+        Ok(out) => {
+            if out.timed_out {
+                eprintln!("[rust-backend] git status timed out after 3s");
+            }
+            return Vec::new();
+        }
+        Err(e) => {
+            eprintln!("[rust-backend] git status failed: {e}");
+            return Vec::new();
+        }
     };
-    if !output.status.success() {
-        return Vec::new();
-    }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = &output.stdout;
     let mut files = Vec::new();
     for line in stdout.lines() {
         if line.len() < 4 {

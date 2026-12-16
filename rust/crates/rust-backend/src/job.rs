@@ -29,6 +29,8 @@ mod imp {
             // SAFETY: Null security attributes and unnamed job object are valid Win32 inputs.
             let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
             if handle.is_null() {
+                let err = std::io::Error::last_os_error();
+                eprintln!("[rust-backend] CreateJobObjectW failed: {err}");
                 return None;
             }
 
@@ -47,6 +49,8 @@ mod imp {
             };
 
             if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("[rust-backend] SetInformationJobObject failed: {err}");
                 // SAFETY: Valid handle created above.
                 unsafe {
                     CloseHandle(handle);
@@ -59,11 +63,23 @@ mod imp {
 
         pub fn attach_child(&self, child: &tokio::process::Child) -> bool {
             let Some(raw_handle) = child.raw_handle() else {
+                eprintln!(
+                    "[rust-backend] WindowsJobObject::attach_child skipped: child has no raw_handle (pid={:?})",
+                    child.id()
+                );
                 return false;
             };
             // SAFETY: `self.handle` is a live job handle and `raw_handle` is a valid process handle.
             let ok = unsafe { AssignProcessToJobObject(self.handle, raw_handle as HANDLE) };
-            ok != 0
+            if ok == 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!(
+                    "[rust-backend] AssignProcessToJobObject failed (pid={:?}): {err}",
+                    child.id()
+                );
+                return false;
+            }
+            true
         }
     }
 

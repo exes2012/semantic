@@ -1,18 +1,15 @@
 use std::collections::HashSet;
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::process::Command;
 
 use crate::backend::RustWorkspaceBackend;
-use crate::cargo::parse_cargo_json_diagnostics;
+use crate::cargo::{cargo_binary, parse_cargo_json_diagnostics};
 use crate::lsp::RustLspClient;
+use crate::process_exec::{resolve_pipe_grace, run_bounded_command};
 use crate::protocol::{apply_lsp_edits, parse_lsp_text_edit, LspTextEdit};
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 
 pub(crate) enum CargoCheckOutcome {
@@ -65,22 +62,27 @@ impl RustWorkspaceBackend {
             args.push(name.clone());
         }
 
-        let mut cmd = Command::new("cargo");
-        cmd.current_dir(&self.inner.workspace_root)
-            .args(&args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        let mut cmd = Command::new(cargo_binary());
+        cmd.current_dir(&self.inner.workspace_root).args(&args);
 
-        let output = match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(_)) => return CargoCheckOutcome::Unavailable,
-            Err(_) => return CargoCheckOutcome::TimedOut,
+        let output = match run_bounded_command(
+            cmd,
+            Duration::from_secs(timeout_secs),
+            resolve_pipe_grace(),
+        )
+        .await
+        {
+            Ok(out) => out,
+            Err(e) => {
+                eprintln!("[rust-backend] post-edit cargo check failed to launch: {e}");
+                return CargoCheckOutcome::Unavailable;
+            }
         };
+        if output.timed_out {
+            return CargoCheckOutcome::TimedOut;
+        }
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let parsed = parse_cargo_json_diagnostics(&stdout);
+        let parsed = parse_cargo_json_diagnostics(&output.stdout);
         let mut changed_diags = Vec::new();
         let mut other_errors = 0usize;
         for d in parsed {

@@ -64,10 +64,12 @@ pub(crate) struct BackendInner {
     pub workspace_root: PathBuf,
     pub started_at: Instant,
     pub epoch: AtomicU64,
+    pub lsp_generation: AtomicU64,
     pub tx_counter: AtomicU64,
     pub dropped: AtomicBool,
     pub lsp: RwLock<LspSlot>,
     pub lsp_notify: Notify,
+    pub bg_builds: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     pub crates_cache: tokio::sync::RwLock<Option<Vec<RustCrateInfo>>>,
     pub recently_modified: Mutex<HashMap<String, (PathBuf, Instant)>>,
     pub pending_transactions: Mutex<HashMap<String, PendingTransaction>>,
@@ -90,9 +92,15 @@ const _: fn() = || {
 impl Drop for RustWorkspaceBackend {
     fn drop(&mut self) {
         self.inner.dropped.store(true, Ordering::Release);
+        self.inner.lsp_generation.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut slot) = self.inner.lsp.write() {
             // Dropping any Running(RustLspClient) triggers LspOwner::drop -> kills rust-analyzer via Job Object.
             *slot = LspSlot::NotStarted;
+        }
+        if let Ok(mut handles) = self.inner.bg_builds.lock() {
+            for handle in handles.drain(..) {
+                handle.abort();
+            }
         }
     }
 }
@@ -118,10 +126,12 @@ impl RustWorkspaceBackend {
                 workspace_root,
                 started_at: Instant::now(),
                 epoch: AtomicU64::new(1),
+                lsp_generation: AtomicU64::new(1),
                 tx_counter: AtomicU64::new(1),
                 dropped: AtomicBool::new(false),
                 lsp: RwLock::new(LspSlot::NotStarted),
                 lsp_notify: Notify::new(),
+                bg_builds: Mutex::new(Vec::new()),
                 crates_cache: tokio::sync::RwLock::new(None),
                 recently_modified: Mutex::new(HashMap::new()),
                 pending_transactions: Mutex::new(HashMap::new()),
@@ -135,6 +145,16 @@ impl RustWorkspaceBackend {
     /// Root directory of the Cargo workspace.
     pub fn root_dir(&self) -> &Path {
         &self.inner.workspace_root
+    }
+
+
+    /// True if `rust-analyzer` warmup or startup has been triggered (`Starting`, `Running`, or `Failed`).
+    pub fn is_lsp_started(&self) -> bool {
+        self.inner
+            .lsp
+            .read()
+            .map(|slot| !matches!(&*slot, LspSlot::NotStarted))
+            .unwrap_or(false)
     }
 
     /// True once `rust-analyzer` has finished `cachePriming` (or idle warm-up fallback).
@@ -152,6 +172,7 @@ impl RustWorkspaceBackend {
         if self.inner.dropped.load(Ordering::Acquire) {
             return;
         }
+        let spawn_gen = self.inner.lsp_generation.load(Ordering::Acquire);
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -179,7 +200,9 @@ impl RustWorkspaceBackend {
             let root = inner.workspace_root.clone();
             match RustLspClient::start(root).await {
                 Ok(client) => {
-                    if inner.dropped.load(Ordering::Acquire) {
+                    if inner.dropped.load(Ordering::Acquire)
+                        || inner.lsp_generation.load(Ordering::Acquire) != spawn_gen
+                    {
                         client.shutdown().await;
                         return;
                     }
@@ -188,6 +211,9 @@ impl RustWorkspaceBackend {
                     }
                 }
                 Err(err) => {
+                    if inner.lsp_generation.load(Ordering::Acquire) != spawn_gen {
+                        return;
+                    }
                     if let Ok(mut slot) = inner.lsp.write() {
                         *slot = LspSlot::Failed {
                             message: err.to_string(),
@@ -203,7 +229,26 @@ impl RustWorkspaceBackend {
     /// Dispatches one of the 8 MCP/CLI tools (`workspace`, `search`, `read`, `context`,
     /// `refactor`, `cleanup`, `verify`, `build`) against this Rust workspace.
     pub async fn handle_tool(&self, tool: &str, params: Value) -> AgentResult {
-        match tool.trim().to_ascii_lowercase().as_str() {
+        let lower = tool.trim().to_ascii_lowercase();
+        let is_reload = lower == "workspace"
+            && get_str(&params, "action")
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case("reload"));
+        if !is_reload
+            && matches!(
+                lower.as_str(),
+                "workspace"
+                    | "search"
+                    | "read"
+                    | "context"
+                    | "refactor"
+                    | "cleanup"
+                    | "verify"
+                    | "build"
+            )
+        {
+            self.start_warmup();
+        }
+        match lower.as_str() {
             "workspace" => self.handle_workspace(&params).await,
             "search" => self.handle_search(&params).await,
             "read" => self.handle_read(&params).await,
@@ -220,6 +265,7 @@ impl RustWorkspaceBackend {
 
     /// Gracefully shuts down `rust-analyzer` and releases the Windows Job Object.
     pub async fn shutdown(&self) {
+        self.inner.lsp_generation.fetch_add(1, Ordering::AcqRel);
         let client = {
             let mut slot = match self.inner.lsp.write() {
                 Ok(g) => g,
@@ -232,6 +278,18 @@ impl RustWorkspaceBackend {
         };
         if let Some(c) = client {
             c.shutdown().await;
+        }
+        let bg_handles: Vec<tokio::task::JoinHandle<()>> = self
+            .inner
+            .bg_builds
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        for handle in &bg_handles {
+            handle.abort();
+        }
+        for handle in bg_handles {
+            let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
         }
         self.inner.lsp_notify.notify_waiters();
     }

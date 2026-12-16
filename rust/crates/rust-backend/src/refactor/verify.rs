@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use crate::backend::{
     get_arg_str, get_str, get_usize, lsp_ready_timeout, paginate, RustWorkspaceBackend,
 };
-use crate::cargo::{git_modified_rust_files, run_cargo, CargoRunOptions};
+use crate::cargo::{git_modified_rust_files, run_cargo_tracked, CargoRunOptions};
 use crate::diag_enrich::enrich_rust_diagnostics;
 use crate::lsp::RustLspClient;
 use crate::protocol::RustDiagnostic;
@@ -55,7 +55,7 @@ impl RustWorkspaceBackend {
                 .filter(|s| !s.is_empty());
             let exclude = parse_str_list(params, &["exclude", "excludes"]);
             let env_vars = parse_build_env_map(params);
-            let mut res = run_cargo(
+            let mut res = run_cargo_tracked(
                 &self.inner.workspace_root,
                 CargoRunOptions {
                     action: "check",
@@ -92,6 +92,7 @@ impl RustWorkspaceBackend {
                     timeout_secs: parse_build_u64(params, "timeoutSec"),
                     soft_timeout_override: None,
                 },
+                Some(&self.inner.bg_builds),
             )
             .await;
             if let Some(Value::Object(ref mut data)) = res.data {

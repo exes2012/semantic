@@ -174,6 +174,19 @@ pub struct BackgroundProcess {
     pipe_grace: Duration,
 }
 
+impl Drop for BackgroundProcess {
+    fn drop(&mut self) {
+        if let Some(t) = self.stdout_task.take() {
+            t.abort();
+        }
+        if let Some(t) = self.stderr_task.take() {
+            t.abort();
+        }
+        let _ = self.child.start_kill();
+        drop(self.job.take());
+    }
+}
+
 impl BackgroundProcess {
     /// Awaits process completion up to the remaining hard timeout, killing the process tree
     /// only if the hard timeout expires.
@@ -272,8 +285,22 @@ pub async fn run_soft_bounded_command(
     let mut child = cmd.spawn()?;
 
     let job = WindowsJobObject::new();
-    if let Some(ref j) = job {
-        let _ = j.attach_child(&child);
+    match job.as_ref() {
+        Some(j) => {
+            if !j.attach_child(&child) {
+                eprintln!(
+                    "[rust-backend] warning: failed to attach soft-bounded command (pid={:?}) to Windows Job Object",
+                    child.id()
+                );
+            }
+        }
+        None if cfg!(windows) => {
+            eprintln!(
+                "[rust-backend] warning: Windows Job Object unavailable for soft-bounded command (pid={:?})",
+                child.id()
+            );
+        }
+        None => {}
     }
 
     let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -467,7 +494,8 @@ pub fn spawn_bg_build_continuation<F>(
     label: String,
     bg: BackgroundProcess,
     render_final: F,
-) where
+) -> JoinHandle<()>
+where
     F: FnOnce(&BoundedOutput) -> (String, String) + Send + 'static,
 {
     let guard = begin_bg_build(&workspace_root);
@@ -488,7 +516,7 @@ pub fn spawn_bg_build_continuation<F>(
                 summary: final_summary,
             },
         );
-    });
+    })
 }
 
 #[cfg(test)]
