@@ -1,9 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use tree_sitter::{Node, Parser};
 
-use super::model::{DefKind, LocalDef, LocalImplTrait, LocalOcc, OccKind};
+use super::model::{DefKind, LocalDef, LocalImplTrait, LocalOcc, OccKind, ReceiverHint};
 use super::normalize::compact_ws;
+use super::resolve::{extract_pattern_idents, extract_syntactic_type_name, finish_receiver_hint};
 
 #[derive(Clone, Copy)]
 pub(super) enum ContainerKind<'a> {
@@ -32,6 +33,7 @@ pub(super) struct RustExtractor<'a> {
     pub(super) occs: Vec<LocalOcc>,
     pub(super) impl_traits: Vec<LocalImplTrait>,
     pub(super) seen_type_uses: HashSet<(usize, usize, String, Option<String>)>,
+    pub(super) local_types: HashMap<String, String>,
 }
 
 /// Extracts Rust definitions, occurrences, and trait impls using `tree-sitter-rust`.
@@ -58,6 +60,7 @@ pub(super) fn extract_rust_file_full(
         occs: Vec::new(),
         impl_traits: Vec::new(),
         seen_type_uses: HashSet::new(),
+        local_types: HashMap::new(),
     };
     let mut mod_stack = Vec::new();
     ext.collect_items(root, &mut mod_stack, None, false);
@@ -265,7 +268,15 @@ impl<'a> RustExtractor<'a> {
                     );
                     if let Some(body) = child.child_by_field_name("body") {
                         let impl_ty = container.and_then(ContainerKind::impl_type);
+                        let saved_locals = std::mem::take(&mut self.local_types);
+                        if let Some(it) = impl_ty {
+                            self.local_types.insert("self".to_string(), it.to_string());
+                        }
+                        if let Some(params) = child.child_by_field_name("parameters") {
+                            self.bind_rust_params(params, impl_ty);
+                        }
                         self.visit_body_node(body, def_idx, impl_ty, fn_test, false, false);
+                        self.local_types = saved_locals;
                     }
                 }
                 "function_signature_item" => {
@@ -457,6 +468,7 @@ impl<'a> RustExtractor<'a> {
             kind: OccKind::TypeUse,
             name,
             qualifier,
+            receiver_hint: None,
             key_arg: false,
             construct_fields: Vec::new(),
             line,
@@ -501,4 +513,161 @@ fn has_unit_test_attr(attrs: &[String]) -> bool {
         let compact: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
         compact == "#[test]" || compact.ends_with("::test]") || compact.contains("::test(")
     })
+}
+
+impl<'a> RustExtractor<'a> {
+    pub(super) fn bind_rust_params(&mut self, params_node: Node<'_>, impl_type: Option<&str>) {
+        let mut c = params_node.walk();
+        for ch in params_node.children(&mut c) {
+            if ch.kind() == "self_parameter" {
+                if let Some(it) = impl_type {
+                    self.local_types.insert("self".to_string(), it.to_string());
+                }
+            } else if ch.kind() == "parameter" {
+                let Some(pat) = ch.child_by_field_name("pattern") else {
+                    continue;
+                };
+                if let Some(ident) = extract_rust_simple_ident(pat, self.bytes) {
+                    if let Some(ty) = ch.child_by_field_name("type").and_then(|t| {
+                        extract_syntactic_type_name(&compact_ws(self.node_text(t)), impl_type)
+                    }) {
+                        self.local_types.insert(ident, ty);
+                    } else {
+                        self.local_types.remove(&ident);
+                    }
+                }
+            } else if ch.kind() == "identifier" {
+                let ident = compact_ws(self.node_text(ch));
+                self.local_types.remove(&ident);
+            }
+        }
+    }
+
+    pub(super) fn update_rust_let_binding(
+        &mut self,
+        let_node: Node<'_>,
+        impl_type: Option<&str>,
+    ) {
+        let Some(pat) = let_node.child_by_field_name("pattern") else {
+            return;
+        };
+        let Some(ident) = extract_rust_simple_ident(pat, self.bytes) else {
+            for shadowed in extract_pattern_idents(pat, self.bytes) {
+                self.local_types.remove(&shadowed);
+            }
+            return;
+        };
+        if let Some(ty) = let_node.child_by_field_name("type").and_then(|t| {
+            extract_syntactic_type_name(&compact_ws(self.node_text(t)), impl_type)
+        }) {
+            self.local_types.insert(ident, ty);
+            return;
+        }
+        if let Some(val) = let_node.child_by_field_name("value") {
+            let unwrapped = unwrap_rust_receiver_wrappers(val);
+            if unwrapped.kind() == "struct_expression" {
+                if let Some(n) = unwrapped.child_by_field_name("name") {
+                    let (sname, _) = self.split_struct_type_node(n, impl_type);
+                    if !sname.is_empty() && sname != "Self" {
+                        self.local_types.insert(ident, sname);
+                        return;
+                    }
+                }
+            } else if let Some(ReceiverHint::Exact(ty)) =
+                self.infer_rust_field_receiver(unwrapped, impl_type)
+            {
+                self.local_types.insert(ident, ty);
+                return;
+            }
+        }
+        self.local_types.remove(&ident);
+    }
+
+    pub(super) fn infer_rust_field_receiver(
+        &self,
+        mut expr: Node<'_>,
+        impl_type: Option<&str>,
+    ) -> Option<ReceiverHint> {
+        let mut chain_rev = Vec::new();
+        loop {
+            expr = unwrap_rust_receiver_wrappers(expr);
+            match expr.kind() {
+                "self" => {
+                    let base = impl_type?.to_string();
+                    return Some(finish_receiver_hint(base, chain_rev));
+                }
+                "identifier" => {
+                    let ident = compact_ws(self.node_text(expr));
+                    let base = self.local_types.get(&ident)?.clone();
+                    return Some(finish_receiver_hint(base, chain_rev));
+                }
+                "struct_expression" => {
+                    let n = expr.child_by_field_name("name")?;
+                    let (base, _) = self.split_struct_type_node(n, impl_type);
+                    if base.is_empty() || base == "Self" {
+                        return None;
+                    }
+                    return Some(finish_receiver_hint(base, chain_rev));
+                }
+                "field_expression" => {
+                    let f = expr.child_by_field_name("field")?;
+                    if f.kind() != "field_identifier" {
+                        return None;
+                    }
+                    let fname = compact_ws(self.node_text(f));
+                    if fname.is_empty() {
+                        return None;
+                    }
+                    chain_rev.push(fname);
+                    expr = expr.child_by_field_name("value")?;
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn unwrap_rust_receiver_wrappers(mut node: Node<'_>) -> Node<'_> {
+    loop {
+        match node.kind() {
+            "parenthesized_expression" | "reference_expression" => {
+                if let Some(inner) = node
+                    .child_by_field_name("value")
+                    .or_else(|| super::resolve::first_named_child(node))
+                {
+                    node = inner;
+                } else {
+                    break;
+                }
+            }
+            "unary_expression" => {
+                let mut c = node.walk();
+                let is_deref = node.children(&mut c).any(|ch| ch.kind() == "*");
+                if is_deref {
+                    if let Some(arg) = node.child_by_field_name("argument") {
+                        node = arg;
+                        continue;
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    node
+}
+
+fn extract_rust_simple_ident(mut pat: Node<'_>, bytes: &[u8]) -> Option<String> {
+    loop {
+        match pat.kind() {
+            "identifier" => {
+                let s = compact_ws(pat.utf8_text(bytes).ok()?);
+                return (!s.is_empty() && s != "_").then_some(s);
+            }
+            "mut_pattern" | "ref_pattern" => {
+                pat = super::resolve::first_named_child(pat)?;
+            }
+            _ => return None,
+        }
+    }
 }

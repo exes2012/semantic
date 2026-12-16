@@ -3,6 +3,7 @@ use tree_sitter::Node;
 use super::extract_rust::RustExtractor;
 use super::model::{DefKind, LocalDef, LocalOcc, OccKind};
 use super::normalize::{clip_qualifier, compact_ws, is_identifier_like_literal};
+use super::resolve::extract_pattern_idents;
 
 const KEY_METHODS: &[&str] = &[
     "get",
@@ -41,7 +42,15 @@ impl<'a> RustExtractor<'a> {
                         test: in_test,
                     });
                     if let Some(body) = node.child_by_field_name("body") {
+                        let saved = std::mem::take(&mut self.local_types);
+                        if let Some(it) = impl_type {
+                            self.local_types.insert("self".to_string(), it.to_string());
+                        }
+                        if let Some(params) = node.child_by_field_name("parameters") {
+                            self.bind_rust_params(params, impl_type);
+                        }
                         self.visit_body_node(body, nested_def, impl_type, in_test, false, false);
+                        self.local_types = saved;
                     }
                 }
                 return;
@@ -72,6 +81,7 @@ impl<'a> RustExtractor<'a> {
                         kind: OccKind::Call,
                         name: format!("{raw_name}!"),
                         qualifier: qual,
+                        receiver_hint: None,
                         key_arg: false,
                         construct_fields: Vec::new(),
                         line,
@@ -91,9 +101,12 @@ impl<'a> RustExtractor<'a> {
                 if let Some(field) = node.child_by_field_name("field") {
                     if field.kind() == "field_identifier" {
                         let name = compact_ws(self.node_text(field));
-                        let qualifier = node
-                            .child_by_field_name("value")
+                        let val_node = node.child_by_field_name("value");
+                        let qualifier = val_node
                             .map(|v| clip_qualifier(compact_ws(self.node_text(v)), 80));
+                        let receiver_hint = val_node
+                            .and_then(|v| self.infer_rust_field_receiver(v, impl_type))
+                            .map(Box::new);
                         let kind = if is_rust_field_write(node) {
                             OccKind::FieldWrite
                         } else {
@@ -103,6 +116,7 @@ impl<'a> RustExtractor<'a> {
                             kind,
                             name,
                             qualifier,
+                            receiver_hint,
                             key_arg: false,
                             construct_fields: Vec::new(),
                             line,
@@ -130,6 +144,7 @@ impl<'a> RustExtractor<'a> {
                         kind: OccKind::Construct,
                         name,
                         qualifier: qual,
+                        receiver_hint: None,
                         key_arg: false,
                         construct_fields,
                         line,
@@ -178,6 +193,7 @@ impl<'a> RustExtractor<'a> {
                             kind: OccKind::Pattern,
                             name,
                             qualifier: qual,
+                            receiver_hint: None,
                             key_arg: false,
                             construct_fields: fields,
                             line,
@@ -207,6 +223,7 @@ impl<'a> RustExtractor<'a> {
                             kind: OccKind::Pattern,
                             name,
                             qualifier: qual,
+                            receiver_hint: None,
                             key_arg: false,
                             construct_fields: Vec::new(),
                             line,
@@ -235,6 +252,7 @@ impl<'a> RustExtractor<'a> {
                             kind: OccKind::Pattern,
                             name,
                             qualifier: qual,
+                            receiver_hint: None,
                             key_arg: false,
                             construct_fields: Vec::new(),
                             line,
@@ -277,6 +295,7 @@ impl<'a> RustExtractor<'a> {
                             kind: OccKind::Literal,
                             name: val,
                             qualifier: None,
+                            receiver_hint: None,
                             key_arg: is_key_arg,
                             construct_fields: Vec::new(),
                             line,
@@ -305,7 +324,55 @@ impl<'a> RustExtractor<'a> {
                 }
                 return;
             }
-            "let_declaration" | "let_condition" | "for_expression" | "parameter" => {
+            "block" | "async_block" => {
+                let saved = self.local_types.clone();
+                let mut c = node.walk();
+                for ch in node.children(&mut c) {
+                    self.visit_body_node(ch, enclosing_def, impl_type, in_test, in_pattern, false);
+                }
+                self.local_types = saved;
+                return;
+            }
+            "let_declaration" => {
+                if let Some(val) = node.child_by_field_name("value") {
+                    self.visit_body_node(val, enclosing_def, impl_type, in_test, false, false);
+                }
+                if let Some(ty) = node.child_by_field_name("type") {
+                    self.visit_body_node(ty, enclosing_def, impl_type, in_test, false, false);
+                }
+                if let Some(pat) = node.child_by_field_name("pattern") {
+                    self.visit_body_node(pat, enclosing_def, impl_type, in_test, true, false);
+                }
+                self.update_rust_let_binding(node, impl_type);
+                if let Some(alt) = node.child_by_field_name("alternative") {
+                    self.visit_body_node(alt, enclosing_def, impl_type, in_test, false, false);
+                }
+                return;
+            }
+            "let_condition" | "for_expression" => {
+                let saved = if node.kind() == "for_expression" {
+                    Some(self.local_types.clone())
+                } else {
+                    None
+                };
+                if let Some(val) = node.child_by_field_name("value") {
+                    self.visit_body_node(val, enclosing_def, impl_type, in_test, false, false);
+                }
+                if let Some(pat) = node.child_by_field_name("pattern") {
+                    self.visit_body_node(pat, enclosing_def, impl_type, in_test, true, false);
+                    for ident in extract_pattern_idents(pat, self.bytes) {
+                        self.local_types.remove(&ident);
+                    }
+                }
+                if let Some(body) = node.child_by_field_name("body") {
+                    self.visit_body_node(body, enclosing_def, impl_type, in_test, false, false);
+                }
+                if let Some(prev) = saved {
+                    self.local_types = prev;
+                }
+                return;
+            }
+            "parameter" => {
                 let pat_id = node.child_by_field_name("pattern").map(|n| n.id());
                 let mut c = node.walk();
                 for ch in node.children(&mut c) {
@@ -322,12 +389,17 @@ impl<'a> RustExtractor<'a> {
                 return;
             }
             "closure_expression" => {
+                let saved = self.local_types.clone();
                 let params_id = node.child_by_field_name("parameters").map(|n| n.id());
+                if let Some(params) = node.child_by_field_name("parameters") {
+                    self.bind_rust_params(params, impl_type);
+                }
                 let mut c = node.walk();
                 for ch in node.children(&mut c) {
                     let child_pat = Some(ch.id()) == params_id;
                     self.visit_body_node(ch, enclosing_def, impl_type, in_test, child_pat, false);
                 }
+                self.local_types = saved;
                 return;
             }
             _ => {}
@@ -371,6 +443,7 @@ impl<'a> RustExtractor<'a> {
                             kind: OccKind::Call,
                             name,
                             qualifier: qual,
+                            receiver_hint: None,
                             key_arg: false,
                             construct_fields: Vec::new(),
                             line,
@@ -392,6 +465,7 @@ impl<'a> RustExtractor<'a> {
                         kind: OccKind::Call,
                         name,
                         qualifier: qual,
+                        receiver_hint: None,
                         key_arg: false,
                         construct_fields: Vec::new(),
                         line,
@@ -407,6 +481,7 @@ impl<'a> RustExtractor<'a> {
                         kind: OccKind::Call,
                         name,
                         qualifier: None,
+                        receiver_hint: None,
                         key_arg: false,
                         construct_fields: Vec::new(),
                         line,
@@ -450,6 +525,7 @@ impl<'a> RustExtractor<'a> {
                                 kind: OccKind::Literal,
                                 name: val,
                                 qualifier: None,
+                                receiver_hint: None,
                                 key_arg: false,
                                 construct_fields: Vec::new(),
                                 line: ch.start_position().row + 1,
@@ -542,7 +618,7 @@ impl<'a> RustExtractor<'a> {
         }
     }
 
-    fn split_struct_type_node(
+    pub(super) fn split_struct_type_node(
         &self,
         node: Node<'_>,
         impl_type: Option<&str>,

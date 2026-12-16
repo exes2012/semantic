@@ -71,7 +71,21 @@ pub enum JobPhase {
     Idle,
 }
 
-pub fn use_types(mut r: ReadRequest, mut o: OtherPayload, p: JobPhase) -> bool {
+pub struct RequestHolder<'a> {
+    pub req: &'a ReadRequest,
+}
+
+impl<'a> RequestHolder<'a> {
+    pub fn read_via_field(&self) -> bool {
+        self.req.unique_flag
+    }
+}
+
+fn make_untyped() -> OtherPayload {
+    OtherPayload { shared_tag: None }
+}
+
+pub fn use_types(mut r: ReadRequest, mut o: OtherPayload, h: RequestHolder<'_>, p: JobPhase) -> bool {
     let _built = ReadRequest {
         start_line: 10,
         shared_tag: None,
@@ -84,7 +98,9 @@ pub fn use_types(mut r: ReadRequest, mut o: OtherPayload, p: JobPhase) -> bool {
     let _t1 = r.shared_tag.as_ref();
     let _t2 = o.shared_tag.as_ref();
     let _t3 = r.shared_tag.is_some();
+    let _t4 = h.req.shared_tag.as_deref();
     let _u = r.unique_flag;
+    let _ambig = &make_untyped().shared_tag;
     let ReadRequest { start_line, .. } = r;
     let _ = start_line;
     let _q = JobPhase::Queued { priority: 2 };
@@ -93,6 +109,43 @@ pub fn use_types(mut r: ReadRequest, mut o: OtherPayload, p: JobPhase) -> bool {
         JobPhase::Queued { priority } => priority > 0,
         JobPhase::Idle => false,
     }
+}
+
+pub struct C1 { pub common_flag: bool }
+pub struct C2 { pub common_flag: bool }
+pub struct C3 { pub common_flag: bool }
+pub struct C4 { pub common_flag: bool }
+pub struct C5 { pub common_flag: bool }
+pub struct C6 { pub common_flag: bool }
+pub struct C7 { pub common_flag: bool }
+pub struct C8 { pub common_flag: bool }
+pub struct C9 { pub common_flag: bool }
+
+pub struct BigSpec {
+    pub f1: u32,
+    pub f2: u32,
+    pub f3: u32,
+    pub f4: u32,
+    pub f5: u32,
+    pub f6: u32,
+    pub f7: u32,
+    pub f8: u32,
+    pub f9: u32,
+    #[serde(default)]
+    pub common_flag: bool,
+}
+
+impl BigSpec {
+    pub fn check(&self) -> bool {
+        self.common_flag
+    }
+}
+
+fn unknown_common_source() -> C1 { C1 { common_flag: false } }
+
+pub fn use_big_spec(big: &BigSpec) -> bool {
+    let _a = unknown_common_source().common_flag;
+    big.common_flag && big.f1 > 0
 }
 
 #[cfg(test)]
@@ -246,6 +299,41 @@ fn very_verbose_function_name_with_many_characters(_s: &str, _n: usize) -> i32 {
 fn check_fallible(v: i32) -> Result<i32, &'static str> {
     Ok(v)
 }
+
+struct PipelineStep;
+impl PipelineStep {
+    fn and_custom(&self, _s: &str) -> &Self { self }
+    fn finish_step(&self) -> String { String::new() }
+}
+fn parse_payload(_s: &str) -> Result<String, &'static str> { Ok(String::new()) }
+fn step_one(_s: &str) -> PipelineStep { PipelineStep }
+
+pub fn chain_and_trivial_showcase(
+    map: &HashMap<String, String>,
+    p: &str,
+    opt: Option<&str>,
+) -> Result<String, &'static str> {
+    let strict = map
+        .get("strict")
+        .and_then(|s| s.get(..1))
+        .unwrap_or("default");
+    let parsed = parse_payload(p)
+        .map_err(|e| format!("err: {e}"))
+        .unwrap_or_default();
+    let chained = step_one(p).and_custom(strict).finish_step();
+    let _d = opt.as_deref();
+    let _r = opt.as_ref();
+    let _e = opt.ok_or("missing").ok_or_else(|| "fallback");
+    let _msg = format!("{strict}:{parsed}:{chained}");
+    let _pb = std::path::PathBuf::from(p).to_string();
+    let _s1: Result<(), &str> = Ok(());
+    let _s2: Result<(), &str> = Err("nope");
+    let checked = check_fallible(
+        parsed.len() as i32,
+    )?;
+    let _ = checked;
+    Ok(chained.to_owned())
+}
 "#,
     )
     .unwrap();
@@ -356,50 +444,104 @@ async fn shape_fields_counts_ambiguity_enums_traits_file_qual_and_not_found() {
     assert_eq!(res["result"]["isError"], false);
     let text = res["result"]["content"][0]["text"].as_str().unwrap();
 
-    // Fields + serde attrs
+    // Fields + serde attrs on compact single lines:
+    // `  name: Type  [attrs]  c<N> r<N> w<N> p<N> (+M unattributed)?`
     assert!(
-        text.contains("start_line: usize")
-            && text.contains("#[serde(rename = \"startLine\", default)]")
-            && text.contains("shared_tag: Option<String>")
-            && text.contains("unique_flag: bool"),
-        "missing fields/serde attrs:\n{text}"
-    );
-
-    // Exact vs AMBIGUOUS(2) rules:
-    // - start_line: Construct(Self in impl + ReadRequest { .. }) = 2 (test hidden by excludeTests), Pattern = 1
-    // - unique_flag: Construct = 2, reads = 1 (`self.unique_flag` + `r.unique_flag` => 2)
-    // - shared_tag: Construct = 2, self reads = 1, self writes = 1, plus external reads(3) + write(1) under AMBIGUOUS(2), capped at 2 ambig sites!
-    assert!(
-        text.contains("constructs 2")
-            && text.contains("patterns 1")
-            && text.contains("AMBIGUOUS(2)"),
-        "missing expected counts or AMBIGUOUS(2):\n{text}"
+        text.contains("3 fields · constructed in 2 places · 3 impl methods")
+            && text.contains("start_line: usize  #[serde(rename = \"startLine\", default)]  c2 r0 w0 p1")
+            && text.contains("shared_tag: Option<String>  #[serde(skip_serializing_if = \"Option::is_none\")]  c2 r4 w2 p0 (+1 unattributed)")
+            && text.contains("unique_flag: bool  c2 r3 w0 p0"),
+        "unexpected compact field lines or attribution counts:\n{text}"
     );
     assert!(
-        !text.contains("src/models.rs:88"),
-        "excludeTests default must hide test construct at line 88:\n{text}"
+        !text.contains("src/models.rs:138") && !text.contains("hidden_test_usage"),
+        "excludeTests default must hide test construct:\n{text}"
     );
     assert!(
         !text.contains("in OtherPayload::own_tag"),
         "self.shared_tag inside OtherPayload must not pollute ReadRequest:\n{text}"
     );
-
-    let ambig_sites_for_read_request = text
+    assert!(
+        !text.contains("AMBIGUOUS"),
+        "AMBIGUOUS sites must NEVER be listed inline (artifact only):\n{text}"
+    );
+    // <= 8 fields -> max 2 attributed sites inline per field
+    let inline_site_lines = text
         .lines()
-        .filter(|l| l.contains("AMBIGUOUS(2)") && (l.contains("read?") || l.contains("write?")))
+        .filter(|l| l.starts_with("    ") && l.contains(" [E"))
         .count();
     assert!(
-        (1..=2).contains(&ambig_sites_for_read_request),
-        "expected 1..=2 AMBIGUOUS(2) sites, got {ambig_sites_for_read_request}:\n{text}"
+        (4..=10).contains(&inline_site_lines),
+        "expected max 2 attributed sites per field/variant, got {inline_site_lines}:\n{text}"
     );
 
     // Enum variants + methods + trait impls
     assert!(
-        text.contains("Queued")
+        text.contains("enum JobPhase")
+            && text.contains("2 variants · constructed in 2 places · 0 impl methods")
+            && text.contains("Queued")
             && text.contains("Idle")
             && text.contains("methods (3): validate, build_default, touch_self")
             && text.contains("impls: Validatable"),
         "missing enum variants, methods, or trait impls:\n{text}"
+    );
+
+    // Verify artifact contains AMBIGUOUS(2) site even though omitted inline
+    let rr_disp = hub
+        .dispatch(
+            "read",
+            json!({ "view": "shape", "targets": ["ReadRequest"] }),
+        )
+        .await;
+    let rr_handle = rr_disp.artifact.as_deref().expect("rr artifact");
+    let rr_map = render_compact("read", &hub.dispatch("read", json!({ "target": rr_handle })).await);
+    assert!(
+        rr_map.contains("AMBIGUOUS(2)"),
+        "AMBIGUOUS(2) sites must still be stored in artifact:\n{rr_map}"
+    );
+    verify_artifact_refs(&hub, rr_handle, &["E1", "E2", "E3"]).await;
+
+    // 1b. Large type (>8 fields): no sites by default, ~common name cutoff when k > 8, include="sites" shows sites, budget truncates cleanly with +N more fields
+    let big_default = hub
+        .dispatch(
+            "read",
+            json!({ "view": "shape", "targets": ["BigSpec"], "budget": 4000 }),
+        )
+        .await;
+    assert!(!big_default.is_error(), "{}", big_default.summary);
+    let big_text = render_compact("read", &big_default);
+    assert!(
+        big_text.contains("10 fields · constructed in 0 places · 1 impl method")
+            && big_text.contains("common_flag: bool  #[serde(default)]  c0 r2 w0 p0  ~common name")
+            && !big_text.contains("unattributed")
+            && !big_text.contains("use_big_spec [E"),
+        "expected >8 fields to omit inline sites and mark k>8 field '~common name':\n{big_text}"
+    );
+
+    let big_sites = hub
+        .dispatch(
+            "read",
+            json!({ "view": "shape", "targets": ["BigSpec"], "include": "sites", "budget": 4000 }),
+        )
+        .await;
+    assert!(!big_sites.is_error(), "{}", big_sites.summary);
+    let big_sites_text = render_compact("read", &big_sites);
+    assert!(
+        big_sites_text.contains("use_big_spec") && !big_sites_text.contains("unknown_common_source"),
+        "include='sites' should show attributed sites inline without AMBIGUOUS sites:\n{big_sites_text}"
+    );
+
+    let big_tight = hub
+        .dispatch(
+            "read",
+            json!({ "view": "shape", "targets": ["BigSpec"], "budget": 420 }),
+        )
+        .await;
+    assert!(!big_tight.is_error(), "{}", big_tight.summary);
+    let big_tight_text = render_compact("read", &big_tight);
+    assert!(
+        big_tight_text.contains("more fields in artifact"),
+        "tight budget must report '+N more fields':\n{big_tight_text}"
     );
 
     // Session cache must NOT deduplicate shape calls
@@ -418,16 +560,6 @@ async fn shape_fields_counts_ambiguity_enums_traits_file_qual_and_not_found() {
     .await;
     let text2 = res2["result"]["content"][0]["text"].as_str().unwrap();
     assert!(!text2.contains("Unchanged since earlier read"));
-
-    // Verify artifact refs resolve
-    let shape_disp = hub
-        .dispatch(
-            "read",
-            json!({ "view": "shape", "targets": ["ReadRequest"] }),
-        )
-        .await;
-    let shape_handle = shape_disp.artifact.as_deref().expect("shape artifact");
-    verify_artifact_refs(&hub, shape_handle, &["E1", "E2", "E3"]).await;
 
     // 2. Unknown type -> "not found" + up to 5 nearest suggestions (prefix / case / normalize_ident)
     let nf = hub
@@ -678,6 +810,76 @@ async fn timeline_handle_read_batch_filter_controls_csharp_and_artifacts() {
     assert_eq!(
         read_tool["inputSchema"]["properties"]["events"]["type"],
         Value::String("array".into())
+    );
+
+    // 5. Timeline noise reduction: chain collapse, trivial call drop, events override on trivial calls, and [E<n>] statement dedup
+    let tl_clean = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "timeline",
+                "target": "chain_and_trivial_showcase",
+                "budget": 4000
+            }),
+        )
+        .await;
+    assert!(!tl_clean.is_error(), "{}", tl_clean.summary);
+    let clean_text = render_compact("read", &tl_clean);
+    let call_lines: Vec<&str> = clean_text
+        .lines()
+        .filter(|l| l.starts_with(':') && l.contains("CALL"))
+        .collect();
+    assert_eq!(
+        call_lines.len(),
+        3,
+        "expected exactly 3 non-trivial CALL lines (parse_payload, step_one..finish_step, check_fallible):\n{clean_text}"
+    );
+    assert!(
+        clean_text.contains("parse_payload(p)")
+            && clean_text.contains("step_one(p).and_custom(strict).finish_step()")
+            && clean_text.contains("check_fallible(")
+            && !clean_text.contains("CLOSURE")
+            && !clean_text.contains("and_custom(strict)\n")
+            && !clean_text.contains("unwrap_or")
+            && !clean_text.contains("format!")
+            && !clean_text.contains("PathBuf::from")
+            && !clean_text.contains("to_owned")
+            && !clean_text.contains("as_deref")
+            && !clean_text.contains("ok_or"),
+        "unexpected chain/trivial filtering:\n{clean_text}"
+    );
+    // Multi-line `check_fallible(...) ?`: CALL line has [E<n>] and following `?` line shares it (omits duplicate [E<n>])
+    let ev_refs_after_fallible: Vec<&str> = clean_text
+        .lines()
+        .skip_while(|l| !l.contains("check_fallible"))
+        .take(2)
+        .collect();
+    assert_eq!(ev_refs_after_fallible.len(), 2);
+    assert!(
+        ev_refs_after_fallible[0].contains("[E")
+            && !ev_refs_after_fallible[1].contains("[E"),
+        "consecutive lines in one statement must not repeat [E<n>]:\n{clean_text}"
+    );
+
+    // Filtering by trivial call names still finds them!
+    let tl_trivial_match = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "timeline",
+                "target": "chain_and_trivial_showcase",
+                "events": ["unwrap_or", "format!", "PathBuf::from"],
+                "budget": 4000
+            }),
+        )
+        .await;
+    assert!(!tl_trivial_match.is_error(), "{}", tl_trivial_match.summary);
+    let tm_text = render_compact("read", &tl_trivial_match);
+    assert!(
+        tm_text.contains("unwrap_or(\"default\")")
+            && tm_text.contains("format!")
+            && tm_text.contains("PathBuf::from(p)"),
+        "events filter must still find trivial calls when asked by name:\n{tm_text}"
     );
 
     hub.shutdown().await;

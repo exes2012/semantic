@@ -602,3 +602,168 @@ fn find_def_ast_node<'a>(root: Node<'a>, def: &Def, is_csharp: bool) -> Option<N
 
     best_exact.or_else(|| best_enclosing.map(|(_, n)| n))
 }
+
+/// Extracts a nominal type name from a Rust or C# type annotation string, unwrapping
+/// references, pointers, lifetimes, Deref/smart-pointer wrappers, and C# nullability.
+pub(super) fn extract_syntactic_type_name(raw: &str, impl_type: Option<&str>) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    loop {
+        let trimmed = s.trim();
+        let next = if let Some(rest) = trimmed.strip_prefix('&') {
+            let rest = rest.trim_start();
+            let rest = if rest.starts_with('\'') {
+                rest.split_once(char::is_whitespace)
+                    .map(|(_, after)| after.trim_start())
+                    .unwrap_or("")
+            } else {
+                rest
+            };
+            rest.strip_prefix("mut")
+                .filter(|after| after.is_empty() || after.starts_with(|c: char| c.is_whitespace()))
+                .map(str::trim_start)
+                .unwrap_or(rest)
+        } else if let Some(rest) = trimmed
+            .strip_prefix("*const")
+            .or_else(|| trimmed.strip_prefix("*mut"))
+        {
+            rest.trim_start()
+        } else if let Some(inner) = trimmed.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+            inner.trim()
+        } else if let Some(inner) = trimmed.strip_suffix('?') {
+            inner.trim()
+        } else {
+            break;
+        };
+        if next.is_empty() || next == s {
+            break;
+        }
+        s = next;
+    }
+
+    if let Some((head, inner)) = split_outer_generic_arg(s) {
+        let head_tail = head
+            .rsplit("::")
+            .next()
+            .unwrap_or(head)
+            .rsplit('.')
+            .next()
+            .unwrap_or(head)
+            .trim();
+        if matches!(
+            head_tail,
+            "Box"
+                | "Arc"
+                | "Rc"
+                | "Ref"
+                | "RefMut"
+                | "MutexGuard"
+                | "RwLockReadGuard"
+                | "RwLockWriteGuard"
+                | "Pin"
+                | "Cow"
+                | "NonNull"
+        ) {
+            if let Some(arg) = last_generic_type_arg(inner) {
+                return extract_syntactic_type_name(arg, impl_type);
+            }
+        }
+        s = head;
+    }
+
+    let before_gen = s.split('<').next().unwrap_or(s).trim();
+    let tail = before_gen
+        .rsplit("::")
+        .next()
+        .unwrap_or(before_gen)
+        .rsplit('.')
+        .next()
+        .unwrap_or(before_gen)
+        .trim();
+    if tail.is_empty()
+        || tail.chars().any(char::is_whitespace)
+        || matches!(
+            tail,
+            "_" | "var"
+                | "dynamic"
+                | "object"
+                | "string"
+                | "bool"
+                | "str"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "isize"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "usize"
+                | "f32"
+                | "f64"
+                | "char"
+                | "int"
+                | "uint"
+                | "long"
+                | "ulong"
+                | "short"
+                | "ushort"
+                | "byte"
+                | "sbyte"
+                | "float"
+                | "double"
+                | "decimal"
+                | "void"
+        )
+    {
+        return None;
+    }
+    if tail == "Self" {
+        return impl_type.map(ToString::to_string);
+    }
+    Some(tail.to_string())
+}
+
+fn split_outer_generic_arg(s: &str) -> Option<(&str, &str)> {
+    let open = s.find('<')?;
+    let close = s.rfind('>')?;
+    if close <= open || close + 1 != s.len() {
+        return None;
+    }
+    Some((s[..open].trim(), s[open + 1..close].trim()))
+}
+
+fn last_generic_type_arg(inner: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    let mut last_start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => last_start = idx + 1,
+            _ => {}
+        }
+    }
+    let tail = inner[last_start..].trim();
+    (!tail.is_empty()).then_some(tail)
+}
+
+pub(super) fn finish_receiver_hint(
+    base_type: String,
+    mut chain_rev: Vec<String>,
+) -> super::model::ReceiverHint {
+    if chain_rev.is_empty() {
+        super::model::ReceiverHint::Exact(base_type)
+    } else {
+        chain_rev.reverse();
+        super::model::ReceiverHint::Chain {
+            base_type,
+            fields: chain_rev,
+        }
+    }
+}

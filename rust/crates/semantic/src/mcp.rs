@@ -424,7 +424,7 @@ pub fn tool_schemas() -> Value {
                         "description": "Parallel batch list of targets to read in one call (files, symbols, line ranges, build log slices), OR target symbols/types/functions for investigation views (connect: 2-8 symbols/keys, shape: 1-6 types, compare: 2-4 functions)."
                     },
                     "view": { "type": "string", "description": "auto | outline | skeleton | range | content | signature | body | callers | callees | references | implementations | diagnostics | members | hierarchy | impact | connect | shape | compare | timeline | '40-80'" },
-                    "include": { "type": "string", "description": "For implementations/callers/callees/references: 'body' (enclosing/impl block up to maxLines) or 'context' (+/- contextLines around each site); for view='compare': 'diff' (default) or 'all'; for view='shape': optional 'fields'." },
+                    "include": { "type": "string", "description": "For implementations/callers/callees/references: 'body' (enclosing/impl block up to maxLines) or 'context' (+/- contextLines around each site); for view='compare': 'diff' (default) or 'all'; for view='shape': optional 'fields' or 'sites'." },
                     "events": {
                         "type": "array",
                         "items": { "type": "string" },

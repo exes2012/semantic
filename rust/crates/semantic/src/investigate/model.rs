@@ -52,12 +52,22 @@ pub enum OccKind {
     Literal,
 }
 
+/// Local syntactic type hint inferred for a `FieldRead` or `FieldWrite` receiver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReceiverHint {
+    /// Immediate receiver expression has known local type (e.g. `self`, `spec: &ProjectSpec`).
+    Exact(String),
+    /// Base expression has known type `base_type`, followed by dotted field accesses (`base.f1.f2`).
+    Chain { base_type: String, fields: Vec<String> },
+}
+
 /// A syntactic reference/occurrence inside an enclosing definition body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Occ {
     pub kind: OccKind,
     pub name: String,
     pub qualifier: Option<String>,
+    pub receiver_hint: Option<Box<ReceiverHint>>,
     pub key_arg: bool,
     pub construct_fields: Vec<String>,
     pub file: String,
@@ -148,6 +158,7 @@ pub(super) struct LocalOcc {
     pub kind: OccKind,
     pub name: String,
     pub qualifier: Option<String>,
+    pub receiver_hint: Option<Box<ReceiverHint>>,
     pub key_arg: bool,
     pub construct_fields: Vec<String>,
     pub line: usize,

@@ -38,10 +38,13 @@ struct TimelineParams {
 #[derive(Clone)]
 pub(super) struct TimelineEvent {
     pub(super) line: usize,
+    pub(super) stmt_id: usize,
     pub(super) depth: usize,
     pub(super) kind: &'static str,
     pub(super) text: String,
     pub(super) is_async_boundary: bool,
+    pub(super) is_trivial: bool,
+    pub(super) match_names: Vec<String>,
     pub(super) parent: Option<usize>,
 }
 
@@ -69,30 +72,97 @@ enum TimelineRow {
 #[derive(Default)]
 pub(super) struct EventCollector {
     pub(super) events: Vec<TimelineEvent>,
+    next_stmt_id: usize,
 }
 
 impl EventCollector {
+    pub(super) fn alloc_stmt(&mut self) -> usize {
+        self.next_stmt_id += 1;
+        self.next_stmt_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn push_event(
         &mut self,
         line: usize,
+        stmt_id: usize,
         depth: usize,
         kind: &'static str,
         raw_text: String,
         is_async_boundary: bool,
+        is_trivial: bool,
+        match_names: Vec<String>,
         parent: Option<usize>,
     ) -> usize {
         let idx = self.events.len();
         let text = clip_chars(&compact_ws(&raw_text), MAX_TIMELINE_TEXT_CHARS);
         self.events.push(TimelineEvent {
             line,
+            stmt_id,
             depth,
             kind,
             text,
             is_async_boundary,
+            is_trivial,
+            match_names,
             parent,
         });
         idx
     }
+    pub(super) fn mark_trivial_only_closures_after(&mut self, start_idx: usize) {
+        let len = self.events.len();
+        for i in start_idx..len {
+            if self.events[i].kind != "CLOSURE" {
+                continue;
+            }
+            let has_meaningful_child = ((i + 1)..len).any(|j| {
+                !self.events[j].is_trivial && self.is_descendant(j, i)
+            });
+            if !has_meaningful_child {
+                self.events[i].is_trivial = true;
+            }
+        }
+    }
+
+    fn is_descendant(&self, mut idx: usize, ancestor: usize) -> bool {
+        while let Some(p) = self.events[idx].parent {
+            if p == ancestor {
+                return true;
+            }
+            if p < ancestor {
+                return false;
+            }
+            idx = p;
+        }
+        false
+    }
+}
+
+pub(super) fn is_trivial_timeline_call(callee_display: &str, tail_name: &str) -> bool {
+    if super::is_stop_name(tail_name) {
+        return true;
+    }
+    if matches!(
+        tail_name,
+        "as_deref"
+            | "as_ref"
+            | "and_then"
+            | "unwrap_or"
+            | "unwrap_or_default"
+            | "unwrap_or_else"
+            | "map_err"
+            | "ok_or"
+            | "ok_or_else"
+            | "to_owned"
+            | "to_string"
+            | "format!"
+            | "Some"
+            | "Ok"
+            | "Err"
+    ) {
+        return true;
+    }
+    matches!(callee_display, "PathBuf::from" | "std::path::PathBuf::from")
 }
 
 /// Executes `read(view="timeline", ...)` via an on-demand tree-sitter parse of one function body.
@@ -136,10 +206,11 @@ pub(super) async fn run_timeline(params: &Value, ctx: &WorkspaceContext) -> Agen
             let bytes = src.as_bytes();
             let mut collector = EventCollector::default();
             if let Some(body) = fn_node.child_by_field_name("body") {
+                let root_stmt = collector.alloc_stmt();
                 if is_cs {
-                    visit_csharp(&mut collector, body, bytes, 0, None);
+                    visit_csharp(&mut collector, body, bytes, 0, root_stmt, None);
                 } else {
-                    visit_rust(&mut collector, body, bytes, 0, None);
+                    visit_rust(&mut collector, body, bytes, 0, root_stmt, None);
                 }
             }
             collector.events
@@ -152,8 +223,10 @@ pub(super) async fn run_timeline(params: &Value, ctx: &WorkspaceContext) -> Agen
         Err(err) => return AgentResult::error(format!("Timeline AST worker failed: {err}")),
     };
 
-    let has_async_boundary = events_all.iter().any(|e| e.is_async_boundary);
     let filtered = apply_event_filter(&events_all, &parsed.events);
+    let has_async_boundary = filtered
+        .iter()
+        .any(|item| matches!(item, FilteredItem::Event(e) if e.is_async_boundary));
     let (rows, evidence, def_ev_id) = build_timeline_rows_and_evidence(
         &ctx.anchor().root,
         &def,
@@ -398,7 +471,11 @@ fn apply_event_filter<'a>(
     filters: &[String],
 ) -> Vec<FilteredItem<'a>> {
     if filters.is_empty() {
-        return events.iter().map(FilteredItem::Event).collect();
+        return events
+            .iter()
+            .filter(|ev| !ev.is_trivial)
+            .map(FilteredItem::Event)
+            .collect();
     }
     let lower_filters: Vec<String> = filters.iter().map(|s| s.to_ascii_lowercase()).collect();
     let mut keep = vec![false; events.len()];
@@ -407,10 +484,15 @@ fn apply_event_filter<'a>(
     for (idx, ev) in events.iter().enumerate() {
         let kind_l = ev.kind.to_ascii_lowercase();
         let text_l = ev.text.to_ascii_lowercase();
-        if lower_filters
-            .iter()
-            .any(|f| kind_l.contains(f) || text_l.contains(f))
-        {
+        let matched = lower_filters.iter().any(|f| {
+            kind_l.contains(f)
+                || text_l.contains(f)
+                || ev
+                    .match_names
+                    .iter()
+                    .any(|m| m.to_ascii_lowercase().contains(f))
+        });
+        if matched {
             matched_roots.insert(idx);
             let mut cur = Some(idx);
             while let Some(i) = cur {
@@ -485,18 +567,27 @@ fn build_timeline_rows_and_evidence(
     });
 
     let mut line_to_ev: HashMap<usize, String> = HashMap::new();
+    let mut stmt_to_ev: HashMap<usize, String> = HashMap::new();
+    let mut last_printed_ev: Option<String> = None;
     let mut rows = Vec::with_capacity(items.len());
     for item in items {
         match item {
             FilteredItem::Ellipsis { line, depth } => {
+                last_printed_ev = None;
                 rows.push(TimelineRow::Ellipsis {
                     line: *line,
                     depth: *depth,
                 });
             }
             FilteredItem::Event(ev) => {
-                let ev_id = if let Some(existing) = line_to_ev.get(&ev.line) {
-                    Some(existing.clone())
+                let existing = stmt_to_ev
+                    .get(&ev.stmt_id)
+                    .or_else(|| line_to_ev.get(&ev.line))
+                    .cloned();
+                let resolved_ev = if let Some(id) = existing {
+                    line_to_ev.entry(ev.line).or_insert_with(|| id.clone());
+                    stmt_to_ev.entry(ev.stmt_id).or_insert_with(|| id.clone());
+                    Some(id)
                 } else if evidence.len() < MAX_TIMELINE_EVIDENCE {
                     let id = format!("E{}", evidence.len() + 1);
                     let ctx = extract_source_window(
@@ -519,16 +610,28 @@ fn build_timeline_rows_and_evidence(
                         target_context: None,
                     });
                     line_to_ev.insert(ev.line, id.clone());
+                    stmt_to_ev.insert(ev.stmt_id, id.clone());
                     Some(id)
                 } else {
                     None
+                };
+
+                // Rule 8: emit `[E<n>]` only when adding distinct evidence vs preceding consecutive row.
+                let display_ev = match resolved_ev {
+                    Some(ref id) if last_printed_ev.as_deref() == Some(id.as_str()) => None,
+                    other => {
+                        if other.is_some() {
+                            last_printed_ev = other.clone();
+                        }
+                        other
+                    }
                 };
                 rows.push(TimelineRow::Event {
                     line: ev.line,
                     depth: ev.depth,
                     kind: ev.kind,
                     text: ev.text.clone(),
-                    ev_id,
+                    ev_id: display_ev,
                 });
             }
         }

@@ -829,8 +829,8 @@ async fn measure_rust_dxf_connect_views() {
     let ts = &ds["timings"];
     let shape_rendered = ds["content"].as_str().unwrap();
     println!(
-        "SHAPE_TIMINGS indexMs={} totalMs={}",
-        ts["indexMs"], ts["totalMs"]
+        "SHAPE_TIMINGS indexMs={} totalMs={} chars={}",
+        ts["indexMs"], ts["totalMs"], shape_rendered.chars().count()
     );
     println!("=== SHAPE ===\n{shape_rendered}\n=== END SHAPE ===");
 
@@ -848,8 +848,8 @@ async fn measure_rust_dxf_connect_views() {
     let tt = &dt["timings"];
     let timeline_rendered = dt["content"].as_str().unwrap();
     println!(
-        "TIMELINE_TIMINGS indexMs={} totalMs={}",
-        tt["indexMs"], tt["totalMs"]
+        "TIMELINE_TIMINGS indexMs={} totalMs={} chars={}",
+        tt["indexMs"], tt["totalMs"], timeline_rendered.chars().count()
     );
     println!("=== TIMELINE ===\n{timeline_rendered}\n=== END TIMELINE ===");
 

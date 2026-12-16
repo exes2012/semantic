@@ -9,14 +9,18 @@ use crate::types::AgentResult;
 use super::artifact::{
     store_investigation_artifact, CandidateRecord, ResolvedTargetRecord,
 };
-use super::model::{Def, DefId, DefKind, Occ, OccKind};
+use super::model::{Def, DefId, DefKind, Occ, OccKind, ReceiverHint};
 use super::resolve::{
-    def_kind_label, extract_targets_param, is_type_def_kind, param_bool, param_str, param_usize,
-    resolve_defs_on_index, suggest_nearest_defs, DEFAULT_BUDGET, MAX_BUDGET, MIN_BUDGET,
+    def_kind_label, extract_syntactic_type_name, extract_targets_param, is_type_def_kind,
+    param_bool, param_str, param_usize, resolve_defs_on_index, suggest_nearest_defs,
+    DEFAULT_BUDGET, MAX_BUDGET, MIN_BUDGET,
 };
 use super::shape_render::{build_evidence_and_lines, render_shape_text};
 use super::FactIndex;
 
+pub(super) const AMBIG_TYPE_CUTOFF: usize = 8;
+pub(super) const SMALL_TYPE_INLINE_SITE_LIMIT: usize = 8;
+pub(super) const MAX_INLINE_SITES_PER_MEMBER: usize = 2;
 const MAX_EXACT_SITES_PER_KIND: usize = 3;
 const MAX_AMBIG_SITES_PER_FIELD: usize = 2;
 
@@ -26,6 +30,7 @@ pub(super) struct ShapeParams {
     pub(super) exclude_tests: bool,
     pub(super) budget: usize,
     pub(super) fields_only: bool,
+    pub(super) include_sites: bool,
 }
 
 #[derive(Clone)]
@@ -69,6 +74,7 @@ pub(super) struct VariantShapeData {
 
 pub(super) struct TypeShapeData {
     pub(super) type_def: Def,
+    pub(super) construct_places_count: usize,
     pub(super) fields: Vec<FieldShapeData>,
     pub(super) variants: Vec<VariantShapeData>,
     pub(super) methods: Vec<String>,
@@ -81,10 +87,19 @@ pub(super) struct ShapeLookupOutput {
     pub(super) not_found: Vec<(String, Vec<String>)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShapeLineRole {
+    Header,
+    Field,
+    Variant,
+    Site,
+    Meta,
+}
+
 #[derive(Clone)]
 pub(super) struct ShapeLine {
     pub(super) text: String,
-    pub(super) essential: bool,
+    pub(super) role: ShapeLineRole,
 }
 
 /// Executes `read(view="shape", ...)` against the cached workspace `FactIndex`.
@@ -112,6 +127,7 @@ pub(super) async fn run_shape(params: &Value, ctx: &WorkspaceContext) -> AgentRe
         &ctx.anchor().root,
         &lookup,
         parsed.fields_only,
+        parsed.include_sites,
     );
 
     let artifact_res = store_investigation_artifact(
@@ -179,11 +195,13 @@ fn parse_shape_params(params: &Value) -> Result<ShapeParams, String> {
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     let fields_only = matches!(include.as_str(), "fields" | "summary");
+    let include_sites = include == "sites";
     Ok(ShapeParams {
         targets,
         exclude_tests,
         budget,
         fields_only,
+        include_sites,
     })
 }
 
@@ -239,15 +257,24 @@ fn collect_shape_data(
         };
     }
 
-    // Count how many indexed types declare each field/variant name (respecting exclude_tests).
+    // Count how many indexed types declare each field/variant name (respecting exclude_tests),
+    // and build `(ContainerType, FieldName) -> SyntacticBaseType` for chained field attribution.
     let mut field_type_counts: HashMap<&str, usize> = HashMap::new();
     let mut variant_enum_counts: HashMap<&str, usize> = HashMap::new();
+    let mut field_decl_types: HashMap<(&str, &str), String> = HashMap::new();
     for d in index.defs() {
         if exclude_tests && d.test {
             continue;
         }
         if matches!(d.kind, DefKind::Field | DefKind::Property) {
             *field_type_counts.entry(d.name.as_str()).or_insert(0) += 1;
+            if let (Some(container), Some(dt)) = (d.container.as_deref(), d.decl_type.as_deref()) {
+                if let Some(base) = extract_syntactic_type_name(dt, Some(container)) {
+                    field_decl_types
+                        .entry((container, d.name.as_str()))
+                        .or_insert(base);
+                }
+            }
         } else if d.kind == DefKind::Variant {
             *variant_enum_counts.entry(d.name.as_str()).or_insert(0) += 1;
         }
@@ -275,6 +302,7 @@ fn collect_shape_data(
         }
     }
 
+    let mut type_construct_places: HashMap<&str, HashSet<(&str, usize)>> = HashMap::new();
     let mut construct_by_type_and_field: HashMap<(&str, &str), Vec<&Occ>> = HashMap::new();
     let mut pattern_by_type_and_field: HashMap<(&str, &str), Vec<&Occ>> = HashMap::new();
     let mut variant_constructs: HashMap<&str, Vec<&Occ>> = HashMap::new();
@@ -292,14 +320,19 @@ fn collect_shape_data(
             }
             match occ.kind {
                 OccKind::Construct => {
-                    if !occ.construct_fields.is_empty() && target_type_names.contains(occ.name.as_str())
-                    {
-                        for cf in &occ.construct_fields {
-                            if target_field_names.contains(cf.as_str()) {
-                                construct_by_type_and_field
-                                    .entry((occ.name.as_str(), cf.as_str()))
-                                    .or_default()
-                                    .push(occ);
+                    if target_type_names.contains(occ.name.as_str()) {
+                        type_construct_places
+                            .entry(occ.name.as_str())
+                            .or_default()
+                            .insert((occ.file.as_str(), occ.line));
+                        if !occ.construct_fields.is_empty() {
+                            for cf in &occ.construct_fields {
+                                if target_field_names.contains(cf.as_str()) {
+                                    construct_by_type_and_field
+                                        .entry((occ.name.as_str(), cf.as_str()))
+                                        .or_default()
+                                        .push(occ);
+                                }
                             }
                         }
                     }
@@ -389,6 +422,7 @@ fn collect_shape_data(
                 fdef,
                 exclude_tests,
                 field_type_counts.get(fdef.name.as_str()).copied().unwrap_or(1).max(1),
+                &field_decl_types,
                 construct_by_type_and_field
                     .get(&(type_def.name.as_str(), fdef.name.as_str()))
                     .map(Vec::as_slice)
@@ -418,6 +452,15 @@ fn collect_shape_data(
             ));
         }
 
+        let construct_places_count = if type_def.kind == DefKind::Enum && fields_data.is_empty() {
+            variants_data.iter().map(|v| v.constructs_count).sum()
+        } else {
+            type_construct_places
+                .get(type_def.name.as_str())
+                .map(HashSet::len)
+                .unwrap_or(0)
+        };
+
         let mut traits = Vec::new();
         let mut seen_traits = HashSet::new();
         for tr in index.impl_traits_for(&type_def.name, exclude_tests) {
@@ -428,6 +471,7 @@ fn collect_shape_data(
 
         resolved_types.push(TypeShapeData {
             type_def: type_def.clone(),
+            construct_places_count,
             fields: fields_data,
             variants: variants_data,
             methods: method_names,
@@ -449,6 +493,7 @@ fn build_field_shape(
     fdef: &Def,
     exclude_tests: bool,
     k: usize,
+    field_decl_types: &HashMap<(&str, &str), String>,
     construct_occs: &[&Occ],
     pattern_occs: &[&Occ],
 ) -> FieldShapeData {
@@ -472,18 +517,15 @@ fn build_field_shape(
         if exclude_tests && enc.is_some_and(|e| e.test) {
             continue;
         }
-        let enc_container = enc.and_then(|e| e.container.as_deref());
-        let is_self_recv = matches!(occ.qualifier.as_deref(), Some("self" | "this"));
-
-        if is_self_recv {
-            if enc_container == Some(type_def.name.as_str()) {
+        if let Some(recv_ty) = resolve_occ_receiver_type(occ, index, field_decl_types) {
+            if recv_ty == type_def.name {
                 if occ.kind == OccKind::FieldWrite {
                     exact_writes.push(occ);
                 } else {
                     exact_reads.push(occ);
                 }
             }
-            // `self.field` inside another type's impl does not belong to `type_def`.
+            // Syntactically belongs to `recv_ty`, either this type or a sibling type.
             continue;
         }
 
@@ -624,6 +666,31 @@ fn build_variant_shape(
         construct_sites,
         pattern_sites,
         ambig_sites,
+    }
+}
+
+fn resolve_occ_receiver_type(
+    occ: &Occ,
+    index: &FactIndex,
+    field_decl_types: &HashMap<(&str, &str), String>,
+) -> Option<String> {
+    match occ.receiver_hint.as_deref() {
+        Some(ReceiverHint::Exact(ty)) => Some(ty.clone()),
+        Some(ReceiverHint::Chain { base_type, fields }) => {
+            let mut cur = base_type.as_str();
+            for fname in fields {
+                cur = field_decl_types.get(&(cur, fname.as_str()))?.as_str();
+            }
+            Some(cur.to_string())
+        }
+        None => {
+            if matches!(occ.qualifier.as_deref(), Some("self" | "this")) {
+                return index
+                    .def(occ.enclosing_def)
+                    .and_then(|d| d.container.clone());
+            }
+            None
+        }
     }
 }
 

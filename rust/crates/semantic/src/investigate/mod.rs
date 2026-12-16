@@ -6,6 +6,7 @@ mod config_keys;
 mod connect;
 mod connect_verify;
 mod extract_csharp;
+mod extract_csharp_body;
 mod extract_rust;
 mod extract_rust_body;
 mod graph;
@@ -32,6 +33,7 @@ use std::time::Instant;
 
 pub use model::{
     ConfigTok, ConfigTokKind, Def, DefId, DefKind, ImplTrait, IndexStats, Occ, OccKind,
+    ReceiverHint,
 };
 pub use normalize::normalize_ident;
 
@@ -418,6 +420,7 @@ impl FactIndex {
                     kind: lo.kind,
                     name: lo.name.clone(),
                     qualifier: lo.qualifier.clone(),
+                    receiver_hint: lo.receiver_hint.clone(),
                     key_arg: lo.key_arg,
                     construct_fields: lo.construct_fields.clone(),
                     file: rel_path.clone(),
