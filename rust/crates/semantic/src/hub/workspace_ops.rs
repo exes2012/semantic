@@ -223,6 +223,8 @@ impl Hub {
                 if dc.is_warm_fast() {
                     let _ = dc.call_tool("shutdown", json!({})).await;
                 }
+            } else if let Some(ts) = ctx.ts_backends.get(&key) {
+                ts.shutdown().await;
             }
         }
         AgentResult::ok(
@@ -498,6 +500,9 @@ impl Hub {
                         let _ = dc.call_tool("shutdown", json!({})).await;
                         stopped.push(unit.alias.clone());
                     }
+                } else if let Some(ts) = ctx.ts_backends.get(&key) {
+                    ts.shutdown().await;
+                    stopped.push(unit.alias.clone());
                 }
             }
         }

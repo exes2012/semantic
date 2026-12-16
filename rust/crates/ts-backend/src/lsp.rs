@@ -1,20 +1,26 @@
 //! Async LSP client for `typescript-language-server --stdio` with project-local `tsserver.js` resolution.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
+use rust_backend::job::WindowsJobObject;
 use rust_backend::protocol::{
     parse_diagnostics, read_frame, write_frame, RustDiagnostic,
 };
 use rust_backend::uri::{normalize_path, path_key, path_to_uri, uri_to_path};
 use serde_json::{json, Value};
-use tokio::io::BufReader;
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, Mutex, Notify};
+use tokio::task::JoinHandle;
+
+use crate::lsp_docs::OpenDocState;
+pub use crate::lsp_resolve::find_local_tsserver_path;
+use crate::lsp_resolve::{find_seed_ts_files, resolve_tsls_command};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -38,182 +44,98 @@ impl std::fmt::Display for TsLspError {
     }
 }
 
-struct OpenDocState {
-    path: PathBuf,
-    uri: String,
-    mtime: SystemTime,
-    len: u64,
-    content_hash: u64,
-    synced_at: Instant,
-    version: i32,
+type BoxedWriter = Box<dyn AsyncWrite + Send + Unpin>;
+
+pub(crate) struct SharedState {
+    pub(crate) stdin: Mutex<Option<BoxedWriter>>,
+    pub(crate) next_id: AtomicI64,
+    pub(crate) pending: StdMutex<HashMap<i64, oneshot::Sender<Result<Value, TsLspError>>>>,
+    pub(crate) open_docs: Mutex<HashMap<String, OpenDocState>>,
+    pub(crate) diagnostics: StdMutex<HashMap<String, Vec<RustDiagnostic>>>,
+    pub(crate) raw_diagnostics: StdMutex<HashMap<String, Vec<Value>>>,
+    pub(crate) diag_push_counts: StdMutex<HashMap<String, u32>>,
+    pub(crate) diag_notify: Notify,
+    pub(crate) warm: AtomicBool,
+    pub(crate) dead: AtomicBool,
+    pub(crate) warm_notify: Notify,
+    pub(crate) workspace_root: PathBuf,
 }
 
-struct SharedState {
-    stdin: Mutex<ChildStdin>,
-    child: Mutex<Option<Child>>,
-    next_id: AtomicI64,
-    pending: StdMutex<HashMap<i64, oneshot::Sender<Result<Value, TsLspError>>>>,
-    open_docs: Mutex<HashMap<String, OpenDocState>>,
-    diagnostics: StdMutex<HashMap<String, Vec<RustDiagnostic>>>,
-    raw_diagnostics: StdMutex<HashMap<String, Vec<Value>>>,
-    diag_push_counts: StdMutex<HashMap<String, u32>>,
-    diag_notify: Notify,
-    warm: AtomicBool,
-    dead: AtomicBool,
-    warm_notify: Notify,
-    workspace_root: PathBuf,
+struct ProcessState {
+    child: Option<Child>,
+    job: Option<WindowsJobObject>,
+    reader_task: Option<JoinHandle<()>>,
+    init_task: Option<JoinHandle<()>>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShutdownPhase {
+    GracefulRpc,
+    AbortTasks,
+    CloseJob,
+    KillChild,
+}
+
+#[cfg(test)]
+type ShutdownObserver = Arc<dyn Fn(ShutdownPhase) + Send + Sync>;
+
+/// Owned solely by `TsLspClient` (never captured by background reader/init tasks),
+/// so dropping the last `TsLspClient` immediately aborts background tasks, closes the
+/// Windows Job Object (`KILL_ON_JOB_CLOSE`), and kills the child process.
+pub(crate) struct TsLspOwner {
+    pub(crate) shared: Arc<SharedState>,
+    process: StdMutex<ProcessState>,
+    shutdown_lock: Mutex<()>,
+    shut_down: AtomicBool,
+    #[cfg(test)]
+    shutdown_observer: StdMutex<Option<ShutdownObserver>>,
+}
+
+impl TsLspOwner {
+    fn force_cleanup_process(&self) {
+        mark_dead_and_drain(&self.shared);
+        if let Ok(mut stdin_guard) = self.shared.stdin.try_lock() {
+            *stdin_guard = None;
+        }
+        if let Ok(mut proc_state) = self.process.lock() {
+            if let Some(h) = proc_state.init_task.take() {
+                h.abort();
+            }
+            if let Some(h) = proc_state.reader_task.take() {
+                h.abort();
+            }
+            // Close the Windows Job Object first to tear down the process tree, then kill direct child.
+            let _job = proc_state.job.take();
+            drop(_job);
+            if let Some(mut child) = proc_state.child.take() {
+                let _ = child.start_kill();
+            }
+        }
+    }
+}
+
+impl Drop for TsLspOwner {
+    fn drop(&mut self) {
+        self.force_cleanup_process();
+    }
 }
 
 #[derive(Clone)]
 pub struct TsLspClient {
-    shared: Arc<SharedState>,
+    pub(crate) owner: Arc<TsLspOwner>,
 }
 
-/// Locates project-local `node_modules/typescript/lib/tsserver.js` (checking workspace root + up to 2 parents).
-pub fn find_local_tsserver_path(workspace_root: &Path) -> Option<PathBuf> {
-    let mut cur = Some(workspace_root);
-    for _ in 0..3 {
-        let Some(dir) = cur else { break };
-        let candidate = dir
-            .join("node_modules")
-            .join("typescript")
-            .join("lib")
-            .join("tsserver.js");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        cur = dir.parent();
+fn mark_dead_and_drain(shared: &Arc<SharedState>) {
+    shared.dead.store(true, Ordering::Release);
+    shared.warm_notify.notify_waiters();
+    let waiters: Vec<_> = {
+        let mut guard = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain().map(|(_, tx)| tx).collect()
+    };
+    for tx in waiters {
+        let _ = tx.send(Err(TsLspError::Closed));
     }
-    None
-}
-
-/// Resolves `typescript-language-server` CLI JS entrypoint (so we spawn `node.exe` directly with clean kill).
-fn resolve_tsls_command(workspace_root: &Path) -> Result<(String, Vec<String>), TsLspError> {
-    // 1. Project-local node_modules
-    let mut cur = Some(workspace_root);
-    for _ in 0..3 {
-        let Some(dir) = cur else { break };
-        for rel in [
-            "node_modules/typescript-language-server/lib/cli.mjs",
-            "node_modules/typescript-language-server/lib/cli.js",
-        ] {
-            let p = dir.join(rel);
-            if p.is_file() {
-                return Ok((
-                    node_binary().to_string(),
-                    vec![p.to_string_lossy().into_owned(), "--stdio".to_string()],
-                ));
-            }
-        }
-        cur = dir.parent();
-    }
-
-    // 2. Global npm installation on Windows (`%APPDATA%\npm\node_modules\typescript-language-server\lib\cli.mjs`)
-    #[cfg(windows)]
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        for rel in [
-            "npm/node_modules/typescript-language-server/lib/cli.mjs",
-            "npm/node_modules/typescript-language-server/lib/cli.js",
-        ] {
-            let p = PathBuf::from(&appdata).join(rel);
-            if p.is_file() {
-                return Ok((
-                    node_binary().to_string(),
-                    vec![p.to_string_lossy().into_owned(), "--stdio".to_string()],
-                ));
-            }
-        }
-    }
-
-    // 3. Fallback to PATH wrapper
-    #[cfg(windows)]
-    {
-        Ok((
-            "cmd.exe".to_string(),
-            vec![
-                "/C".to_string(),
-                "typescript-language-server.cmd".to_string(),
-                "--stdio".to_string(),
-            ],
-        ))
-    }
-    #[cfg(not(windows))]
-    {
-        Ok((
-            "typescript-language-server".to_string(),
-            vec!["--stdio".to_string()],
-        ))
-    }
-}
-
-fn node_binary() -> &'static str {
-    if cfg!(windows) {
-        "node.exe"
-    } else {
-        "node"
-    }
-}
-
-/// Discovers up to 3 representative entry `.ts` files to seed `tsserver` so all `tsconfig` projects
-/// (e.g. `tsconfig.app.json`, `apps/web/tsconfig.app.json`, `apps/web-kit/tsconfig.app.json`) load immediately.
-fn find_seed_ts_files(workspace_root: &Path) -> Vec<PathBuf> {
-    let mut seeds = Vec::new();
-    let candidates = [
-        "src/main.ts",
-        "src/index.ts",
-        "src/app/app.component.ts",
-        "src/app/app.ts",
-        "apps/web/src/main.ts",
-        "apps/web-kit/src/main.ts",
-    ];
-    for rel in candidates {
-        let p = workspace_root.join(rel);
-        if p.is_file() {
-            seeds.push(p);
-            if seeds.len() >= 3 {
-                return seeds;
-            }
-        }
-    }
-    if !seeds.is_empty() {
-        return seeds;
-    }
-    // Generic fallback: first 2 non-spec `.ts` files under `src/` or `apps/` or `libs/` or root.
-    for dir_name in ["src", "apps", "libs", "."] {
-        let base = if dir_name == "." {
-            workspace_root.to_path_buf()
-        } else {
-            workspace_root.join(dir_name)
-        };
-        if !base.is_dir() {
-            continue;
-        }
-        let walker = ignore::WalkBuilder::new(&base)
-            .max_depth(Some(4))
-            .hidden(true)
-            .git_ignore(true)
-            .build();
-        for entry in walker.flatten() {
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                continue;
-            }
-            let p = entry.path();
-            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                let lower = name.to_ascii_lowercase();
-                if (lower.ends_with(".ts") || lower.ends_with(".tsx"))
-                    && !lower.ends_with(".d.ts")
-                    && !lower.ends_with(".spec.ts")
-                    && !lower.ends_with(".test.ts")
-                {
-                    seeds.push(p.to_path_buf());
-                    if seeds.len() >= 2 {
-                        return seeds;
-                    }
-                }
-            }
-        }
-    }
-    seeds
 }
 
 impl TsLspClient {
@@ -234,6 +156,28 @@ impl TsLspClient {
                 "Failed to spawn typescript-language-server ({prog}): {e}. Install via `npm i -g typescript-language-server typescript`."
             ))
         })?;
+
+        // Bind to a dedicated Windows Job Object (`KILL_ON_JOB_CLOSE`) so Node,
+        // `tsserver.js`, and `typingsInstaller` grandchildren terminate with the client.
+        let job = WindowsJobObject::new();
+        match job.as_ref() {
+            Some(j) => {
+                if !j.attach_child(&child) {
+                    eprintln!(
+                        "[ts-backend] warning: failed to attach TS LSP ({prog}, pid={:?}) to Windows Job Object",
+                        child.id()
+                    );
+                }
+            }
+            None if cfg!(windows) => {
+                eprintln!(
+                    "[ts-backend] warning: Windows Job Object unavailable for TS LSP ({prog}, pid={:?})",
+                    child.id()
+                );
+            }
+            None => {}
+        }
+
         let stdin = child
             .stdin
             .take()
@@ -243,9 +187,46 @@ impl TsLspClient {
             .take()
             .ok_or_else(|| TsLspError::Io("Failed to open TS LSP stdout".to_string()))?;
 
+        Ok(Self::start_with_streams_inner(
+            workspace_root,
+            stdout,
+            stdin,
+            Some(child),
+            job,
+            true,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_streams<R, W>(
+        workspace_root: PathBuf,
+        reader: R,
+        writer: W,
+        child: Option<Child>,
+        job: Option<WindowsJobObject>,
+        run_init: bool,
+    ) -> Self
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
+        Self::start_with_streams_inner(workspace_root, reader, writer, child, job, run_init)
+    }
+
+    fn start_with_streams_inner<R, W>(
+        workspace_root: PathBuf,
+        reader: R,
+        writer: W,
+        child: Option<Child>,
+        job: Option<WindowsJobObject>,
+        run_init: bool,
+    ) -> Self
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
         let shared = Arc::new(SharedState {
-            stdin: Mutex::new(stdin),
-            child: Mutex::new(Some(child)),
+            stdin: Mutex::new(Some(Box::new(writer))),
             next_id: AtomicI64::new(1),
             pending: StdMutex::new(HashMap::new()),
             open_docs: Mutex::new(HashMap::new()),
@@ -259,44 +240,50 @@ impl TsLspClient {
             workspace_root,
         });
 
-        let client = Self {
-            shared: Arc::clone(&shared),
-        };
-
-        // Reader task
+        // Reader task captures ONLY `Arc<SharedState>`, never `TsLspOwner`.
         let reader_shared = Arc::clone(&shared);
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout);
-            while let Ok(Some(msg)) = read_frame(&mut reader).await {
+        let reader_handle = tokio::spawn(async move {
+            let mut buf_reader = BufReader::new(reader);
+            while let Ok(Some(msg)) = read_frame(&mut buf_reader).await {
                 Self::handle_incoming(&reader_shared, msg).await;
             }
-            reader_shared.dead.store(true, Ordering::Release);
-            reader_shared.warm_notify.notify_waiters();
-            let waiters: Vec<_> = {
-                let mut guard = reader_shared.pending.lock().unwrap_or_else(|e| e.into_inner());
-                guard.drain().map(|(_, tx)| tx).collect()
-            };
-            for tx in waiters {
-                let _ = tx.send(Err(TsLspError::Closed));
-            }
+            mark_dead_and_drain(&reader_shared);
         });
 
-        // Background handshake + project seeding
-        let init_client = client.clone();
-        tokio::spawn(async move {
-            if init_client.initialize_and_seed().await.is_ok() {
-                init_client.shared.warm.store(true, Ordering::Release);
-            } else {
-                init_client.shared.dead.store(true, Ordering::Release);
-            }
-            init_client.shared.warm_notify.notify_waiters();
-        });
+        // Background handshake + project seeding also captures ONLY `Arc<SharedState>`.
+        let init_handle = if run_init {
+            let init_shared = Arc::clone(&shared);
+            Some(tokio::spawn(async move {
+                if Self::initialize_and_seed_shared(&init_shared).await.is_ok() {
+                    init_shared.warm.store(true, Ordering::Release);
+                } else {
+                    mark_dead_and_drain(&init_shared);
+                }
+                init_shared.warm_notify.notify_waiters();
+            }))
+        } else {
+            None
+        };
 
-        Ok(client)
+        Self {
+            owner: Arc::new(TsLspOwner {
+                shared,
+                process: StdMutex::new(ProcessState {
+                    child,
+                    job,
+                    reader_task: Some(reader_handle),
+                    init_task: init_handle,
+                }),
+                shutdown_lock: Mutex::new(()),
+                shut_down: AtomicBool::new(false),
+                #[cfg(test)]
+                shutdown_observer: StdMutex::new(None),
+            }),
+        }
     }
 
-    async fn initialize_and_seed(&self) -> Result<(), TsLspError> {
-        let root_uri = path_to_uri(&normalize_path(&self.shared.workspace_root));
+    async fn initialize_and_seed_shared(shared: &Arc<SharedState>) -> Result<(), TsLspError> {
+        let root_uri = path_to_uri(&normalize_path(&shared.workspace_root));
         let mut init_opts = json!({
             "preferences": {
                 "includeCompletionsForModuleExports": true,
@@ -304,7 +291,7 @@ impl TsLspClient {
                 "includePackageJsonAutoImports": "auto"
             }
         });
-        if let Some(tsserver) = find_local_tsserver_path(&self.shared.workspace_root) {
+        if let Some(tsserver) = find_local_tsserver_path(&shared.workspace_root) {
             init_opts["tsserver"] = json!({ "path": tsserver.to_string_lossy() });
         }
 
@@ -340,21 +327,28 @@ impl TsLspClient {
             }
         });
 
-        let _ = self
-            .send_request_timeout("initialize", Some(init_params), Duration::from_secs(20))
-            .await?;
-        self.send_notification("initialized", Some(json!({})))
-            .await?;
+        let _ = Self::send_request_timeout_shared(
+            shared,
+            "initialize",
+            Some(init_params),
+            Duration::from_secs(20),
+        )
+        .await?;
+        Self::send_notification_shared(shared, "initialized", Some(json!({}))).await?;
 
         // Seed entry TS files so tsserver loads tsconfig projects and path aliases immediately.
-        let seeds = find_seed_ts_files(&self.shared.workspace_root);
+        let seeds = find_seed_ts_files(&shared.workspace_root);
         for seed in seeds {
-            let _ = self.sync_document(&seed).await;
+            let _ = Self::sync_document_shared(shared, &seed).await;
         }
         // Trigger one fast workspace/symbol probe to wait for tsserver project graph init.
-        let _ = self
-            .send_request_timeout("workspace/symbol", Some(json!({ "query": "" })), Duration::from_secs(12))
-            .await;
+        let _ = Self::send_request_timeout_shared(
+            shared,
+            "workspace/symbol",
+            Some(json!({ "query": "" })),
+            Duration::from_secs(12),
+        )
+        .await;
         Ok(())
     }
 
@@ -400,8 +394,10 @@ impl TsLspClient {
                 }
                 _ => json!({ "jsonrpc": "2.0", "id": req_id, "result": Value::Null }),
             };
-            let mut stdin = shared.stdin.lock().await;
-            let _ = write_frame(&mut *stdin, &reply).await;
+            let mut stdin_guard = shared.stdin.lock().await;
+            if let Some(ref mut stdin) = *stdin_guard {
+                let _ = write_frame(stdin, &reply).await;
+            }
             return;
         }
 
@@ -434,11 +430,46 @@ impl TsLspClient {
     }
 
     pub fn is_warm(&self) -> bool {
-        self.shared.warm.load(Ordering::Acquire) && !self.is_dead()
+        self.owner.shared.warm.load(Ordering::Acquire) && !self.is_dead()
     }
 
     pub fn is_dead(&self) -> bool {
-        self.shared.dead.load(Ordering::Acquire)
+        self.owner.shared.dead.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn child_pid(&self) -> Option<u32> {
+        self.owner
+            .process
+            .lock()
+            .ok()
+            .and_then(|p| p.child.as_ref().and_then(Child::id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn weak_shared(&self) -> std::sync::Weak<SharedState> {
+        Arc::downgrade(&self.owner.shared)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_dead_for_test(&self) {
+        mark_dead_and_drain(&self.owner.shared);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_shutdown_observer(&self, hook: ShutdownObserver) {
+        if let Ok(mut guard) = self.owner.shutdown_observer.lock() {
+            *guard = Some(hook);
+        }
+    }
+
+    #[cfg(test)]
+    fn notify_shutdown_phase(&self, phase: ShutdownPhase) {
+        if let Ok(guard) = self.owner.shutdown_observer.lock() {
+            if let Some(ref hook) = *guard {
+                hook(phase);
+            }
+        }
     }
 
     pub async fn wait_for_warm(&self, timeout: Duration) -> bool {
@@ -453,7 +484,7 @@ impl TsLspClient {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
-            let _ = tokio::time::timeout(rem, self.shared.warm_notify.notified()).await;
+            let _ = tokio::time::timeout(rem, self.owner.shared.warm_notify.notified()).await;
         }
         self.is_warm()
     }
@@ -473,13 +504,22 @@ impl TsLspClient {
         params: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, TsLspError> {
-        if self.is_dead() {
+        Self::send_request_timeout_shared(&self.owner.shared, method, params, timeout).await
+    }
+
+    async fn send_request_timeout_shared(
+        shared: &Arc<SharedState>,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, TsLspError> {
+        if shared.dead.load(Ordering::Acquire) {
             return Err(TsLspError::Closed);
         }
-        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
-            let mut guard = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(id, tx);
         }
         let frame = json!({
@@ -489,9 +529,14 @@ impl TsLspClient {
             "params": params.unwrap_or(Value::Null),
         });
         {
-            let mut stdin = self.shared.stdin.lock().await;
-            if let Err(e) = write_frame(&mut *stdin, &frame).await {
-                let mut guard = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let mut stdin_guard = shared.stdin.lock().await;
+            let Some(stdin) = stdin_guard.as_mut() else {
+                let mut guard = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+                guard.remove(&id);
+                return Err(TsLspError::Closed);
+            };
+            if let Err(e) = write_frame(stdin, &frame).await {
+                let mut guard = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
                 guard.remove(&id);
                 return Err(TsLspError::Io(e.to_string()));
             }
@@ -500,7 +545,7 @@ impl TsLspClient {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(TsLspError::Closed),
             Err(_) => {
-                let mut guard = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
                 guard.remove(&id);
                 Err(TsLspError::Timeout(format!(
                     "TS LSP request '{method}' timed out after {}s",
@@ -515,7 +560,15 @@ impl TsLspClient {
         method: &str,
         params: Option<Value>,
     ) -> Result<(), TsLspError> {
-        if self.is_dead() {
+        Self::send_notification_shared(&self.owner.shared, method, params).await
+    }
+
+    pub(crate) async fn send_notification_shared(
+        shared: &Arc<SharedState>,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<(), TsLspError> {
+        if shared.dead.load(Ordering::Acquire) {
             return Err(TsLspError::Closed);
         }
         let frame = json!({
@@ -523,208 +576,91 @@ impl TsLspClient {
             "method": method,
             "params": params.unwrap_or(Value::Null),
         });
-        let mut stdin = self.shared.stdin.lock().await;
-        write_frame(&mut *stdin, &frame)
+        let mut stdin_guard = shared.stdin.lock().await;
+        let Some(stdin) = stdin_guard.as_mut() else {
+            return Err(TsLspError::Closed);
+        };
+        write_frame(stdin, &frame)
             .await
             .map_err(|e| TsLspError::Io(e.to_string()))
     }
 
-    pub async fn sync_document(&self, path: &Path) -> Result<(String, bool), TsLspError> {
-        let canonical = normalize_path(path);
-        let uri = path_to_uri(&canonical);
-        let key = path_key(&canonical);
-
-        let Ok(meta) = tokio::fs::metadata(&canonical).await else {
-            return Ok((uri, false));
-        };
-        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let len = meta.len();
-
-        let mut docs = self.shared.open_docs.lock().await;
-        if let Some(existing) = docs.get_mut(&key) {
-            let meta_same = existing.mtime == mtime && existing.len == len;
-            if meta_same && existing.synced_at.elapsed() >= Duration::from_secs(2) {
-                return Ok((existing.uri.clone(), false));
-            }
-            let text = tokio::fs::read_to_string(&canonical)
-                .await
-                .map_err(|e| TsLspError::Io(e.to_string()))?;
-            let hash = fnv1a64(text.as_bytes());
-            if meta_same && hash == existing.content_hash {
-                existing.synced_at = Instant::now();
-                return Ok((existing.uri.clone(), false));
-            }
-            existing.version += 1;
-            existing.mtime = mtime;
-            existing.len = len;
-            existing.content_hash = hash;
-            existing.synced_at = Instant::now();
-            let next_ver = existing.version;
-            let doc_uri = existing.uri.clone();
-            drop(docs);
-
-            if let Ok(mut counts) = self.shared.diag_push_counts.lock() {
-                counts.insert(key, 0);
-            }
-            self.send_notification(
-                "textDocument/didChange",
-                Some(json!({
-                    "textDocument": { "uri": doc_uri, "version": next_ver },
-                    "contentChanges": [{ "text": text }],
-                })),
-            )
-            .await?;
-            return Ok((doc_uri, true));
-        }
-
-        let text = tokio::fs::read_to_string(&canonical)
-            .await
-            .map_err(|e| TsLspError::Io(e.to_string()))?;
-        let hash = fnv1a64(text.as_bytes());
-        let lang_id = language_id_for_path(&canonical);
-        docs.insert(
-            key.clone(),
-            OpenDocState {
-                path: canonical,
-                uri: uri.clone(),
-                mtime,
-                len,
-                content_hash: hash,
-                synced_at: Instant::now(),
-                version: 1,
-            },
-        );
-        drop(docs);
-
-        if let Ok(mut counts) = self.shared.diag_push_counts.lock() {
-            counts.insert(key, 0);
-        }
-        self.send_notification(
-            "textDocument/didOpen",
-            Some(json!({
-                "textDocument": {
-                    "uri": uri,
-                    "languageId": lang_id,
-                    "version": 1,
-                    "text": text,
-                }
-            })),
-        )
-        .await?;
-        Ok((uri, true))
-    }
-
-    pub async fn sync_all_opened_docs(&self) {
-        let paths: Vec<PathBuf> = {
-            let docs = self.shared.open_docs.lock().await;
-            docs.values().map(|d| d.path.clone()).collect()
-        };
-        for p in paths {
-            let _ = self.sync_document(&p).await;
-        }
-    }
-
-    pub async fn opened_doc_paths(&self) -> Vec<PathBuf> {
-        let docs = self.shared.open_docs.lock().await;
-        docs.values().map(|d| d.path.clone()).collect()
-    }
-
-    /// Syncs `path` and waits cleanly for fresh semantic `publishDiagnostics` from `tsserver`
-    /// whenever the document was opened/edited since the last diagnostic push.
-    pub async fn get_diagnostics(&self, path: &Path) -> Result<Vec<RustDiagnostic>, TsLspError> {
-        let _ = self.sync_document(path).await?;
-        let key = path_key(&normalize_path(path));
-        let push_count = || -> u32 {
-            self.shared
-                .diag_push_counts
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&key).copied())
-                .unwrap_or(0)
-        };
-        // Wait up to 1.5s for the first diagnostic push after didOpen/didChange.
-        if push_count() == 0 {
-            let deadline = Instant::now() + Duration::from_millis(1500);
-            while push_count() == 0 {
-                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                let _ = tokio::time::timeout(rem, self.shared.diag_notify.notified()).await;
-            }
-        }
-        // tsserver pushes syntax diagnostics first (often empty), then semantic diagnostics (TS2304/TS2339) ~150-400ms later.
-        if push_count() < 2 {
-            let deadline = Instant::now() + Duration::from_millis(450);
-            while push_count() < 2 {
-                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                let _ = tokio::time::timeout(rem, self.shared.diag_notify.notified()).await;
-            }
-        }
-        let guard = self
-            .shared
-            .diagnostics
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Ok(guard.get(&key).cloned().unwrap_or_default())
-    }
-
-    pub async fn get_raw_diagnostics(&self, path: &Path) -> Result<Vec<Value>, TsLspError> {
-        let _ = self.get_diagnostics(path).await?;
-        let key = path_key(&normalize_path(path));
-        let guard = self
-            .shared
-            .raw_diagnostics
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Ok(guard.get(&key).cloned().unwrap_or_default())
-    }
-
-    pub fn get_all_cached_diagnostics(&self) -> Vec<RustDiagnostic> {
-        let guard = self
-            .shared
-            .diagnostics
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.values().flatten().cloned().collect()
-    }
-
+    /// Gracefully stops the TS LSP (short `shutdown`/`exit` RPC), aborts reader/init tasks
+    /// so `SharedState` is released, closes the Windows Job Object (killing `tsserver.js` /
+    /// `typingsInstaller` / `node.exe` tree), and kills/reaps the direct child.
     pub async fn shutdown(&self) {
+        let _guard = self.owner.shutdown_lock.lock().await;
+        if self.owner.shut_down.load(Ordering::Acquire) {
+            return;
+        }
+
+        let init_task = self
+            .owner
+            .process
+            .lock()
+            .ok()
+            .and_then(|mut p| p.init_task.take());
+        if let Some(h) = init_task {
+            h.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(100), h).await;
+        }
+
         if !self.is_dead() {
+            #[cfg(test)]
+            self.notify_shutdown_phase(ShutdownPhase::GracefulRpc);
             let _ = self
-                .send_request_timeout("shutdown", None, Duration::from_secs(2))
+                .send_request_timeout("shutdown", None, Duration::from_millis(1000))
                 .await;
-            let _ = self.send_notification("exit", None).await;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(300),
+                self.send_notification("exit", None),
+            )
+            .await;
         }
-        self.shared.dead.store(true, Ordering::Release);
-        let mut child_guard = self.shared.child.lock().await;
-        if let Some(ref mut ch) = *child_guard {
-            let _ = ch.kill().await;
+
+        mark_dead_and_drain(&self.owner.shared);
+
+        if let Ok(mut stdin_guard) =
+            tokio::time::timeout(Duration::from_millis(200), self.owner.shared.stdin.lock()).await
+        {
+            *stdin_guard = None;
         }
-        *child_guard = None;
+
+        let (reader_task, job, child) = {
+            if let Ok(mut p) = self.owner.process.lock() {
+                (p.reader_task.take(), p.job.take(), p.child.take())
+            } else {
+                (None, None, None)
+            }
+        };
+
+        #[cfg(test)]
+        self.notify_shutdown_phase(ShutdownPhase::AbortTasks);
+        if let Some(h) = reader_task {
+            h.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(200), h).await;
+        }
+
+        #[cfg(test)]
+        self.notify_shutdown_phase(ShutdownPhase::CloseJob);
+        drop(job);
+
+        #[cfg(test)]
+        self.notify_shutdown_phase(ShutdownPhase::KillChild);
+        if let Some(mut ch) = child {
+            let _ = ch.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(500), ch.wait()).await;
+        }
+
+        self.owner.shut_down.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn force_kill_sync(&self) {
+        self.owner.force_cleanup_process();
+        self.owner.shut_down.store(true, Ordering::Release);
     }
 }
 
-fn language_id_for_path(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("tsx") => "typescriptreact",
-        Some("jsx") => "javascriptreact",
-        Some("js" | "mjs" | "cjs") => "javascript",
-        _ => "typescript",
-    }
-}
-
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
+#[cfg(test)]
+#[path = "lsp_tests.rs"]
+mod tests;

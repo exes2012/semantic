@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use regex::Regex;
@@ -11,7 +10,9 @@ use rust_backend::bg_build::{
     spawn_bg_build_continuation, BackgroundProcess, SoftBoundedOutcome,
 };
 use rust_backend::build_log::store_build_log;
-use rust_backend::process_exec::{resolve_build_timeout, resolve_pipe_grace, BoundedOutput};
+use rust_backend::process_exec::{
+    resolve_build_timeout, resolve_pipe_grace, run_bounded_command, BoundedOutput,
+};
 use rust_backend::protocol::RustDiagnostic;
 use rust_backend::uri::{is_inside_workspace, path_key, resolve_existing_file};
 use rust_backend::AgentResult;
@@ -20,9 +21,6 @@ use tokio::process::Command;
 
 use crate::backend::{get_arg_str, get_str, get_usize, TsWorkspaceBackend};
 use crate::syntax::is_ts_or_js_file;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const DEFAULT_VERIFY_LIMIT: usize = 50;
 const MAX_VERIFY_LIMIT: usize = 500;
@@ -835,22 +833,36 @@ pub fn parse_ts_ngc_diagnostics(output: &str, workspace_root: &Path) -> Vec<Rust
     out
 }
 
-async fn git_modified_ts_files(workspace_root: &Path) -> Vec<PathBuf> {
+pub(crate) async fn git_modified_ts_files(workspace_root: &Path) -> Vec<PathBuf> {
     let mut cmd = Command::new("git");
     cmd.current_dir(workspace_root)
-        .args(["status", "--porcelain", "-uall"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let Ok(out) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await else {
-        return Vec::new();
-    };
-    let Ok(out) = out else {
-        return Vec::new();
+        .args(["status", "--porcelain", "-uall"]);
+    let out = match run_bounded_command(cmd, Duration::from_secs(3), resolve_pipe_grace()).await {
+        Ok(out) if !out.timed_out && out.exit_code == 0 => out,
+        Ok(out) => {
+            if out.timed_out {
+                eprintln!("[ts-backend] git status timed out after 3s");
+            } else {
+                let detail = out.stderr.trim();
+                eprintln!(
+                    "[ts-backend] git status exited with {}{}",
+                    out.exit_code,
+                    if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {detail}")
+                    }
+                );
+            }
+            return Vec::new();
+        }
+        Err(e) => {
+            eprintln!("[ts-backend] git status failed: {e}");
+            return Vec::new();
+        }
     };
     let mut files = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    for line in out.stdout.lines() {
         if line.len() < 4 {
             continue;
         }

@@ -9,6 +9,8 @@
 pub mod backend;
 pub mod build;
 pub mod lsp;
+pub(crate) mod lsp_docs;
+pub(crate) mod lsp_resolve;
 pub mod reads;
 pub mod refactor;
 pub(crate) mod refactor_edit_match;
