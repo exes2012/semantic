@@ -10,9 +10,10 @@ use crate::changed_context::{build_changed_context, parse_changed_context_reques
 use crate::fast_search::run_fast_search;
 use crate::intent_context::build_intent_context;
 use crate::routing::{
-    looks_like_bare_symbol, looks_like_file_path, parse_rust_symbol_handle, parse_ts_symbol_handle,
+    append_line_col_suffix, degrade_target_line_col, looks_like_bare_symbol, looks_like_file_path,
+    parse_rust_symbol_handle, parse_target_line_col_spec, parse_ts_symbol_handle,
     prefix_value_ids_in_place, resolve_target_path, route_unit, split_file_symbol,
-    split_known_alias, strip_alias_in_params, strip_line_spec, RouteDecision,
+    split_known_alias, strip_alias_in_params, RouteDecision,
 };
 use crate::slicer::{has_slice_targets, slice_context};
 use crate::types::{
@@ -473,6 +474,9 @@ impl WorkspaceContext {
     pub(super) async fn call_unit(&self, unit: &WorkspaceUnit, tool: &str, mut params: Value) -> AgentResult {
         strip_alias_in_params(&mut params, &unit.alias);
         self.rebase_target_for_unit(unit, &mut params);
+        if tool == "read" && !unit.kind.is_rust() {
+            degrade_read_line_col_params(&self.units, &mut params);
+        }
 
         let key = unit.alias.to_ascii_lowercase();
         let mut res = if let Some(rust_backend) = self.rust_backends.get(&key) {
@@ -513,6 +517,9 @@ impl WorkspaceContext {
             let mut unit_params = params.clone();
             strip_alias_in_params(&mut unit_params, &alias);
             self.rebase_target_for_unit(unit, &mut unit_params);
+            if tool == "read" && !unit.kind.is_rust() {
+                degrade_read_line_col_params(&self.units, &mut unit_params);
+            }
 
             if let Some(rb) = self.rust_backends.get(&key).cloned() {
                 set.spawn(async move {
@@ -602,19 +609,14 @@ impl WorkspaceContext {
             ));
         }
 
-        let (path_part, line_spec) = strip_line_spec(unaliased);
-        if !looks_like_file_path(path_part) {
+        let parsed = parse_target_line_col_spec(unaliased);
+        if !looks_like_file_path(parsed.path) {
             return (unaliased != raw).then(|| unaliased.to_string());
         }
-        let resolved = resolve_target_path(&self.units, &self.anchor.root, path_part)?;
+        let resolved = resolve_target_path(&self.units, &self.anchor.root, parsed.path)?;
         let rel_to_unit = strip_prefix_ci_path(&unit.root_dir, &resolved)?;
         let mut rebased = rel_to_unit.to_string_lossy().replace('\\', "/");
-        if let Some((start, end)) = line_spec {
-            match end {
-                Some(e) => rebased.push_str(&format!(":{start}-{e}")),
-                None => rebased.push_str(&format!(":{start}")),
-            }
-        }
+        append_line_col_suffix(&mut rebased, &parsed.line_spec, parsed.column);
         Some(rebased)
     }
 
@@ -671,6 +673,16 @@ impl WorkspaceContext {
     }
 }
 
+
+fn degrade_read_line_col_params(units: &[WorkspaceUnit], params: &mut Value) {
+    if let Some(map) = params.as_object_mut() {
+        if let Some(raw) = map.get("target").and_then(Value::as_str).map(ToOwned::to_owned) {
+            if let Some(degraded) = degrade_target_line_col(units, &raw) {
+                map.insert("target".to_string(), Value::String(degraded));
+            }
+        }
+    }
+}
 
 pub(super) fn first_batch_edit_target(params: &Value) -> Option<&str> {
     params

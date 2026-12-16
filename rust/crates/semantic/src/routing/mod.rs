@@ -7,6 +7,9 @@ use crate::types::{
     WorkspaceUnit, WorkspaceUnitKind,
 };
 
+mod line_spec;
+pub use line_spec::*;
+
 const ID_BEARING_KEYS: &[&str] = &[
     "id",
     "symbolId",
@@ -41,95 +44,6 @@ pub fn split_known_alias<'a, 'b>(
         .iter()
         .find(|u| u.alias.eq_ignore_ascii_case(prefix))?;
     Some((unit, &text[idx + 2..]))
-}
-
-/// Result of inspecting a `:start` or `:start-end` suffix.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LineSpecParse {
-    None,
-    Valid(usize, Option<usize>),
-    Invalid(String),
-}
-
-/// Strips trailing `:line` or `:start-end` suffix from a path-like target without stripping Windows drive colons (`C:`).
-/// Rejects malformed numeric ranges such as `:0-5` or `:50-10` with `LineSpecParse::Invalid`.
-pub fn parse_target_line_spec(target: &str) -> (&str, LineSpecParse) {
-    let trimmed = target.trim();
-    if let Some(colon) = trimmed.rfind(':') {
-        if colon > 1 {
-            let suffix = &trimmed[colon + 1..];
-            match parse_line_range_checked(suffix) {
-                LineSpecParse::Valid(s, e) => return (&trimmed[..colon], LineSpecParse::Valid(s, e)),
-                LineSpecParse::Invalid(msg) => return (&trimmed[..colon], LineSpecParse::Invalid(msg)),
-                LineSpecParse::None => {}
-            }
-        }
-    }
-    (trimmed, LineSpecParse::None)
-}
-
-/// Convenience helper returning `(path_part, Option<(start, end)>)` (ignoring invalid ranges).
-pub fn strip_line_spec(target: &str) -> (&str, Option<(usize, Option<usize>)>) {
-    match parse_target_line_spec(target) {
-        (p, LineSpecParse::Valid(s, e)) => (p, Some((s, e))),
-        (p, _) => (p, None),
-    }
-}
-
-/// Parses `"40-80"` or `"40"` strictly, distinguishing non-range text (`None`) from invalid numeric ranges (`Invalid`).
-pub fn parse_line_range_checked(spec: &str) -> LineSpecParse {
-    let s = spec.trim();
-    if s.is_empty() {
-        return LineSpecParse::None;
-    }
-    if let Some((a, b)) = s.split_once('-') {
-        let a = a.trim();
-        let b = b.trim();
-        if !a.is_empty()
-            && !b.is_empty()
-            && a.chars().all(|c| c.is_ascii_digit())
-            && b.chars().all(|c| c.is_ascii_digit())
-        {
-            let Ok(start) = a.parse::<usize>() else {
-                return LineSpecParse::Invalid(format!("Invalid line range '{s}'."));
-            };
-            let Ok(end) = b.parse::<usize>() else {
-                return LineSpecParse::Invalid(format!("Invalid line range '{s}'."));
-            };
-            if start == 0 || end == 0 {
-                return LineSpecParse::Invalid(format!(
-                    "Invalid line range '{s}': line numbers are 1-based (>= 1)."
-                ));
-            }
-            if end < start {
-                return LineSpecParse::Invalid(format!(
-                    "Invalid line range '{s}': end line ({end}) must be >= start line ({start})."
-                ));
-            }
-            return LineSpecParse::Valid(start, Some(end));
-        }
-        return LineSpecParse::None;
-    }
-    if s.chars().all(|c| c.is_ascii_digit()) {
-        let Ok(line) = s.parse::<usize>() else {
-            return LineSpecParse::Invalid(format!("Invalid line number '{s}'."));
-        };
-        if line == 0 {
-            return LineSpecParse::Invalid(
-                "Invalid line number '0': line numbers are 1-based (>= 1).".to_string(),
-            );
-        }
-        return LineSpecParse::Valid(line, None);
-    }
-    LineSpecParse::None
-}
-
-/// Parses `"40-80"` or `"40"` into `Option<(start, end)>`.
-pub fn parse_line_range(spec: &str) -> Option<(usize, Option<usize>)> {
-    match parse_line_range_checked(spec) {
-        LineSpecParse::Valid(s, e) => Some((s, e)),
-        _ => None,
-    }
 }
 
 /// Longest-prefix path match across discovered units (with `.csproj` tie-breaking for sibling `.sln`s).

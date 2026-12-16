@@ -9,10 +9,11 @@ use rust_backend::build_log::{parse_build_log_target, read_build_log};
 
 use crate::file_cache::read_cached_text_file;
 use crate::routing::{
-    looks_like_file_path, parse_line_range_checked, parse_target_line_spec, resolve_target_path,
-    route_unit, split_known_alias, strip_line_spec, LineSpecParse, RouteDecision,
+    degrade_target_line_col, looks_like_file_path, parse_line_range_checked,
+    parse_target_line_spec, resolve_target_path, route_unit, split_known_alias, strip_line_spec,
+    LineSpecParse, RouteDecision,
 };
-use crate::session_cache::SessionWorkingSet;
+use crate::session_cache::{DedupRequest, SessionWorkingSet};
 use crate::syntax::{
     missing_file_error, read_file_content_opts, read_file_range_opts, syntax_outline_opts,
     syntax_skeleton,
@@ -217,12 +218,12 @@ impl WorkspaceContext {
         let per_item_ceiling = (total_budget * 2 / 3).max(6_000).min(total_budget);
         let per_item_budget = (total_budget.saturating_mul(3)
             / (deduped_targets.len().max(1) * 2))
-            .clamp(1_200, per_item_ceiling);
+            .clamp(1_200.min(per_item_ceiling), per_item_ceiling);
 
         // Execute batch targets concurrently (bounded to 8 in-flight workers) while preserving order
         // and applying per-item disk-mtime-validated session deduplication when available.
         let sem = Arc::new(Semaphore::new(8));
-        let mut set: JoinSet<(usize, String, AgentResult)> = JoinSet::new();
+        let mut set: JoinSet<(usize, String, AgentResult, Option<DedupRequest>)> = JoinSet::new();
         for (idx, item) in deduped_targets.into_iter().enumerate() {
             let ctx = Arc::clone(ctx_arc);
             let permit_sem = Arc::clone(&sem);
@@ -231,9 +232,6 @@ impl WorkspaceContext {
             let mut single = base_params.clone();
             if let Value::Object(ref mut map) = single {
                 map.remove("targets");
-                map.remove("session");
-                map.remove("dedup");
-                map.remove("force");
                 map.insert("target".to_string(), Value::String(item.target.clone()));
                 if let Some(ref v) = item.view {
                     map.insert("view".to_string(), Value::String(v.clone()));
@@ -247,38 +245,41 @@ impl WorkspaceContext {
                 map.entry("budget".to_string())
                     .or_insert_with(|| json!(per_item_budget));
             }
+            // Build dedup request BEFORE stripping batch-level `session`/`dedup`/`force`.
             let dedup_req = cache_opt.as_ref().and_then(|_| {
                 SessionWorkingSet::build_batch_item_request(&item.target, &single, &self.anchor.root)
             });
+            if let Value::Object(ref mut map) = single {
+                map.remove("session");
+                map.remove("dedup");
+                map.remove("force");
+            }
             set.spawn(async move {
                 if let (Some(ref cache), Some(ref req)) = (&cache_opt, &dedup_req) {
                     if let Some(hit) = cache.try_hit(req) {
-                        return (idx, display_target, hit);
+                        return (idx, display_target, hit, None);
                     }
                 }
                 let _permit = permit_sem.acquire_owned().await.ok();
                 let res = ctx.handle_read_single(single).await;
-                if let (Some(ref cache), Some(ref req)) = (&cache_opt, &dedup_req) {
-                    cache.record_read(req, &res, &ctx.anchor.root);
-                }
-                (idx, display_target, res)
+                (idx, display_target, res, dedup_req)
             });
         }
 
-        let mut ordered: Vec<(usize, String, AgentResult)> = Vec::new();
+        let mut ordered: Vec<(usize, String, AgentResult, Option<DedupRequest>)> = Vec::new();
         while let Some(joined) = set.join_next().await {
             if let Ok(entry) = joined {
                 ordered.push(entry);
             }
         }
-        ordered.sort_by_key(|(idx, _, _)| *idx);
+        ordered.sort_by_key(|(idx, _, _, _)| *idx);
 
         let mut results: Vec<(String, AgentResult)> = Vec::with_capacity(ordered.len());
         let mut ok_count = 0usize;
         let mut used_chars = 0usize;
         let mut truncated = false;
 
-        for (_, target, res) in ordered {
+        for (_, target, res, dedup_req) in ordered {
             if !res.is_error() {
                 ok_count += 1;
             }
@@ -295,6 +296,9 @@ impl WorkspaceContext {
                 continue;
             }
             used_chars += approx_len;
+            if let (Some(cache), Some(ref req)) = (session_cache, &dedup_req) {
+                cache.record_read(req, &res, &self.anchor.root);
+            }
             results.push((target, res));
         }
 
@@ -529,11 +533,28 @@ impl WorkspaceContext {
         }
 
         let mut fwd_params = params;
+        let degraded_text_target = if fallback_info.is_none()
+            && resolved_path.as_ref().is_some_and(|p| p.is_file())
+            && matches!(
+                raw_view.as_str(),
+                "range" | "lines" | "content" | "raw" | "outline" | "auto" | "skeleton"
+            ) {
+            degrade_target_line_col(&self.units, &raw_target)
+        } else {
+            None
+        };
+        let forward_target_owned: String;
         let forward_target = if let Some(ref fb) = fallback_info {
             if let Value::Object(ref mut m) = fwd_params {
                 m.insert("target".to_string(), json!(fb.resolved_rel));
             }
             fb.resolved_rel.as_str()
+        } else if let Some(degraded) = degraded_text_target {
+            if let Value::Object(ref mut m) = fwd_params {
+                m.insert("target".to_string(), json!(degraded));
+            }
+            forward_target_owned = degraded;
+            forward_target_owned.as_str()
         } else {
             raw_target.as_str()
         };

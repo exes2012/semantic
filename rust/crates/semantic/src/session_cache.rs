@@ -75,15 +75,23 @@ impl SessionWorkingSet {
         arguments: &mut Value,
         default_workspace: &Path,
     ) -> Option<DedupRequest> {
-        let map = arguments.as_object_mut()?;
         if !tool.eq_ignore_ascii_case("read") {
             return None;
         }
-        // Batch reads (`targets: [...]`) perform per-target dedup inside `handle_read_batch`,
-        // so leave `session`/`dedup`/`force` intact for the batch handler!
-        if map.contains_key("targets") {
+        let exclude_tests = crate::compact_read::parse_exclude_tests_flag(arguments);
+        let map = arguments.as_object_mut()?;
+        // Batch reads (`targets: [...]` or array `target: [...]`) perform per-target dedup
+        // inside `handle_read_batch`, so leave `session`/`dedup`/`force` intact for the batch handler!
+        if map.contains_key("targets") || map.get("target").is_some_and(Value::is_array) {
             return None;
         }
+
+        let target = map
+            .get("target")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
 
         let explicit_session = map
             .remove("session")
@@ -94,13 +102,6 @@ impl SessionWorkingSet {
             .remove("force")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-
-        let target = map
-            .get("target")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?
-            .to_string();
 
         // Enabled by default for the MCP session; opt out with `dedup: false`, `force: true`,
         // or `SEMANTIC_SESSION_DEDUP=0|false|off`.
@@ -115,6 +116,10 @@ impl SessionWorkingSet {
             return None;
         }
 
+        // Precedence mirrors `hub/read_ops.rs::handle_read_single` (`str_param`) and backends
+        // (`rust-backend/src/reads.rs::handle_read`, `ts-backend/src/reads.rs::handle_read`,
+        // `RpcDispatcher.cs::BuildReadRequest`): `view` is top-level only (`normalize_tool_arguments`
+        // does not hoist `arguments` fields for `read`).
         let view = map
             .get("view")
             .and_then(Value::as_str)
@@ -136,32 +141,52 @@ impl SessionWorkingSet {
             None => canonical_windows_key(default_workspace),
         };
 
-        let start = map
-            .get("startLine")
-            .and_then(Value::as_u64)
+        // `startLine`/`endLine`: top-level first, then `arguments` (`hub/read_ops.rs::parse_read_explicit_range`).
+        let start = param_u64_top_or_args(map, "startLine")
             .map(|n| n.to_string())
             .unwrap_or_default();
-        let end = map
-            .get("endLine")
-            .and_then(Value::as_u64)
+        let end = param_u64_top_or_args(map, "endLine")
             .map(|n| n.to_string())
             .unwrap_or_default();
-        let offset = map
-            .get("offset")
-            .and_then(Value::as_u64)
+        // `offset`/`limit`: top-level wins everywhere; `arguments` fallback matches `ts-backend::backend::get_usize`.
+        let offset = param_u64_top_or_args(map, "offset")
             .map(|n| n.to_string())
             .unwrap_or_default();
-        let limit = map
-            .get("limit")
-            .and_then(Value::as_u64)
+        let limit = param_u64_top_or_args(map, "limit")
             .map(|n| n.to_string())
             .unwrap_or_default();
+        // `budget`: top-level only (`hub/read_ops.rs::handle_read_single` / `try_handle_read_sync` /
+        // `handle_read_batch`, `rust-backend/src/reads.rs::handle_read`, `RpcDispatcher.cs::BuildReadRequest`).
         let budget = map
             .get("budget")
             .and_then(Value::as_u64)
             .map(|n| n.to_string())
             .unwrap_or_default();
-        let slice_sig = format!("{start}:{end}:{offset}:{limit}:{budget}");
+        // `include`/`maxLines`/`contextLines`/`depth`: `arguments` first, then top-level
+        // (`rust-backend/src/reads.rs::ReadIncludeOptions::from_params` and C#
+        // `RpcDispatcher.cs::MergeArguments` / `WorkspaceHost.Facade.cs` / `ReadIncludeOptions::Parse`).
+        let include = param_str_args_or_top(map, "include")
+            .map(|s| {
+                if matches!(s.as_str(), "none" | "false") {
+                    String::new()
+                } else {
+                    s
+                }
+            })
+            .unwrap_or_default();
+        let max_lines = param_u64_args_or_top(map, "maxLines")
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        let context_lines = param_u64_args_or_top(map, "contextLines")
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        let depth = param_u64_args_or_top(map, "depth")
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        let slice_sig = format!(
+            "{start}:{end}:{offset}:{limit}:{budget}:{}:{include}:{max_lines}:{context_lines}:{depth}",
+            u8::from(exclude_tests)
+        );
 
         Some(DedupRequest {
             enabled: true,
@@ -357,6 +382,28 @@ fn file_stamp(path: &Path) -> Option<(u128, u64)> {
     Some((mtime_ns, meta.len()))
 }
 
+fn param_u64_top_or_args(map: &serde_json::Map<String, Value>, key: &str) -> Option<u64> {
+    map.get(key)
+        .or_else(|| map.get("arguments").and_then(|a| a.get(key)))
+        .and_then(Value::as_u64)
+}
+
+fn param_u64_args_or_top(map: &serde_json::Map<String, Value>, key: &str) -> Option<u64> {
+    map.get("arguments")
+        .and_then(|a| a.get(key))
+        .and_then(Value::as_u64)
+        .or_else(|| map.get(key).and_then(Value::as_u64))
+}
+
+fn param_str_args_or_top(map: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    map.get("arguments")
+        .and_then(|a| a.get(key))
+        .and_then(Value::as_str)
+        .or_else(|| map.get(key).and_then(Value::as_str))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
 fn fnv1a64(a: &[u8], b: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &byte in a.iter().chain(b.iter()) {
@@ -364,4 +411,185 @@ fn fnv1a64(a: &[u8], b: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn array_target_does_not_produce_dedup_request_or_strip_controls() {
+        let ws = Path::new(".");
+        let mut params = json!({
+            "target": ["src/a.rs", "src/b.rs"],
+            "force": true,
+            "dedup": false,
+            "session": "agent-x"
+        });
+        assert!(SessionWorkingSet::parse_read_request("read", &mut params, ws).is_none());
+        assert_eq!(params["force"], true);
+        assert_eq!(params["dedup"], false);
+        assert_eq!(params["session"], "agent-x");
+    }
+
+    #[test]
+    fn slice_sig_normalizes_content_shaping_params_for_single_and_batch() {
+        let ws = Path::new(".");
+
+        let mut single_excl = json!({
+            "target": "src/lib.rs",
+            "excludeTests": true
+        });
+        let mut single_excl_args = json!({
+            "target": "src/lib.rs",
+            "arguments": { "excludeTests": "true" }
+        });
+        let mut single_plain = json!({
+            "target": "src/lib.rs"
+        });
+        let mut single_excl_false = json!({
+            "target": "src/lib.rs",
+            "excludeTests": false
+        });
+
+        let r_excl = SessionWorkingSet::parse_read_request("read", &mut single_excl, ws).unwrap();
+        let r_excl_args =
+            SessionWorkingSet::parse_read_request("read", &mut single_excl_args, ws).unwrap();
+        let r_plain = SessionWorkingSet::parse_read_request("read", &mut single_plain, ws).unwrap();
+        let r_false =
+            SessionWorkingSet::parse_read_request("read", &mut single_excl_false, ws).unwrap();
+
+        assert_eq!(r_excl.slice_sig, r_excl_args.slice_sig);
+        assert_eq!(r_plain.slice_sig, r_false.slice_sig);
+        assert_ne!(r_excl.slice_sig, r_plain.slice_sig);
+
+        let batch_base = json!({
+            "targets": ["src/lib.rs"],
+            "arguments": {
+                "excludeTests": true,
+                "startLine": 10,
+                "endLine": 40,
+                "include": "BODY",
+                "maxLines": 50,
+                "contextLines": 4,
+                "depth": 2
+            }
+        });
+        let r_batch =
+            SessionWorkingSet::build_batch_item_request("src/lib.rs", &batch_base, ws).unwrap();
+
+        let mut single_equiv = json!({
+            "target": "src/lib.rs",
+            "excludeTests": true,
+            "startLine": 10,
+            "endLine": 40,
+            "include": "body",
+            "maxLines": 50,
+            "contextLines": 4,
+            "depth": 2
+        });
+        let r_single_equiv =
+            SessionWorkingSet::parse_read_request("read", &mut single_equiv, ws).unwrap();
+        assert_eq!(r_batch.slice_sig, r_single_equiv.slice_sig);
+
+        let mut diff_include = json!({
+            "target": "src/lib.rs",
+            "excludeTests": true,
+            "startLine": 10,
+            "endLine": 40,
+            "include": "context",
+            "maxLines": 50,
+            "contextLines": 4,
+            "depth": 2
+        });
+        let r_diff = SessionWorkingSet::parse_read_request("read", &mut diff_include, ws).unwrap();
+        assert_ne!(r_batch.slice_sig, r_diff.slice_sig);
+    }
+
+    #[test]
+    fn batch_item_request_preserves_session_dedup_and_force() {
+        let ws = Path::new(".");
+        let base_force = json!({
+            "targets": ["src/a.rs"],
+            "session": "agent-1",
+            "force": true
+        });
+        let req = SessionWorkingSet::build_batch_item_request("src/a.rs", &base_force, ws).unwrap();
+        assert!(req.force);
+        assert_eq!(req.session_id, "agent-1");
+
+        let base_disabled = json!({
+            "targets": ["src/a.rs"],
+            "dedup": false
+        });
+        assert!(SessionWorkingSet::build_batch_item_request("src/a.rs", &base_disabled, ws).is_none());
+    }
+
+    #[test]
+    fn param_precedence_matches_reader_when_both_top_level_and_arguments_given() {
+        let ws = Path::new(".");
+
+        // `startLine`/`endLine`/`excludeTests`: top-level wins (`parse_read_explicit_range`, `parse_exclude_tests_flag`);
+        // `budget`/`view`: top-level only (`read_ops::handle_read_single`);
+        // `include`/`maxLines`/`contextLines`/`depth`: `arguments` wins (`rust-backend` & C# `MergeArguments`).
+        let mut both = json!({
+            "target": "src/lib.rs",
+            "view": "range",
+            "startLine": 1,
+            "endLine": 10,
+            "budget": 1500,
+            "excludeTests": false,
+            "include": "context",
+            "maxLines": 10,
+            "contextLines": 1,
+            "depth": 1,
+            "arguments": {
+                "view": "outline",
+                "startLine": 50,
+                "endLine": 60,
+                "budget": 9999,
+                "excludeTests": true,
+                "include": "body",
+                "maxLines": 80,
+                "contextLines": 5,
+                "depth": 3
+            }
+        });
+        let mut canonical = json!({
+            "target": "src/lib.rs",
+            "view": "range",
+            "startLine": 1,
+            "endLine": 10,
+            "budget": 1500,
+            "excludeTests": false,
+            "include": "body",
+            "maxLines": 80,
+            "contextLines": 5,
+            "depth": 3
+        });
+
+        let r_both = SessionWorkingSet::parse_read_request("read", &mut both, ws).unwrap();
+        let r_canon = SessionWorkingSet::parse_read_request("read", &mut canonical, ws).unwrap();
+        assert_eq!(r_both.view, "range");
+        assert_eq!(r_both.slice_sig, r_canon.slice_sig);
+
+        // `arguments.budget` alone is ignored by all cacheable readers, so it matches omitted `budget`.
+        let mut args_budget_only = json!({
+            "target": "src/lib.rs",
+            "view": "content",
+            "arguments": { "budget": 500 }
+        });
+        let mut no_budget = json!({
+            "target": "src/lib.rs",
+            "view": "content"
+        });
+        assert_eq!(
+            SessionWorkingSet::parse_read_request("read", &mut args_budget_only, ws)
+                .unwrap()
+                .slice_sig,
+            SessionWorkingSet::parse_read_request("read", &mut no_budget, ws)
+                .unwrap()
+                .slice_sig
+        );
+    }
 }

@@ -13,7 +13,8 @@ use crate::discovery::{
     list_git_worktrees,
 };
 use crate::routing::{
-    extract_path_hint, parse_rust_symbol_handle, split_file_symbol, strip_line_spec,
+    append_line_col_suffix, extract_path_hint, parse_rust_symbol_handle,
+    parse_target_line_col_spec, split_file_symbol,
 };
 use crate::types::{
     canonical_windows_key, is_path_within, lexical_normalize, strip_prefix_ci_path, AgentResult,
@@ -539,14 +540,9 @@ fn rebase_params_for_context(tool: &str, old_root: &Path, new_root: &Path, param
                     }
                     continue;
                 }
-                let (path_part, line_spec) = strip_line_spec(raw);
-                if let Some(mut rebased) = rebase_plain_path(old_root, new_root, path_part) {
-                    if let Some((s, e)) = line_spec {
-                        match e {
-                            Some(end) => rebased.push_str(&format!(":{s}-{end}")),
-                            None => rebased.push_str(&format!(":{s}")),
-                        }
-                    }
+                let parsed = parse_target_line_col_spec(raw);
+                if let Some(mut rebased) = rebase_plain_path(old_root, new_root, parsed.path) {
+                    append_line_col_suffix(&mut rebased, &parsed.line_spec, parsed.column);
                     *raw = rebased;
                 }
             }
@@ -566,14 +562,9 @@ fn rebase_params_for_context(tool: &str, old_root: &Path, new_root: &Path, param
             }
             return;
         }
-        let (path_part, line_spec) = strip_line_spec(&raw);
-        if let Some(mut rebased) = rebase_plain_path(old_root, new_root, path_part) {
-            if let Some((s, e)) = line_spec {
-                match e {
-                    Some(end) => rebased.push_str(&format!(":{s}-{end}")),
-                    None => rebased.push_str(&format!(":{s}")),
-                }
-            }
+        let parsed = parse_target_line_col_spec(&raw);
+        if let Some(mut rebased) = rebase_plain_path(old_root, new_root, parsed.path) {
+            append_line_col_suffix(&mut rebased, &parsed.line_spec, parsed.column);
             map.insert("target".to_string(), Value::String(rebased));
         }
     }

@@ -418,7 +418,9 @@ impl RustWorkspaceBackend {
         // Extract ALL struct fields / enum variants cleanly around the symbol range (NO 40-cap!).
         let decl = sym.syntax_decl.clone().or_else(|| {
             let parsed = parse_declarations(&content);
-            find_at_line(&parsed, sym.line).cloned()
+            find_at_line(&parsed, sym.line)
+                .filter(|d| d.start_line == sym.line || hover_text.is_none())
+                .cloned()
         });
 
         let kind = decl.as_ref().map(|d| d.kind.clone());
@@ -855,6 +857,16 @@ impl RustWorkspaceBackend {
         if let Some(by_id) = self.try_resolve_by_id(target) {
             return Some(by_id);
         }
+        if let Some((file_part, line_num, col_1based)) = parse_line_col(target) {
+            if let Some(by_pos) =
+                self.try_resolve_symbol_at_line_col(file_part, line_num, col_1based)
+            {
+                return Some(by_pos);
+            }
+            if let Some(by_line) = self.resolve_by_file_line(file_part, line_num) {
+                return Some(by_line);
+            }
+        }
         if let Some(by_line) = self.try_resolve_by_line(target) {
             return Some(by_line);
         }
@@ -862,6 +874,34 @@ impl RustWorkspaceBackend {
             return Some(by_file_sym);
         }
         self.try_resolve_by_search(target).await
+    }
+
+    fn try_resolve_symbol_at_line_col(
+        &self,
+        file_part: &str,
+        line_num: usize,
+        col_1based: u32,
+    ) -> Option<RustSymbolTarget> {
+        let full = resolve_existing_file(&self.inner.workspace_root, file_part)?;
+        let content = std::fs::read_to_string(&full).ok()?;
+        let line_text = content.lines().nth(line_num.checked_sub(1)?)?;
+        let (ident, utf16_col) = identifier_at_1based_col(line_text, col_1based)?;
+        let decl = if is_rust_file(&full) {
+            let decls = parse_declarations(&content);
+            find_at_line(&decls, line_num)
+                .filter(|d| d.start_line == line_num && d.name == ident)
+                .cloned()
+        } else {
+            None
+        };
+        Some(RustSymbolTarget {
+            rel_path: self.relative_path(&full),
+            full_path: full,
+            line: line_num,
+            column: utf16_col,
+            name: ident.to_string(),
+            syntax_decl: decl,
+        })
     }
 
     pub(crate) fn try_resolve_exact_line_col_target(&self, target: &str) -> Option<RustSymbolTarget> {
@@ -925,6 +965,10 @@ impl RustWorkspaceBackend {
 
     fn try_resolve_by_line(&self, target: &str) -> Option<RustSymbolTarget> {
         let (file_part, line_num) = parse_single_line(target)?;
+        self.resolve_by_file_line(file_part, line_num)
+    }
+
+    fn resolve_by_file_line(&self, file_part: &str, line_num: usize) -> Option<RustSymbolTarget> {
         let full = resolve_existing_file(&self.inner.workspace_root, file_part)?;
         let decl = find_syntax_decl_at(&full, line_num, None);
         let col = match &decl {
@@ -1666,7 +1710,7 @@ fn parse_bare_line_range(raw: &str) -> Option<(usize, usize)> {
 
 pub(crate) fn parse_line_col(target: &str) -> Option<(&str, usize, u32)> {
     let trimmed = target.trim();
-    if trimmed.starts_with("rs:") {
+    if trimmed.starts_with("rs:") || trimmed.starts_with("ts:") || trimmed.contains("::") {
         return None;
     }
     let col_colon = trimmed.rfind(':')?;
@@ -1772,4 +1816,125 @@ fn read_snippet(
         return String::new();
     }
     truncate_snippet(lines[line - 1].trim(), 150)
+}
+
+fn identifier_at_1based_col(line_text: &str, col_1based: u32) -> Option<(&str, u32)> {
+    let target_char_idx = col_1based.checked_sub(1)? as usize;
+    let (byte_idx, ch) = line_text.char_indices().nth(target_char_idx)?;
+    if !(ch.is_ascii_alphanumeric() || ch == '_') {
+        return None;
+    }
+    let bytes = line_text.as_bytes();
+    let mut start = byte_idx;
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    let mut end = byte_idx + ch.len_utf8();
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        end += 1;
+    }
+    let ident = &line_text[start..end];
+    let first = ident.chars().next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    let is_raw_ident = start >= 2 && bytes[start - 2..start] == *b"r#";
+    if !is_raw_ident && is_non_symbol_keyword(ident) {
+        return None;
+    }
+    Some((ident, byte_col_to_utf16(line_text, byte_idx)))
+}
+
+fn is_non_symbol_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "pub" | "fn" | "let" | "mut" | "if" | "else" | "for" | "while" | "loop"
+            | "match" | "return" | "break" | "continue" | "use" | "mod" | "struct"
+            | "enum" | "union" | "trait" | "impl" | "where" | "async" | "await"
+            | "unsafe" | "extern" | "in" | "as" | "ref" | "move" | "dyn" | "const"
+            | "static" | "type" | "true" | "false"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[tokio::test]
+    async fn resolve_symbol_target_prefers_exact_line_col_and_falls_back_to_enclosing_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"lc_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let lib_rs = root.join("src/lib.rs");
+        fs::write(
+            &lib_rs,
+            "pub fn helper(v: i32) -> i32 {\n    v + 1\n}\n\npub fn caller(x: i32) -> i32 {\n    helper(x)\n}\n",
+        )
+        .unwrap();
+
+        let backend = RustWorkspaceBackend::new(root.join("Cargo.toml"));
+
+        // Exact line:col on call-site `helper` at line 6, col 5 -> resolves `helper` at exact position!
+        let call_site = backend
+            .resolve_symbol_target("src/lib.rs:6:5")
+            .await
+            .expect("call-site line:col should resolve");
+        assert_eq!(call_site.name, "helper");
+        assert_eq!(call_site.line, 6);
+        assert_eq!(call_site.column, 4);
+        assert!(call_site.syntax_decl.is_none());
+
+        // Exact line:col on declaration `helper` at line 1, col 8 -> attaches syntax_decl!
+        let decl_site = backend
+            .resolve_symbol_target("src/lib.rs:1:8")
+            .await
+            .expect("decl line:col should resolve");
+        assert_eq!(decl_site.name, "helper");
+        assert_eq!(decl_site.line, 1);
+        assert_eq!(decl_site.column, 7);
+        assert_eq!(
+            decl_site.syntax_decl.as_ref().map(|d| d.name.as_str()),
+            Some("helper")
+        );
+
+        // Windows/absolute path with line:col works too!
+        let abs_target = format!("{}:6:5", lib_rs.to_string_lossy());
+        let abs_hit = backend
+            .resolve_symbol_target(&abs_target)
+            .await
+            .expect("abs path line:col should resolve");
+        assert_eq!(abs_hit.name, "helper");
+        assert_eq!(abs_hit.line, 6);
+
+        // Non-identifier position (leading whitespace at line 6, col 1) falls back to enclosing `caller`!
+        let fallback = backend
+            .resolve_symbol_target("src/lib.rs:6:1")
+            .await
+            .expect("whitespace line:col should fall back to enclosing declaration");
+        assert_eq!(fallback.name, "caller");
+        assert_eq!(fallback.line, 5);
+        assert_eq!(
+            fallback.syntax_decl.as_ref().map(|d| d.name.as_str()),
+            Some("caller")
+        );
+
+        // `view="body"` on exact decl line:col returns the function body cleanly!
+        let body_res = backend
+            .handle_read(&serde_json::json!({
+                "target": "src/lib.rs:1:8",
+                "view": "body"
+            }))
+            .await;
+        assert_eq!(body_res.status, "ok", "body failed: {}", body_res.summary);
+        assert!(body_res.data.unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("v + 1"));
+    }
 }
