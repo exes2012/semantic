@@ -1,16 +1,54 @@
 use serde_json::{json, Value};
 
 use crate::backend::{get_arg_str, get_str, get_usize, RustWorkspaceBackend};
-use crate::cargo::{run_cargo_tracked, CargoRunOptions};
+use crate::bg_build::{
+    current_scoped_request_started_unix_ms, current_unix_ms, extract_request_started_unix_ms,
+    scope_request_started_unix_ms,
+};
+use crate::cargo::{run_cargo_tracked, CargoRunOptions, RustCrateInfo};
 use crate::{parse_str_list, AgentResult};
 
 use super::{DEFAULT_VERIFY_LIMIT, MAX_VERIFY_LIMIT};
 
-impl RustWorkspaceBackend {
-    // -------------------------------------------------------------------------
-    // Tool: build
-    // -------------------------------------------------------------------------
-    pub(crate) async fn handle_build(&self, params: &Value) -> AgentResult {
+struct ParsedBuildParams {
+    action: String,
+    is_combo: bool,
+    is_check_combo: bool,
+    target: Option<String>,
+    packages: Vec<String>,
+    features: Vec<String>,
+    all_features: bool,
+    no_default_features: bool,
+    target_dir: Option<String>,
+    no_run: bool,
+    test_target: Option<String>,
+    bin_target: Option<String>,
+    doc_tests: bool,
+    extra_filters: Vec<String>,
+    test_args: Vec<String>,
+    target_triple: Option<String>,
+    exclude: Vec<String>,
+    no_fail_fast: bool,
+    env_vars: Vec<(String, String)>,
+    explicit_filter: Option<String>,
+    limit: usize,
+    offset: usize,
+    severity_filter: Option<String>,
+    code_filter: Option<String>,
+    strict_lints: bool,
+    all_targets: bool,
+    deny_warnings: bool,
+    lib_only: bool,
+    release: bool,
+    tests_only: bool,
+    workspace_all: bool,
+    jobs: Option<u32>,
+    timeout_secs: Option<u64>,
+    soft_timeout_param: Option<std::time::Duration>,
+}
+
+impl ParsedBuildParams {
+    fn parse(params: &Value) -> Result<Self, String> {
         let action = get_str(params, "action")
             .unwrap_or("check")
             .trim()
@@ -25,59 +63,15 @@ impl RustWorkspaceBackend {
                 "check" | "build" | "test" | "clippy" | "fmt" | "fmt_check"
             )
         {
-            return AgentResult::error(format!(
+            return Err(format!(
                 "Unsupported Rust build action '{action}'. Supported: check, build, test, clippy, build_test, clippy_test, check_test, fmt, fmt_check."
             ));
         }
 
-        let target = get_str(params, "target").map(str::trim).filter(|s| !s.is_empty());
-        let owning_crate = match target {
-            Some(t) => self.find_owning_crate(t).await,
-            None => None,
-        };
-        let packages = parse_str_list(params, &["packages", "crates"]);
-        let features = parse_str_list(params, &["features"]);
-        let all_features = parse_build_bool(params, "allFeatures", false);
-        let no_default_features = parse_build_bool(params, "noDefaultFeatures", false);
-        let target_dir = get_arg_str(params, "targetDir")
-            .or_else(|| get_arg_str(params, "target_dir"))
+        let target = get_str(params, "target")
             .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let no_run = parse_build_bool(params, "noRun", false);
-        let test_target = get_arg_str(params, "testTarget")
-            .or_else(|| get_arg_str(params, "integrationTest"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let bin_target = get_arg_str(params, "bin")
-            .or_else(|| get_arg_str(params, "binTarget"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let doc_tests = parse_build_bool(params, "doc", false);
-        let extra_filters = parse_str_list(params, &["filters"]);
-        let test_args = parse_str_list(params, &["testArgs", "extraArgs"]);
-        let target_triple = get_arg_str(params, "targetTriple")
-            .or_else(|| get_arg_str(params, "triple"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let exclude = parse_str_list(params, &["exclude", "excludes"]);
-        let no_fail_fast = parse_build_bool(params, "noFailFast", false);
-        let env_vars = parse_build_env_map(params);
-        let explicit_filter = get_arg_str(params, "filter")
-            .or_else(|| get_arg_str(params, "testName"))
-            .or_else(|| get_arg_str(params, "test"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let test_filter = if action == "test" || is_combo {
-            explicit_filter.or_else(|| if owning_crate.is_none() { target } else { None })
-        } else {
-            None
-        };
-        let limit = get_usize(params, "limit")
-            .unwrap_or(DEFAULT_VERIFY_LIMIT)
-            .clamp(1, MAX_VERIFY_LIMIT);
-        let offset = get_usize(params, "offset").unwrap_or(0);
-        let severity_filter = get_arg_str(params, "severity");
-        let code_filter = get_arg_str(params, "code");
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let strict_lints = parse_build_bool(params, "strict", false)
             || get_arg_str(params, "lintProfile")
                 .or_else(|| get_str(params, "lintProfile"))
@@ -90,44 +84,180 @@ impl RustWorkspaceBackend {
         // Strict clippy profile targets production crates (lib/bins) by default so `unwrap_used`
         // catches production footguns without breaking unit/integration tests.
         let all_targets = explicit_all_targets.unwrap_or(is_combo && !strict_lints);
-        let is_check_combo = matches!(action.as_str(), "check_test" | "build_test" | "build+test");
+        let is_check_combo =
+            matches!(action.as_str(), "check_test" | "build_test" | "build+test");
         let deny_warnings = parse_build_bool(
             params,
             "denyWarnings",
             strict_lints || (is_combo && !is_check_combo),
         );
-        let lib_only = parse_build_bool(params, "lib", false);
         let configuration = get_str(params, "configuration")
             .or_else(|| get_arg_str(params, "configuration"))
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let release = parse_build_bool(params, "release", false)
             || configuration.is_some_and(|c| c.eq_ignore_ascii_case("release"));
-        let tests_only = parse_build_bool(params, "tests", false);
-        let workspace_all = parse_build_bool(params, "workspaceMembers", false)
-            || parse_build_bool(params, "allMembers", false);
-        let jobs = parse_build_u64(params, "jobs")
-            .and_then(|j| u32::try_from(j).ok())
-            .filter(|&j| j >= 1);
-        let timeout_secs = parse_build_u64(params, "timeoutSec");
-        let soft_timeout_param = parse_build_u64(params, "softTimeoutSec")
-            .map(|s| std::time::Duration::from_secs(s.clamp(1, 600)));
 
-        if is_combo {
-            let combo_started = std::time::Instant::now();
-            let soft_total =
-                soft_timeout_param.unwrap_or_else(crate::bg_build::resolve_soft_build_timeout);
-            let lint_action = if is_check_combo { "check" } else { "clippy" };
+        Ok(Self {
+            action,
+            is_combo,
+            is_check_combo,
+            target,
+            packages: parse_str_list(params, &["packages", "crates"]),
+            features: parse_str_list(params, &["features"]),
+            all_features: parse_build_bool(params, "allFeatures", false),
+            no_default_features: parse_build_bool(params, "noDefaultFeatures", false),
+            target_dir: get_arg_str(params, "targetDir")
+                .or_else(|| get_arg_str(params, "target_dir"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            no_run: parse_build_bool(params, "noRun", false),
+            test_target: get_arg_str(params, "testTarget")
+                .or_else(|| get_arg_str(params, "integrationTest"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            bin_target: get_arg_str(params, "bin")
+                .or_else(|| get_arg_str(params, "binTarget"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            doc_tests: parse_build_bool(params, "doc", false),
+            extra_filters: parse_str_list(params, &["filters"]),
+            test_args: parse_str_list(params, &["testArgs", "extraArgs"]),
+            target_triple: get_arg_str(params, "targetTriple")
+                .or_else(|| get_arg_str(params, "triple"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            exclude: parse_str_list(params, &["exclude", "excludes"]),
+            no_fail_fast: parse_build_bool(params, "noFailFast", false),
+            env_vars: parse_build_env_map(params),
+            explicit_filter: get_arg_str(params, "filter")
+                .or_else(|| get_arg_str(params, "testName"))
+                .or_else(|| get_arg_str(params, "test"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            limit: get_usize(params, "limit")
+                .unwrap_or(DEFAULT_VERIFY_LIMIT)
+                .clamp(1, MAX_VERIFY_LIMIT),
+            offset: get_usize(params, "offset").unwrap_or(0),
+            severity_filter: get_arg_str(params, "severity").map(ToString::to_string),
+            code_filter: get_arg_str(params, "code").map(ToString::to_string),
+            strict_lints,
+            all_targets,
+            deny_warnings,
+            lib_only: parse_build_bool(params, "lib", false),
+            release,
+            tests_only: parse_build_bool(params, "tests", false),
+            workspace_all: parse_build_bool(params, "workspaceMembers", false)
+                || parse_build_bool(params, "allMembers", false),
+            jobs: parse_build_u64(params, "jobs")
+                .and_then(|j| u32::try_from(j).ok())
+                .filter(|&j| j >= 1),
+            timeout_secs: parse_build_u64(params, "timeoutSec"),
+            soft_timeout_param: parse_build_u64(params, "softTimeoutSec")
+                .map(|s| std::time::Duration::from_secs(s.clamp(1, 600))),
+        })
+    }
+
+    fn resolved_test_filter(&self) -> Option<&str> {
+        if self.action == "test" || self.is_combo {
+            self.explicit_filter.as_deref()
+        } else {
+            None
+        }
+    }
+
+    fn single_cargo_options<'a>(
+        &'a self,
+        owning_crate: Option<&'a RustCrateInfo>,
+        test_filter: Option<&'a str>,
+    ) -> CargoRunOptions<'a> {
+        CargoRunOptions {
+            action: &self.action,
+            crate_info: owning_crate,
+            packages: &self.packages,
+            features: &self.features,
+            all_features: self.all_features,
+            no_default_features: self.no_default_features,
+            target_dir: self.target_dir.as_deref(),
+            no_run: self.no_run,
+            test_filter,
+            test_target: self.test_target.as_deref(),
+            bin_target: self.bin_target.as_deref(),
+            doc_tests: self.doc_tests,
+            extra_filters: &self.extra_filters,
+            test_args: &self.test_args,
+            target_triple: self.target_triple.as_deref(),
+            exclude: &self.exclude,
+            no_fail_fast: self.no_fail_fast,
+            env_vars: &self.env_vars,
+            offset: self.offset,
+            limit: self.limit,
+            severity_filter: self.severity_filter.as_deref(),
+            code_filter: self.code_filter.as_deref(),
+            is_verify: false,
+            all_targets: self.all_targets,
+            deny_warnings: self.deny_warnings,
+            strict_lints: self.strict_lints,
+            lib_only: self.lib_only,
+            release: self.release,
+            tests_only: self.tests_only,
+            workspace_all: self.workspace_all,
+            jobs: self.jobs,
+            timeout_secs: self.timeout_secs,
+            soft_timeout_override: self.soft_timeout_param,
+        }
+    }
+}
+
+impl RustWorkspaceBackend {
+    // -------------------------------------------------------------------------
+    // Tool: build
+    // -------------------------------------------------------------------------
+    pub(crate) async fn handle_build(&self, params: &Value) -> AgentResult {
+        let request_started_unix_ms = extract_request_started_unix_ms(params)
+            .or_else(current_scoped_request_started_unix_ms)
+            .unwrap_or_else(current_unix_ms);
+        scope_request_started_unix_ms(
+            Some(request_started_unix_ms),
+            self.handle_build_inner(params),
+        )
+        .await
+    }
+
+    async fn handle_build_inner(&self, params: &Value) -> AgentResult {
+        let parsed = match ParsedBuildParams::parse(params) {
+            Ok(p) => p,
+            Err(msg) => return AgentResult::error(msg),
+        };
+        let owning_crate = match parsed.target.as_deref() {
+            Some(t) => self.find_owning_crate(t).await,
+            None => None,
+        };
+        let test_filter = parsed.resolved_test_filter().or_else(|| {
+            if (parsed.action == "test" || parsed.is_combo) && owning_crate.is_none() {
+                parsed.target.as_deref()
+            } else {
+                None
+            }
+        });
+
+        if parsed.is_combo {
+            let lint_action = if parsed.is_check_combo { "check" } else { "clippy" };
             let lint_res = run_cargo_tracked(
                 &self.inner.workspace_root,
                 CargoRunOptions {
                     action: lint_action,
                     crate_info: owning_crate.as_ref(),
-                    packages: &packages,
-                    features: &features,
-                    all_features,
-                    no_default_features,
-                    target_dir,
+                    packages: &parsed.packages,
+                    features: &parsed.features,
+                    all_features: parsed.all_features,
+                    no_default_features: parsed.no_default_features,
+                    target_dir: parsed.target_dir.as_deref(),
                     no_run: false,
                     test_filter: None,
                     test_target: None,
@@ -135,25 +265,25 @@ impl RustWorkspaceBackend {
                     doc_tests: false,
                     extra_filters: &[],
                     test_args: &[],
-                    target_triple,
-                    exclude: &exclude,
+                    target_triple: parsed.target_triple.as_deref(),
+                    exclude: &parsed.exclude,
                     no_fail_fast: false,
-                    env_vars: &env_vars,
-                    offset,
-                    limit,
-                    severity_filter,
-                    code_filter,
+                    env_vars: &parsed.env_vars,
+                    offset: parsed.offset,
+                    limit: parsed.limit,
+                    severity_filter: parsed.severity_filter.as_deref(),
+                    code_filter: parsed.code_filter.as_deref(),
                     is_verify: false,
-                    all_targets,
-                    deny_warnings,
-                    strict_lints,
+                    all_targets: parsed.all_targets,
+                    deny_warnings: parsed.deny_warnings,
+                    strict_lints: parsed.strict_lints,
                     lib_only: false,
-                    release,
-                    tests_only,
-                    workspace_all,
-                    jobs,
-                    timeout_secs,
-                    soft_timeout_override: Some(soft_total),
+                    release: parsed.release,
+                    tests_only: parsed.tests_only,
+                    workspace_all: parsed.workspace_all,
+                    jobs: parsed.jobs,
+                    timeout_secs: parsed.timeout_secs,
+                    soft_timeout_override: parsed.soft_timeout_param,
                 },
                 Some(&self.inner.bg_builds),
             )
@@ -177,45 +307,42 @@ impl RustWorkspaceBackend {
                 return lint_res;
             }
 
-            let remaining_soft = soft_total
-                .saturating_sub(combo_started.elapsed())
-                .max(std::time::Duration::from_millis(500));
             let test_res = run_cargo_tracked(
                 &self.inner.workspace_root,
                 CargoRunOptions {
                     action: "test",
                     crate_info: owning_crate.as_ref(),
-                    packages: &packages,
-                    features: &features,
-                    all_features,
-                    no_default_features,
-                    target_dir,
-                    no_run,
+                    packages: &parsed.packages,
+                    features: &parsed.features,
+                    all_features: parsed.all_features,
+                    no_default_features: parsed.no_default_features,
+                    target_dir: parsed.target_dir.as_deref(),
+                    no_run: parsed.no_run,
                     test_filter,
-                    test_target,
-                    bin_target,
-                    doc_tests,
-                    extra_filters: &extra_filters,
-                    test_args: &test_args,
-                    target_triple,
-                    exclude: &exclude,
-                    no_fail_fast,
-                    env_vars: &env_vars,
-                    offset,
-                    limit,
+                    test_target: parsed.test_target.as_deref(),
+                    bin_target: parsed.bin_target.as_deref(),
+                    doc_tests: parsed.doc_tests,
+                    extra_filters: &parsed.extra_filters,
+                    test_args: &parsed.test_args,
+                    target_triple: parsed.target_triple.as_deref(),
+                    exclude: &parsed.exclude,
+                    no_fail_fast: parsed.no_fail_fast,
+                    env_vars: &parsed.env_vars,
+                    offset: parsed.offset,
+                    limit: parsed.limit,
                     severity_filter: None,
                     code_filter: None,
                     is_verify: false,
                     all_targets: false,
                     deny_warnings: false,
                     strict_lints: false,
-                    lib_only,
-                    release,
-                    tests_only,
-                    workspace_all,
-                    jobs,
-                    timeout_secs,
-                    soft_timeout_override: Some(remaining_soft),
+                    lib_only: parsed.lib_only,
+                    release: parsed.release,
+                    tests_only: parsed.tests_only,
+                    workspace_all: parsed.workspace_all,
+                    jobs: parsed.jobs,
+                    timeout_secs: parsed.timeout_secs,
+                    soft_timeout_override: parsed.soft_timeout_param,
                 },
                 Some(&self.inner.bg_builds),
             )
@@ -224,7 +351,7 @@ impl RustWorkspaceBackend {
             if let Value::Object(ref mut map) = merged_data {
                 map.insert("lintSummary".to_string(), json!(lint_res.summary));
                 map.insert("lintExitCode".to_string(), json!(lint_exit));
-                if strict_lints && lint_action == "clippy" {
+                if parsed.strict_lints && lint_action == "clippy" {
                     map.insert("lintProfile".to_string(), json!("strict"));
                 }
             }
@@ -241,44 +368,29 @@ impl RustWorkspaceBackend {
 
         run_cargo_tracked(
             &self.inner.workspace_root,
-            CargoRunOptions {
-                action: &action,
-                crate_info: owning_crate.as_ref(),
-                packages: &packages,
-                features: &features,
-                all_features,
-                no_default_features,
-                target_dir,
-                no_run,
-                test_filter,
-                test_target,
-                bin_target,
-                doc_tests,
-                extra_filters: &extra_filters,
-                test_args: &test_args,
-                target_triple,
-                exclude: &exclude,
-                no_fail_fast,
-                env_vars: &env_vars,
-                offset,
-                limit,
-                severity_filter,
-                code_filter,
-                is_verify: false,
-                all_targets,
-                deny_warnings,
-                strict_lints,
-                lib_only,
-                release,
-                tests_only,
-                workspace_all,
-                jobs,
-                timeout_secs,
-                soft_timeout_override: soft_timeout_param,
-            },
+            parsed.single_cargo_options(owning_crate.as_ref(), test_filter),
             Some(&self.inner.bg_builds),
         )
         .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn preview_build_cargo_args(&self, params: &Value) -> Result<Vec<String>, String> {
+        let parsed = ParsedBuildParams::parse(params)?;
+        let owning_crate = match parsed.target.as_deref() {
+            Some(t) => self.find_owning_crate(t).await,
+            None => None,
+        };
+        let test_filter = parsed.resolved_test_filter().or_else(|| {
+            if (parsed.action == "test" || parsed.is_combo) && owning_crate.is_none() {
+                parsed.target.as_deref()
+            } else {
+                None
+            }
+        });
+        Ok(crate::cargo::build_cargo_args(
+            &parsed.single_cargo_options(owning_crate.as_ref(), test_filter),
+        ))
     }
 }
 
@@ -330,4 +442,60 @@ pub(super) fn parse_build_env_map(params: &Value) -> Vec<(String, String)> {
         out.push((key.to_string(), val));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn build_configuration_release_on_temp_crate_emits_release_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"rel_arg_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+
+        let backend = RustWorkspaceBackend::new(root.join("Cargo.toml"));
+
+        let top_release = backend
+            .preview_build_cargo_args(&json!({
+                "action": "build",
+                "configuration": "release"
+            }))
+            .await
+            .expect("top-level configuration=release");
+        assert!(
+            top_release.starts_with(&["build".to_string()]) && top_release.contains(&"--release".to_string()),
+            "expected cargo build --release args, got: {top_release:?}"
+        );
+
+        let nested_release = backend
+            .preview_build_cargo_args(&json!({
+                "action": "build",
+                "arguments": { "configuration": "Release" }
+            }))
+            .await
+            .expect("arguments.configuration=Release");
+        assert!(
+            nested_release.contains(&"--release".to_string()),
+            "expected --release for arguments.configuration='Release', got: {nested_release:?}"
+        );
+
+        let debug_build = backend
+            .preview_build_cargo_args(&json!({
+                "action": "build",
+                "configuration": "debug"
+            }))
+            .await
+            .expect("configuration=debug");
+        assert!(
+            !debug_build.contains(&"--release".to_string()),
+            "debug configuration must NOT emit --release, got: {debug_build:?}"
+        );
+    }
 }

@@ -12,6 +12,17 @@ use crate::process_exec::{resolve_pipe_grace, run_bounded_command};
 use crate::protocol::{apply_lsp_edits, parse_lsp_text_edit, LspTextEdit};
 
 
+pub(super) const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 22;
+
+pub(super) fn parse_verify_timeout_secs(params: &Value) -> u64 {
+    params
+        .get("verifyTimeoutSec")
+        .or_else(|| params.get("arguments").and_then(|a| a.get("verifyTimeoutSec")))
+        .and_then(Value::as_u64)
+        .map(|s| s.clamp(5, 120))
+        .unwrap_or(DEFAULT_VERIFY_TIMEOUT_SECS)
+}
+
 pub(crate) enum CargoCheckOutcome {
     Completed {
         changed_diags: Vec<Value>,
@@ -27,8 +38,12 @@ impl RustWorkspaceBackend {
         rel_files: &[String],
         changed_rel_set: &HashSet<String>,
     ) -> CargoCheckOutcome {
-        self.run_bounded_cargo_check_for_changed_timeout(rel_files, changed_rel_set, 22)
-            .await
+        self.run_bounded_cargo_check_for_changed_timeout(
+            rel_files,
+            changed_rel_set,
+            DEFAULT_VERIFY_TIMEOUT_SECS,
+        )
+        .await
     }
 
     pub(crate) async fn run_bounded_cargo_check_for_changed_timeout(

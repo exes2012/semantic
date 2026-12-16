@@ -415,3 +415,103 @@ async fn batch_edit_collects_all_errors_in_one_pass_without_writing() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn batch_edits_inherit_top_level_register_mod_and_pub_mod_unless_overridden() {
+    let params = json!({
+        "operation": "edit",
+        "arguments": {
+            "registerMod": false,
+            "pubMod": false,
+            "edits": [
+                { "target": "src/a.rs", "create": true, "code": "pub fn a() {}" },
+                { "target": "src/b.rs", "create": true, "registerMod": true, "code": "pub fn b() {}" },
+                { "target": "src/c.rs", "create": true, "registerMod": true, "pubMod": true, "code": "pub fn c() {}" }
+            ]
+        }
+    });
+    let specs = parse_semantic_edit_specs("edit", "", &params).expect("parse batch specs");
+    assert_eq!(specs.len(), 3);
+    assert!(!specs[0].register_mod);
+    assert!(!specs[0].pub_mod);
+    assert!(specs[1].register_mod);
+    assert!(!specs[1].pub_mod);
+    assert!(specs[2].register_mod);
+    assert!(specs[2].pub_mod);
+}
+
+#[tokio::test]
+async fn create_batch_sees_same_batch_parent_and_reports_missing_parent_mod() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"reg_batch_fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub fn root_ok() -> i32 { 1 }\n").unwrap();
+
+    let backend = RustWorkspaceBackend::new(root.join("Cargo.toml"));
+
+    // 1. Child listed BEFORE parent in same batch -> still finds `src/model.rs` in `working`.
+    let batch_res = backend
+        .handle_refactor(&json!({
+            "operation": "edit",
+            "mode": "apply",
+            "arguments": {
+                "autoImport": false,
+                "verify": false,
+                "pubMod": false,
+                "edits": [
+                    { "target": "src/model/expression.rs", "create": true, "code": "pub fn expr() -> i32 { 2 }" },
+                    { "target": "src/model.rs", "create": true, "pubMod": true, "code": "pub struct Model;" }
+                ]
+            }
+        }))
+        .await;
+    assert_eq!(batch_res.status, "ok", "batch create failed: {}", batch_res.summary);
+    let lib_src = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    let model_src = std::fs::read_to_string(root.join("src/model.rs")).unwrap();
+    assert!(lib_src.contains("pub mod model;"), "expected pub mod model in src/lib.rs:\n{lib_src}");
+    assert!(
+        model_src.contains("mod expression;") && !model_src.contains("pub mod expression;"),
+        "expected inherited pubMod=false -> `mod expression;` in src/model.rs:\n{model_src}"
+    );
+
+    // 2. Orphan file in a directory with no mod.rs/lib.rs/main.rs/<dir>.rs reports loudly instead of silent skip.
+    let orphan_res = backend
+        .handle_refactor(&json!({
+            "operation": "edit",
+            "target": "src/orphan/leaf.rs",
+            "mode": "apply",
+            "arguments": {
+                "create": true,
+                "registerMod": true,
+                "autoImport": false,
+                "verify": false,
+                "code": "pub fn leaf() -> i32 { 3 }"
+            }
+        }))
+        .await;
+    assert_eq!(orphan_res.status, "ok", "orphan create failed: {}", orphan_res.summary);
+    assert!(root.join("src/orphan/leaf.rs").is_file());
+    assert!(
+        orphan_res.summary.contains("registerMod skipped for 'src/orphan/leaf.rs'"),
+        "summary must report missing parent mod: {}",
+        orphan_res.summary
+    );
+    let data = orphan_res.data.as_ref().unwrap();
+    assert!(
+        data["checksSkipped"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str().is_some_and(|s| s.contains("no parent module file found")))),
+        "expected checksSkipped warning: {data}"
+    );
+    assert!(
+        data["hints"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str().is_some_and(|s| s.contains("no parent module file")))),
+        "expected actionable hint: {data}"
+    );
+}

@@ -8,11 +8,12 @@
 //! `BgBuildReport` that piggybacks onto the next tool response for the workspace.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
@@ -28,7 +29,76 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Default soft-timeout handoff ceiling (165 s — 15 s headroom before 180 s MCP transport deadline).
 pub const DEFAULT_MCP_SOFT_TIMEOUT_SECS: u64 = 165;
+/// Minimum effective soft-timeout floor (5 s) when subtracting pre-spawn elapsed time.
+pub const MIN_EFFECTIVE_SOFT_TIMEOUT_SECS: u64 = 5;
+/// Internal parameter carrying the hub/daemon request-start timestamp across IPC.
+pub const REQUEST_STARTED_UNIX_MS_PARAM: &str = "_requestStartedUnixMs";
 const MAX_STREAM_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+
+tokio::task_local! {
+    static REQUEST_STARTED_UNIX_MS: Option<u64>;
+}
+
+/// Returns the current wall-clock timestamp in Unix epoch milliseconds.
+pub fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Extracts `_requestStartedUnixMs` from top-level `params` or `params.arguments`, if present.
+pub fn extract_request_started_unix_ms(params: &Value) -> Option<u64> {
+    let raw = params
+        .get(REQUEST_STARTED_UNIX_MS_PARAM)
+        .or_else(|| params.get("arguments").and_then(|a| a.get(REQUEST_STARTED_UNIX_MS_PARAM)));
+    match raw {
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+/// Removes internal deadline-tracking keys from `params` so they are never echoed.
+pub fn strip_internal_request_meta(params: &mut Value) {
+    if let Some(map) = params.as_object_mut() {
+        map.remove(REQUEST_STARTED_UNIX_MS_PARAM);
+        if let Some(Value::Object(args)) = map.get_mut("arguments") {
+            args.remove(REQUEST_STARTED_UNIX_MS_PARAM);
+        }
+    }
+}
+
+/// Runs `fut` with a task-local request-start timestamp so downstream soft-bounded commands
+/// subtract pre-spawn elapsed time uniformly (including `verify(level="cargo")`).
+pub async fn scope_request_started_unix_ms<F: Future>(
+    started_unix_ms: Option<u64>,
+    fut: F,
+) -> F::Output {
+    REQUEST_STARTED_UNIX_MS.scope(started_unix_ms, fut).await
+}
+
+/// Returns the active task-local request-start timestamp, if inside `scope_request_started_unix_ms`.
+pub fn current_scoped_request_started_unix_ms() -> Option<u64> {
+    REQUEST_STARTED_UNIX_MS.try_with(|v| *v).ok().flatten()
+}
+
+/// Computes `max(5 s, base_soft - elapsed_before_spawn)` (preserving sub-5 s test overrides).
+pub fn resolve_remaining_soft_timeout(
+    base_soft: Duration,
+    request_started_unix_ms: Option<u64>,
+) -> Duration {
+    let Some(started_ms) = request_started_unix_ms else {
+        return base_soft;
+    };
+    let elapsed = Duration::from_millis(current_unix_ms().saturating_sub(started_ms));
+    let min_floor = if base_soft >= Duration::from_secs(MIN_EFFECTIVE_SOFT_TIMEOUT_SECS) {
+        Duration::from_secs(MIN_EFFECTIVE_SOFT_TIMEOUT_SECS)
+    } else {
+        Duration::from_millis(250).min(base_soft)
+    };
+    base_soft.saturating_sub(elapsed).max(min_floor)
+}
 
 /// Resolves the soft handoff deadline (`SEMANTIC_MCP_SOFT_TIMEOUT_SEC`, clamped 1..=600, default 165 s).
 pub fn resolve_soft_build_timeout() -> Duration {
@@ -268,11 +338,27 @@ pub enum SoftBoundedOutcome {
 /// - If `soft_timeout < hard_timeout` and `soft_timeout` elapses -> keeps process alive and
 ///   returns `ContinuedInBackground` with a clean partial output snapshot.
 pub async fn run_soft_bounded_command(
-    mut cmd: Command,
+    cmd: Command,
     soft_timeout: Duration,
     hard_timeout: Duration,
     pipe_grace: Duration,
 ) -> std::io::Result<SoftBoundedOutcome> {
+    run_soft_bounded_command_from(cmd, None, soft_timeout, hard_timeout, pipe_grace).await
+}
+
+/// Runs `cmd` with Job Object containment and soft handoff measured from `request_started_unix_ms`
+/// (or the active `scope_request_started_unix_ms`), clamping effective soft timeout to at least 5 s
+/// for standard `>= 5 s` soft budgets.
+pub async fn run_soft_bounded_command_from(
+    mut cmd: Command,
+    request_started_unix_ms: Option<u64>,
+    soft_budget: Duration,
+    hard_timeout: Duration,
+    pipe_grace: Duration,
+) -> std::io::Result<SoftBoundedOutcome> {
+    let effective_started_ms =
+        request_started_unix_ms.or_else(current_scoped_request_started_unix_ms);
+    let soft_timeout = resolve_remaining_soft_timeout(soft_budget, effective_started_ms);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -498,24 +584,99 @@ pub fn spawn_bg_build_continuation<F>(
 where
     F: FnOnce(&BoundedOutput) -> (String, String) + Send + 'static,
 {
+    spawn_bg_build_continuation_inner(
+        workspace_root,
+        artifact_id,
+        artifact_handle,
+        label,
+        bg,
+        None::<fn() -> String>,
+        render_final,
+    )
+}
+
+/// Spawns a background build continuation and writes the initial partial snapshot to `artifact_id`
+/// via `spawn_blocking` so large partial logs do not delay returning the soft-handoff response.
+pub fn spawn_bg_build_continuation_with_initial<I, F>(
+    workspace_root: PathBuf,
+    artifact_id: String,
+    artifact_handle: String,
+    label: String,
+    bg: BackgroundProcess,
+    render_initial: I,
+    render_final: F,
+) -> JoinHandle<()>
+where
+    I: FnOnce() -> String + Send + 'static,
+    F: FnOnce(&BoundedOutput) -> (String, String) + Send + 'static,
+{
+    spawn_bg_build_continuation_inner(
+        workspace_root,
+        artifact_id,
+        artifact_handle,
+        label,
+        bg,
+        Some(render_initial),
+        render_final,
+    )
+}
+
+fn spawn_bg_build_continuation_inner<I, F>(
+    workspace_root: PathBuf,
+    artifact_id: String,
+    artifact_handle: String,
+    label: String,
+    bg: BackgroundProcess,
+    render_initial: Option<I>,
+    render_final: F,
+) -> JoinHandle<()>
+where
+    I: FnOnce() -> String + Send + 'static,
+    F: FnOnce(&BoundedOutput) -> (String, String) + Send + 'static,
+{
     let guard = begin_bg_build(&workspace_root);
     tokio::spawn(async move {
         let _keep_guard = guard;
+        let initial_write = render_initial.map(|render_init| {
+            let init_id = artifact_id.clone();
+            tokio::task::spawn_blocking(move || {
+                let partial_log = render_init();
+                let _ = crate::build_log::update_build_log(&init_id, &partial_log);
+            })
+        });
+
         let final_out = bg.wait_to_completion().await;
-        let (final_summary, raw_log) = render_final(&final_out);
-        let full_log = format_completed_bg_log(&raw_log, &final_summary);
-        let _ = crate::build_log::update_build_log(&artifact_id, &full_log);
-        record_completed_bg_build(
-            &workspace_root,
-            BgBuildReport {
-                label,
-                artifact: artifact_handle,
-                exit_code: final_out.exit_code,
-                timed_out: final_out.timed_out,
-                duration_seconds: final_out.duration_seconds,
-                summary: final_summary,
-            },
-        );
+        // Wait for initial partial write before updating with final output so it can never overwrite it.
+        if let Some(handle) = initial_write {
+            let _ = handle.await;
+        }
+
+        let final_outcome = tokio::task::spawn_blocking(move || {
+            let (final_summary, raw_log) = render_final(&final_out);
+            let full_log = format_completed_bg_log(&raw_log, &final_summary);
+            let _ = crate::build_log::update_build_log(&artifact_id, &full_log);
+            (
+                final_summary,
+                final_out.exit_code,
+                final_out.timed_out,
+                final_out.duration_seconds,
+            )
+        })
+        .await;
+
+        if let Ok((final_summary, exit_code, timed_out, duration_seconds)) = final_outcome {
+            record_completed_bg_build(
+                &workspace_root,
+                BgBuildReport {
+                    label,
+                    artifact: artifact_handle,
+                    exit_code,
+                    timed_out,
+                    duration_seconds,
+                    summary: final_summary,
+                },
+            );
+        }
     })
 }
 

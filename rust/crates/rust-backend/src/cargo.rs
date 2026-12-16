@@ -10,9 +10,9 @@ use tokio::task::JoinHandle;
 
 use crate::bg_build::{
     format_partial_running_log, resolve_soft_build_timeout, run_soft_bounded_command,
-    spawn_bg_build_continuation, SoftBoundedOutcome,
+    spawn_bg_build_continuation_with_initial, SoftBoundedOutcome,
 };
-use crate::build_log::store_build_log;
+use crate::build_log::{next_log_id, store_build_log};
 use crate::cargo_summary::{
     build_cargo_test_result, combine_test_streams, count_test_totals,
     format_cargo_test_completion_summary,
@@ -754,6 +754,21 @@ pub async fn run_cargo_tracked(
     }
 }
 
+fn tail_utf8_on_line_boundary(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    if let Some(nl) = text[start..].find('\n') {
+        &text[start + nl + 1..]
+    } else {
+        &text[start..]
+    }
+}
+
 fn handoff_cargo_to_background(
     workspace_root: &Path,
     action: &str,
@@ -764,24 +779,35 @@ fn handoff_cargo_to_background(
     bg_handles: Option<&Mutex<Vec<JoinHandle<()>>>>,
 ) -> AgentResult {
     let label = format!("cargo {action}{scope_label}");
-    let partial_body = if action == "test" {
-        combine_test_streams(&partial.stdout, &partial.stderr)
-    } else {
-        build_cargo_raw_log(&partial.stdout, &partial.stderr)
-    };
-    let partial_log = format_partial_running_log(
-        &partial_body,
-        &label,
-        partial.duration_seconds,
-        hard_timeout.as_secs(),
-    );
-    let stored = store_build_log(&partial_log);
-    let (artifact_id, artifact_handle, total_lines, toc) = match stored {
-        Some(s) => (Some(s.id), Some(s.handle), Some(s.total_lines), s.toc),
-        None => (None, None, None, Vec::new()),
-    };
+    let artifact_id = next_log_id();
+    let artifact_handle = format!("artifact://build/{artifact_id}");
+    let hard_secs = hard_timeout.as_secs();
 
-    let partial_detail = if action == "test" {
+    const TAIL_SCAN_BYTES: usize = 128 * 1024;
+    const INLINE_PARSE_CAP_BYTES: usize = 256 * 1024;
+
+    let stdout_tail = tail_utf8_on_line_boundary(&partial.stdout, TAIL_SCAN_BYTES);
+    let stderr_tail = tail_utf8_on_line_boundary(&partial.stderr, TAIL_SCAN_BYTES);
+    let tail_body = if action == "test" {
+        combine_test_streams(stdout_tail, stderr_tail)
+    } else {
+        build_cargo_raw_log(stdout_tail, stderr_tail)
+    };
+    let tail: String = tail_body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(25)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let partial_detail = if partial.stdout.len() > INLINE_PARSE_CAP_BYTES {
+        let total_kb = (partial.stdout.len() + partial.stderr.len()) / 1024;
+        format!("partial: {total_kb} KB output captured so far")
+    } else if action == "test" {
         let (p, f, _) = count_test_totals(&partial.stdout);
         format!("partial: {p} passed, {f} failed so far")
     } else {
@@ -797,95 +823,83 @@ fn handoff_cargo_to_background(
         format!("partial: {errs} error(s) so far")
     };
 
-    let tail: String = partial_body
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .rev()
-        .take(25)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let handle_str = artifact_handle
-        .clone()
-        .unwrap_or_else(|| "artifact://build/unavailable".to_string());
     let summary = format!(
-        "{label} still running after {:.1}s ({partial_detail}); continuing in background (hard limit {}s). Read {handle_str} or wait for next tool call for final result.",
+        "{label} still running after {:.1}s ({partial_detail}); continuing in background (hard limit {hard_secs}s). Read {artifact_handle} or wait for next tool call for final result.",
         partial.duration_seconds,
-        hard_timeout.as_secs()
     );
 
-    if let (Some(id), Some(handle)) = (artifact_id, artifact_handle.clone()) {
-        let action_owned = action.to_string();
-        let label_owned = label.clone();
-        let hard_secs = hard_timeout.as_secs();
-        let handle = spawn_bg_build_continuation(
-            workspace_root.to_path_buf(),
-            id,
-            handle,
-            label,
-            bg,
-            move |final_out| {
-                let raw = if action_owned == "test" {
-                    combine_test_streams(&final_out.stdout, &final_out.stderr)
-                } else {
-                    build_cargo_raw_log(&final_out.stdout, &final_out.stderr)
-                };
-                let final_summary = if final_out.timed_out {
-                    format!(
-                        "{label_owned} TIMED OUT after {hard_secs}s (hard limit reached)."
-                    )
-                } else if action_owned == "test" {
-                    format_cargo_test_completion_summary(&label_owned, final_out)
-                } else {
-                    let diags = parse_cargo_json_diagnostics(&final_out.stdout);
-                    let errs = diags
-                        .iter()
-                        .filter(|d| {
-                            d.get("severity")
-                                .and_then(Value::as_str)
-                                .is_some_and(|s| s.eq_ignore_ascii_case("error"))
-                        })
-                        .count();
-                    let warns = diags.len().saturating_sub(errs);
-                    format!(
-                        "{label_owned} finished in {:.1}s (exit {}): {errs} error(s), {warns} warning(s).",
-                        final_out.duration_seconds, final_out.exit_code
-                    )
-                };
-                (final_summary, raw)
-            },
-        );
-        if let Some(handles) = bg_handles {
-            if let Ok(mut guard) = handles.lock() {
-                guard.retain(|h| !h.is_finished());
-                guard.push(handle);
-            }
+    let partial_dur = partial.duration_seconds;
+    let partial_stdout = partial.stdout;
+    let partial_stderr = partial.stderr;
+    let init_action = action.to_string();
+    let init_label = label.clone();
+    let final_action = action.to_string();
+    let final_label = label.clone();
+
+    let handle = spawn_bg_build_continuation_with_initial(
+        workspace_root.to_path_buf(),
+        artifact_id,
+        artifact_handle.clone(),
+        label,
+        bg,
+        move || {
+            let partial_body = if init_action == "test" {
+                combine_test_streams(&partial_stdout, &partial_stderr)
+            } else {
+                build_cargo_raw_log(&partial_stdout, &partial_stderr)
+            };
+            format_partial_running_log(&partial_body, &init_label, partial_dur, hard_secs)
+        },
+        move |final_out| {
+            let raw = if final_action == "test" {
+                combine_test_streams(&final_out.stdout, &final_out.stderr)
+            } else {
+                build_cargo_raw_log(&final_out.stdout, &final_out.stderr)
+            };
+            let final_summary = if final_out.timed_out {
+                format!("{final_label} TIMED OUT after {hard_secs}s (hard limit reached).")
+            } else if final_action == "test" {
+                format_cargo_test_completion_summary(&final_label, final_out)
+            } else {
+                let diags = parse_cargo_json_diagnostics(&final_out.stdout);
+                let errs = diags
+                    .iter()
+                    .filter(|d| {
+                        d.get("severity")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+                    })
+                    .count();
+                let warns = diags.len().saturating_sub(errs);
+                format!(
+                    "{final_label} finished in {:.1}s (exit {}): {errs} error(s), {warns} warning(s).",
+                    final_out.duration_seconds, final_out.exit_code
+                )
+            };
+            (final_summary, raw)
+        },
+    );
+    if let Some(handles) = bg_handles {
+        if let Ok(mut guard) = handles.lock() {
+            guard.retain(|h| !h.is_finished());
+            guard.push(handle);
         }
     }
 
-    let mut data = json!({
+    let data = json!({
         "stillRunning": true,
         "partial": true,
-        "durationSeconds": partial.duration_seconds,
-        "hardTimeoutSeconds": hard_timeout.as_secs(),
+        "durationSeconds": partial_dur,
+        "hardTimeoutSeconds": hard_secs,
         "output": tail,
     });
-    if let Some(n) = total_lines {
-        data["totalLines"] = json!(n);
-    }
-    if !toc.is_empty() {
-        data["logToc"] = json!(toc);
-    }
     AgentResult {
         status: "ok".to_string(),
         summary,
         data: Some(data),
         version: None,
-        artifact: artifact_handle.clone(),
-        next: artifact_handle.map(|h| vec![format!("read(\"{h}\")")]),
+        artifact: Some(artifact_handle.clone()),
+        next: Some(vec![format!("read(\"{artifact_handle}\")")]),
         degraded: false,
     }
 }

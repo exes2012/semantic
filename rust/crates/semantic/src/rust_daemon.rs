@@ -490,7 +490,17 @@ async fn handle_pipe_connection(
             trigger_shutdown = true;
             AgentResult::ok("Rust daemon shutting down.", json!({ "shuttingDown": true }))
         }
-        _ => state.backend.handle_tool(&req.method, req.params).await,
+        _ => {
+            let started_ms =
+                rust_backend::bg_build::extract_request_started_unix_ms(&req.params);
+            let mut forwarded_params = req.params;
+            rust_backend::bg_build::strip_internal_request_meta(&mut forwarded_params);
+            rust_backend::bg_build::scope_request_started_unix_ms(
+                started_ms,
+                state.backend.handle_tool(&req.method, forwarded_params),
+            )
+            .await
+        }
     };
 
     if !skip_bg_attach {
@@ -564,12 +574,12 @@ pub struct RustDaemonClient {
     pipe_path: String,
     launch_lock: Mutex<()>,
     spawned_pid: std::sync::Mutex<Option<u32>>,
-    req_seq: AtomicU64,
+    req_seq: Arc<AtomicU64>,
     warm_hint: AtomicBool,
     has_active_bg_build: AtomicBool,
-    leased: AtomicBool,
-    lease_unsupported: AtomicBool,
-    lease_unsupported_logged: AtomicBool,
+    leased: Arc<AtomicBool>,
+    lease_unsupported: Arc<AtomicBool>,
+    lease_unsupported_logged: Arc<AtomicBool>,
     last_daemon_pid: std::sync::Mutex<Option<u32>>,
 }
 
@@ -585,12 +595,12 @@ impl RustDaemonClient {
             pipe_path,
             launch_lock: Mutex::new(()),
             spawned_pid: std::sync::Mutex::new(None),
-            req_seq: AtomicU64::new(1),
+            req_seq: Arc::new(AtomicU64::new(1)),
             warm_hint: AtomicBool::new(false),
             has_active_bg_build: AtomicBool::new(false),
-            leased: AtomicBool::new(false),
-            lease_unsupported: AtomicBool::new(false),
-            lease_unsupported_logged: AtomicBool::new(false),
+            leased: Arc::new(AtomicBool::new(false)),
+            lease_unsupported: Arc::new(AtomicBool::new(false)),
+            lease_unsupported_logged: Arc::new(AtomicBool::new(false)),
             last_daemon_pid: std::sync::Mutex::new(None),
         }
     }
@@ -604,46 +614,36 @@ impl RustDaemonClient {
     }
 
     async fn send_lease_best_effort(&self) {
-        if self.lease_unsupported.load(Ordering::Acquire) {
+        send_lease_best_effort_parts(
+            &self.pipe_path,
+            &self.req_seq,
+            &self.leased,
+            &self.lease_unsupported,
+            &self.lease_unsupported_logged,
+        )
+        .await;
+    }
+
+    fn spawn_lease_best_effort(&self) {
+        if self.lease_unsupported.load(Ordering::Acquire) || self.leased.load(Ordering::Acquire) {
             return;
         }
-        let pid = std::process::id();
-        match tokio::time::timeout(
-            Duration::from_secs(1),
-            self.send_rpc_once("lease", json!({ "hubPid": pid })),
-        )
-        .await
-        {
-            Ok(Ok(res)) if !res.is_error() => {
-                self.leased.store(true, Ordering::Release);
-            }
-            Ok(Ok(res)) if is_unknown_method_error(&res.summary) => {
-                self.lease_unsupported.store(true, Ordering::Release);
-                if !self.lease_unsupported_logged.swap(true, Ordering::AcqRel) {
-                    eprintln!(
-                        "[semantic] [debug] rust daemon '{}' does not support 'lease' ({}); continuing without lease.",
-                        self.pipe_path, res.summary
-                    );
-                }
-            }
-            Ok(Ok(res)) => {
-                eprintln!(
-                    "[semantic] rust daemon lease failed on '{}': {}",
-                    self.pipe_path, res.summary
-                );
-            }
-            Ok(Err(e)) => {
-                eprintln!(
-                    "[semantic] rust daemon lease RPC error on '{}': {e}",
-                    self.pipe_path
-                );
-            }
-            Err(_) => {
-                eprintln!(
-                    "[semantic] rust daemon lease RPC timed out on '{}'",
-                    self.pipe_path
-                );
-            }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let pipe_path = self.pipe_path.clone();
+            let req_seq = Arc::clone(&self.req_seq);
+            let leased = Arc::clone(&self.leased);
+            let lease_unsupported = Arc::clone(&self.lease_unsupported);
+            let lease_unsupported_logged = Arc::clone(&self.lease_unsupported_logged);
+            handle.spawn(async move {
+                send_lease_best_effort_parts(
+                    &pipe_path,
+                    &req_seq,
+                    &leased,
+                    &lease_unsupported,
+                    &lease_unsupported_logged,
+                )
+                .await;
+            });
         }
     }
 
@@ -803,6 +803,12 @@ impl RustDaemonClient {
 
     /// Sends a tool request to the shared Rust daemon, spawning it automatically if not running.
     pub async fn call_tool(&self, method: &str, mut params: Value) -> AgentResult {
+        if method.eq_ignore_ascii_case("build") || method.eq_ignore_ascii_case("verify") {
+            if let Value::Object(ref mut map) = params {
+                map.entry(rust_backend::bg_build::REQUEST_STARTED_UNIX_MS_PARAM.to_string())
+                    .or_insert_with(|| json!(rust_backend::bg_build::current_unix_ms()));
+            }
+        }
         if method.eq_ignore_ascii_case("build") {
             if let Ok(raw) = std::env::var("SEMANTIC_MCP_SOFT_TIMEOUT_SEC") {
                 if let Ok(secs) = raw.trim().parse::<u64>() {
@@ -817,20 +823,25 @@ impl RustDaemonClient {
             if !res.degraded && !res.is_error() {
                 self.warm_hint.store(true, Ordering::Relaxed);
             }
-            if res
+            let still_running = res
                 .data
                 .as_ref()
                 .and_then(|d| d.get("stillRunning"))
                 .and_then(Value::as_bool)
-                == Some(true)
-            {
+                == Some(true);
+            if still_running {
                 self.has_active_bg_build.store(true, Ordering::Release);
             }
             if !method.eq_ignore_ascii_case("shutdown")
                 && !self.leased.load(Ordering::Acquire)
                 && !self.lease_unsupported.load(Ordering::Acquire)
             {
-                self.send_lease_best_effort().await;
+                if still_running {
+                    // Never block returning a soft-handoff response on a 1 s lease RPC.
+                    self.spawn_lease_best_effort();
+                } else {
+                    self.send_lease_best_effort().await;
+                }
             }
             return res;
         }
@@ -1023,80 +1034,144 @@ impl RustDaemonClient {
 
     #[cfg(windows)]
     pub async fn send_rpc_once(&self, method: &str, params: Value) -> Result<AgentResult, String> {
-        use tokio::net::windows::named_pipe::ClientOptions;
-
-        let mut client = None;
-        for attempt in 0..50 {
-            match ClientOptions::new().open(&self.pipe_path) {
-                Ok(c) => {
-                    client = Some(c);
-                    break;
-                }
-                Err(e) if e.raw_os_error() == Some(231) && attempt < 49 => {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Err(e) => return Err(format!("Named pipe connect failed: {e}")),
-            }
-        }
-        let client = client.ok_or_else(|| "Named pipe stayed busy".to_string())?;
-
-        let id = self.req_seq.fetch_add(1, Ordering::Relaxed).to_string();
-        let req = RpcRequest {
-            id,
-            method: method.to_string(),
-            params,
-        };
-        let mut line =
-            serde_json::to_string(&req).map_err(|e| format!("Serialize RPC request failed: {e}"))?;
-        line.push('\n');
-
-        let (read_half, mut write_half) = tokio::io::split(client);
-        write_half
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| format!("Pipe write failed: {e}"))?;
-        write_half
-            .flush()
-            .await
-            .map_err(|e| format!("Pipe flush failed: {e}"))?;
-
-        let mut reader = BufReader::new(read_half);
-        let mut resp_line = String::new();
-        let n = reader
-            .read_line(&mut resp_line)
-            .await
-            .map_err(|e| format!("Pipe read failed: {e}"))?;
-        if n == 0 {
-            return Err("Rust daemon closed named pipe before sending a response.".to_string());
-        }
-
-        let trimmed = resp_line.trim_start_matches('\u{feff}').trim();
-        let rpc: Value = serde_json::from_str(trimmed)
-            .map_err(|e| format!("Invalid NDJSON response from Rust daemon: {e}"))?;
-
-        if let Some(err) = rpc.get("error").filter(|v| !v.is_null()) {
-            let msg = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("Rust daemon RPC error");
-            return Ok(AgentResult::error(msg));
-        }
-        let Some(result_val) = rpc.get("result").filter(|v| !v.is_null()).cloned() else {
-            return Err("Rust daemon response missing both 'result' and 'error'.".to_string());
-        };
-        if let Ok(agent_res) = serde_json::from_value::<AgentResult>(result_val.clone()) {
-            return Ok(agent_res);
-        }
-        if result_val.get("ok").and_then(Value::as_bool) == Some(true) {
-            return Ok(AgentResult::ok("ok", result_val));
-        }
-        Err("Invalid NDJSON 'result' payload from Rust daemon.".to_string())
+        send_pipe_rpc(&self.pipe_path, &self.req_seq, method, params).await
     }
 
     #[cfg(not(windows))]
     pub async fn send_rpc_once(&self, _method: &str, _params: Value) -> Result<AgentResult, String> {
         Err("Windows Named Pipes are only supported on Windows.".to_string())
     }
+}
+
+async fn send_lease_best_effort_parts(
+    pipe_path: &str,
+    req_seq: &AtomicU64,
+    leased: &AtomicBool,
+    lease_unsupported: &AtomicBool,
+    lease_unsupported_logged: &AtomicBool,
+) {
+    if lease_unsupported.load(Ordering::Acquire) {
+        return;
+    }
+    let pid = std::process::id();
+    match tokio::time::timeout(
+        Duration::from_secs(1),
+        send_pipe_rpc(pipe_path, req_seq, "lease", json!({ "hubPid": pid })),
+    )
+    .await
+    {
+        Ok(Ok(res)) if !res.is_error() => {
+            leased.store(true, Ordering::Release);
+        }
+        Ok(Ok(res)) if is_unknown_method_error(&res.summary) => {
+            lease_unsupported.store(true, Ordering::Release);
+            if !lease_unsupported_logged.swap(true, Ordering::AcqRel) {
+                eprintln!(
+                    "[semantic] [debug] rust daemon '{pipe_path}' does not support 'lease' ({}); continuing without lease.",
+                    res.summary
+                );
+            }
+        }
+        Ok(Ok(res)) => {
+            eprintln!(
+                "[semantic] rust daemon lease failed on '{pipe_path}': {}",
+                res.summary
+            );
+        }
+        Ok(Err(e)) => {
+            eprintln!("[semantic] rust daemon lease RPC error on '{pipe_path}': {e}");
+        }
+        Err(_) => {
+            eprintln!("[semantic] rust daemon lease RPC timed out on '{pipe_path}'");
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn send_pipe_rpc(
+    pipe_path: &str,
+    req_seq: &AtomicU64,
+    method: &str,
+    params: Value,
+) -> Result<AgentResult, String> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    let mut client = None;
+    for attempt in 0..50 {
+        match ClientOptions::new().open(pipe_path) {
+            Ok(c) => {
+                client = Some(c);
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(231) && attempt < 49 => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => return Err(format!("Named pipe connect failed: {e}")),
+        }
+    }
+    let client = client.ok_or_else(|| "Named pipe stayed busy".to_string())?;
+
+    let id = req_seq.fetch_add(1, Ordering::Relaxed).to_string();
+    let req = RpcRequest {
+        id,
+        method: method.to_string(),
+        params,
+    };
+    let mut line =
+        serde_json::to_string(&req).map_err(|e| format!("Serialize RPC request failed: {e}"))?;
+    line.push('\n');
+
+    let (read_half, mut write_half) = tokio::io::split(client);
+    write_half
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| format!("Pipe write failed: {e}"))?;
+    write_half
+        .flush()
+        .await
+        .map_err(|e| format!("Pipe flush failed: {e}"))?;
+
+    let mut reader = BufReader::new(read_half);
+    let mut resp_line = String::new();
+    let n = reader
+        .read_line(&mut resp_line)
+        .await
+        .map_err(|e| format!("Pipe read failed: {e}"))?;
+    if n == 0 {
+        return Err("Rust daemon closed named pipe before sending a response.".to_string());
+    }
+
+    let trimmed = resp_line.trim_start_matches('\u{feff}').trim();
+    let rpc: Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("Invalid NDJSON response from Rust daemon: {e}"))?;
+
+    if let Some(err) = rpc.get("error").filter(|v| !v.is_null()) {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Rust daemon RPC error");
+        return Ok(AgentResult::error(msg));
+    }
+    let Some(result_val) = rpc.get("result").filter(|v| !v.is_null()).cloned() else {
+        return Err("Rust daemon response missing both 'result' and 'error'.".to_string());
+    };
+    if let Ok(agent_res) = serde_json::from_value::<AgentResult>(result_val.clone()) {
+        return Ok(agent_res);
+    }
+    if result_val.get("ok").and_then(Value::as_bool) == Some(true) {
+        return Ok(AgentResult::ok("ok", result_val));
+    }
+    Err("Invalid NDJSON 'result' payload from Rust daemon.".to_string())
+}
+
+#[cfg(not(windows))]
+async fn send_pipe_rpc(
+    _pipe_path: &str,
+    _req_seq: &AtomicU64,
+    _method: &str,
+    _params: Value,
+) -> Result<AgentResult, String> {
+    Err("Windows Named Pipes are only supported on Windows.".to_string())
 }
 
 /// Decides whether `RustBackendHandle` should connect to a shared background `--rust-daemon`
@@ -1161,4 +1236,183 @@ fn locate_self_daemon_exe() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    #[tokio::test]
+    async fn call_tool_stamps_request_start_and_does_not_block_handoff_on_slow_lease() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pipe = format!(r"\\.\pipe\semantic-handoff-lease-{}-{nonce}", std::process::id());
+        let seen_started_ms = Arc::new(std::sync::Mutex::new(None::<u64>));
+        let seen_clone = Arc::clone(&seen_started_ms);
+        let srv_pipe = pipe.clone();
+
+        // Bind the first pipe instance synchronously before client.call_tool connects.
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&srv_pipe)
+            .expect("create pipe");
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                server.connect().await.expect("accept");
+                let connected = server;
+                server = ServerOptions::new().create(&srv_pipe).expect("next pipe");
+                let seen = Arc::clone(&seen_clone);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = tokio::io::split(connected);
+                    let mut reader = BufReader::new(read_half);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: RpcRequest = serde_json::from_str(line.trim()).unwrap();
+                    let resp = match req.method.as_str() {
+                        "build" => {
+                            let ms = rust_backend::bg_build::extract_request_started_unix_ms(&req.params);
+                            *seen.lock().unwrap() = ms;
+                            RpcResponse {
+                                id: Some(req.id),
+                                result: Some(AgentResult::ok(
+                                    "still running",
+                                    json!({ "stillRunning": true, "partial": true }),
+                                )),
+                                error: None,
+                            }
+                        }
+                        "lease" => {
+                            // Simulate slow lease RPC (> 800ms); handoff reply MUST NOT wait for it.
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            RpcResponse {
+                                id: Some(req.id),
+                                result: Some(AgentResult::ok("leased", json!({ "ok": true }))),
+                                error: None,
+                            }
+                        }
+                        _ => RpcResponse {
+                            id: Some(req.id),
+                            result: Some(AgentResult::ok("ok", json!({}))),
+                            error: None,
+                        },
+                    };
+                    let _ = write_rpc_response(&mut write_half, &resp).await;
+                });
+            }
+        });
+
+        let client = RustDaemonClient::with_pipe_path(PathBuf::from("Cargo.toml"), pipe);
+        let t0 = Instant::now();
+        let res = client
+            .call_tool("build", json!({ "action": "test" }))
+            .await;
+        let elapsed = t0.elapsed();
+
+        assert_eq!(res.status, "ok", "unexpected call_tool failure: {}", res.summary);
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "call_tool blocked {elapsed:?} on post-handoff lease RPC"
+        );
+        assert!(
+            seen_started_ms.lock().unwrap().is_some(),
+            "call_tool must stamp _requestStartedUnixMs on build calls"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn daemon_pipe_carries_request_deadline_and_strips_internal_param() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"daemon_deadline_fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+        std::fs::write(
+            root.join("tests/slow_test.rs"),
+            "#[test]\nfn sleep_long() {\n    std::thread::sleep(std::time::Duration::from_secs(20));\n}\n",
+        )
+        .unwrap();
+
+        let backend = Arc::new(RustWorkspaceBackend::new(root.join("Cargo.toml")));
+        let pre = backend
+            .handle_tool("build", json!({ "action": "test", "arguments": { "noRun": true } }))
+            .await;
+        assert_eq!(pre.status, "ok", "prebuild failed: {}", pre.summary);
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pipe = format!(r"\\.\pipe\semantic-daemon-deadline-{}-{nonce}", std::process::id());
+        let srv_pipe = pipe.clone();
+        let srv_backend = Arc::clone(&backend);
+        let server_task = tokio::spawn(async move {
+            serve_rust_daemon_on_pipe_with_options(
+                &srv_pipe,
+                srv_backend,
+                Some(Duration::from_secs(60)),
+                Duration::from_secs(5),
+                Duration::from_millis(50),
+            )
+            .await
+        });
+
+        let client = RustDaemonClient::with_pipe_path(root.join("Cargo.toml"), pipe);
+        for _ in 0..40 {
+            if client.send_rpc_once("health", json!({})).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let started_3s_ago = rust_backend::bg_build::current_unix_ms().saturating_sub(3_000);
+        let t0 = Instant::now();
+        let res = client
+            .call_tool(
+                "build",
+                json!({
+                    "action": "test",
+                    "_requestStartedUnixMs": started_3s_ago,
+                    "arguments": {
+                        "softTimeoutSec": 8,
+                        "timeoutSec": 30
+                    }
+                }),
+            )
+            .await;
+        let elapsed = t0.elapsed();
+
+        assert_eq!(res.status, "ok", "daemon build handoff failed: {}", res.summary);
+        assert_eq!(
+            res.data
+                .as_ref()
+                .and_then(|d| d.get("stillRunning"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        // DERIVATION: 8s soft - 3s pre-spawn = 5s floor (must finish well before 8s).
+        assert!(
+            elapsed < Duration::from_millis(7_000),
+            "daemon build handoff took {elapsed:?}, expected ~5s"
+        );
+        let json_str = serde_json::to_string(&res).unwrap();
+        assert!(
+            !json_str.contains("_requestStartedUnixMs"),
+            "internal param must never echo in result: {json_str}"
+        );
+
+        let _ = client.send_rpc_once("shutdown", json!({})).await;
+        let _ = tokio::time::timeout(Duration::from_secs(4), server_task).await;
+    }
 }

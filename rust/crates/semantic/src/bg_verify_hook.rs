@@ -84,6 +84,10 @@ pub fn maybe_schedule_after_refactor(
         .get("verifyMode")
         .and_then(Value::as_str)
         .unwrap_or("");
+    let cargo_timed_out = data
+        .get("cargoTimedOut")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let op = params
         .get("operation")
         .or_else(|| params.get("action"))
@@ -92,8 +96,10 @@ pub fn maybe_schedule_after_refactor(
         .trim()
         .to_ascii_lowercase();
 
-    // Respect explicit verify=false ("none") and explicit synchronous verify="cargo".
-    if matches!(verify_mode, "none" | "cargo") {
+    // Respect explicit verify=false ("none") and completed synchronous verify="cargo".
+    // When synchronous cargo verification timed out (`cargoTimedOut: true`), schedule
+    // background `cargo check` so its result attaches to the next call.
+    if verify_mode == "none" || (verify_mode == "cargo" && !cargo_timed_out) {
         return false;
     }
 
@@ -159,11 +165,15 @@ pub fn maybe_schedule_after_refactor(
         if op.is_empty() { "edit".to_string() } else { op }
     };
 
-    let debounce_ms = std::env::var("SEMANTIC_BG_VERIFY_DEBOUNCE_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(|ms| ms.min(2_000))
-        .unwrap_or(DEFAULT_BG_VERIFY_DEBOUNCE_MS);
+    let debounce_ms = if cargo_timed_out {
+        0
+    } else {
+        std::env::var("SEMANTIC_BG_VERIFY_DEBOUNCE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|ms| ms.min(2_000))
+            .unwrap_or(DEFAULT_BG_VERIFY_DEBOUNCE_MS)
+    };
 
     let Some(gen_id) = bg_verify.schedule(rust_root, packages.clone(), label, debounce_ms) else {
         return false;
@@ -187,9 +197,11 @@ pub fn maybe_schedule_after_refactor(
             }),
         );
     }
-    res.summary.push_str(&format!(
-        " [bg cargo check {pkg_note} started; result attaches to next call]"
-    ));
+    if !cargo_timed_out {
+        res.summary.push_str(&format!(
+            " [bg cargo check {pkg_note} started; result attaches to next call]"
+        ));
+    }
     true
 }
 
@@ -349,5 +361,168 @@ fn render_bg_verify_object(bg: &serde_json::Map<String, Value>, out: &mut String
                 "\nBG CARGO CHECK OK (after {label}, {pkg_scope}, {dur:.1}s): 0 error(s), {warns} warning(s)."
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::WorkspaceUnitKind;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn maybe_schedule_after_refactor_runs_bg_check_when_cargo_verify_timed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"hook_timeout_fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn broken() -> i32 { \"not_an_int\" }\n",
+        )
+        .unwrap();
+
+        let units = vec![WorkspaceUnit {
+            alias: "rust".to_string(),
+            kind: WorkspaceUnitKind::RustWorkspace,
+            root_dir: root.to_path_buf(),
+            entry_point: root.join("Cargo.toml"),
+            referenced_project_dirs: Vec::new(),
+            configuration: None,
+        }];
+        let params = json!({
+            "operation": "edit",
+            "target": "src/lib.rs",
+            "mode": "apply",
+            "arguments": { "verify": "cargo" }
+        });
+
+        let mgr = BgVerifyManager::new();
+        let mut completed_cargo = AgentResult::ok(
+            "Applied edit 'src/lib.rs'. Diagnostics: 0 error(s), 0 warning(s).",
+            json!({
+                "mode": "applied",
+                "verifyMode": "cargo",
+                "files": ["src/lib.rs"],
+                "touchedPackages": ["hook_timeout_fx"],
+                "undoId": "rust::1"
+            }),
+        );
+        assert!(
+            !maybe_schedule_after_refactor(&mgr, &units, &params, &mut completed_cargo),
+            "completed synchronous verify='cargo' must NOT re-schedule bgVerify"
+        );
+
+        let mut timed_out_cargo = AgentResult::ok(
+            "Applied edit 'src/lib.rs'. VERIFY: cargo check still running after 22s; result will attach to your next call (edit is applied).",
+            json!({
+                "mode": "applied",
+                "verifyMode": "cargo",
+                "cargoTimedOut": true,
+                "verifyIncomplete": true,
+                "files": ["src/lib.rs"],
+                "touchedPackages": ["hook_timeout_fx"],
+                "undoId": "rust::2"
+            }),
+        );
+        assert!(
+            maybe_schedule_after_refactor(&mgr, &units, &params, &mut timed_out_cargo),
+            "timed-out verify='cargo' MUST schedule bgVerify"
+        );
+        assert!(timed_out_cargo.data.as_ref().unwrap().get("bgVerifyScheduled").is_some());
+        assert!(
+            mgr.wait_until_ready(Duration::from_secs(30)).await,
+            "bg cargo check did not finish"
+        );
+        let report = mgr.take_completed().expect("bgVerify report");
+        assert_eq!(report.status, "failed");
+        assert!(report.error_count >= 1);
+    }
+
+    #[tokio::test]
+    async fn hub_edit_verify_timeout_schedules_bg_check_and_attaches_to_next_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"hub_edit_timeout_fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("build.rs"),
+            r#"use std::path::Path;
+fn main() {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let marker = Path::new(&manifest_dir).join("target").join("slow_once.marker");
+    if !marker.exists() {
+        let _ = std::fs::create_dir_all(marker.parent().unwrap());
+        let _ = std::fs::write(&marker, "1");
+        std::thread::sleep(std::time::Duration::from_secs(8));
+    }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn ok() -> i32 {\n    1\n}\n").unwrap();
+
+        let hub = crate::hub::Hub::discover(Some(root), None).unwrap();
+        let edit_res = hub
+            .dispatch(
+                "refactor",
+                json!({
+                    "operation": "edit",
+                    "target": "src/lib.rs",
+                    "mode": "apply",
+                    "arguments": {
+                        "autoImport": false,
+                        "verify": "cargo",
+                        "verifyTimeoutSec": 5,
+                        "oldText": "    1",
+                        "newText": "    \"type_mismatch\""
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(edit_res.status, "ok", "edit failed: {}", edit_res.summary);
+        assert!(
+            edit_res.summary.contains(
+                "VERIFY: cargo check still running after 5s; result will attach to your next call (edit is applied)"
+            ),
+            "unexpected summary: {}",
+            edit_res.summary
+        );
+        assert!(
+            edit_res
+                .data
+                .as_ref()
+                .and_then(|d| d.get("bgVerifyScheduled"))
+                .is_some(),
+            "expected bgVerifyScheduled on timed-out verify='cargo': {:?}",
+            edit_res.data
+        );
+
+        assert!(
+            hub.wait_bg_verify_for_root(root, Duration::from_secs(30))
+                .await,
+            "bg cargo check did not complete"
+        );
+
+        let next_res = hub
+            .dispatch("workspace", json!({ "action": "status" }))
+            .await;
+        let bg = next_res
+            .data
+            .as_ref()
+            .and_then(|d| d.get("bgVerify"))
+            .expect("bgVerify must attach to next Hub call after verifyTimeoutSec");
+        assert_eq!(bg["status"], "failed");
+        assert!(bg["errorCount"].as_u64().unwrap_or(0) >= 1);
+
+        hub.shutdown().await;
     }
 }

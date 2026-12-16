@@ -3,6 +3,7 @@ mod patch;
 mod patch_diag;
 mod post_edit;
 mod spec;
+mod stage;
 #[cfg(test)]
 mod tests;
 
@@ -14,8 +15,7 @@ use serde_json::{json, Value};
 
 use crate::backend::{PendingTransaction, RustWorkspaceBackend};
 use crate::diag_enrich::enrich_rust_diagnostics;
-use crate::syntax::{extract_block_range_at_line, parse_declarations};
-use crate::uri::{is_inside_workspace, normalize_path, path_key, resolve_existing_file};
+use crate::uri::path_key;
 use crate::AgentResult;
 
 pub(crate) use self::post_edit::CargoCheckOutcome;
@@ -23,13 +23,13 @@ pub(crate) use self::spec::insert_rust_mod_declaration;
 use self::lsp_budget::{resolve_edit_lsp_budget, LspEditBudget};
 use self::patch::{append_to_file, apply_line_range_replace, apply_rust_node_edit};
 use self::patch_diag::apply_scoped_text_patch_enhanced;
-use self::post_edit::collect_changed_line_numbers;
+use self::post_edit::{collect_changed_line_numbers, parse_verify_timeout_secs};
 use crate::lsp::LspError;
 use crate::protocol::RustDiagnostic;
 use self::spec::{
-    is_valid_rust_mod_ident, parse_bool_arg, parse_edit_line_range, parse_semantic_edit_specs,
-    parse_verify_mode, ResolvedRustEditTarget, SemanticEditSpec, VerifyMode, WorkingFile,
+    parse_bool_arg, parse_semantic_edit_specs, parse_verify_mode, VerifyMode, WorkingFile,
 };
+use self::stage::PendingModRegistration;
 
 impl RustWorkspaceBackend {
     /// Surgical symbol/range semantic editing for Rust (`refactor(operation="edit"|"apply_patch"|"add_member"|"create_file")`),
@@ -54,6 +54,9 @@ impl RustWorkspaceBackend {
 
         let mut working: HashMap<String, WorkingFile> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
+        let mut pending_mods: Vec<PendingModRegistration> = Vec::new();
+        let mut checks_skipped: Vec<String> = Vec::new();
+        let mut hints: Vec<String> = Vec::new();
         let mut batch_errors: Vec<String> = Vec::new();
         let total_specs = specs.len();
 
@@ -66,7 +69,14 @@ impl RustWorkspaceBackend {
 
             if spec.create {
                 if let Err(msg) = self
-                    .stage_new_rust_file(spec, &mut working, &mut order)
+                    .stage_new_rust_file(
+                        spec,
+                        &mut working,
+                        &mut order,
+                        &mut pending_mods,
+                        &mut checks_skipped,
+                        &mut hints,
+                    )
                     .await
                 {
                     batch_errors.push(format!("{prefix}{msg}"));
@@ -203,6 +213,15 @@ impl RustWorkspaceBackend {
             return AgentResult::error(msg);
         }
 
+        self.apply_pending_mod_registrations(
+            &pending_mods,
+            &mut working,
+            &mut order,
+            &mut checks_skipped,
+            &mut hints,
+        )
+        .await;
+
         let changed_keys: Vec<String> = order
             .into_iter()
             .filter(|k| working.get(k).is_some_and(|w| w.current != w.original))
@@ -259,17 +278,29 @@ impl RustWorkspaceBackend {
                     },
                 );
             }
+            let preview_skipped_note = if checks_skipped.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", checks_skipped.join("; "))
+            };
+            let mut preview_data = json!({
+                "mode": "preview",
+                "transaction": tx_id,
+                "files": rel_files,
+                "diffs": diffs,
+            });
+            if !checks_skipped.is_empty() {
+                preview_data["checksSkipped"] = json!(checks_skipped);
+            }
+            if !hints.is_empty() {
+                preview_data["hints"] = json!(hints);
+            }
             return AgentResult::ok(
                 format!(
-                    "Preview {label}: {} file(s) would change (no files written).",
+                    "Preview {label}: {} file(s) would change (no files written).{preview_skipped_note}",
                     rel_files.len()
                 ),
-                json!({
-                    "mode": "preview",
-                    "transaction": tx_id,
-                    "files": rel_files,
-                    "diffs": diffs,
-                }),
+                preview_data,
             )
             .with_next(vec![format!(
                 "refactor(operation=\"commit\", target=\"{tx_id}\") to apply"
@@ -290,7 +321,6 @@ impl RustWorkspaceBackend {
         let lsp_budget = LspEditBudget::start(resolve_edit_lsp_budget());
         let mut added_imports: Vec<String> = Vec::new();
         let mut ambiguous_imports: Vec<String> = Vec::new();
-        let mut checks_skipped: Vec<String> = Vec::new();
         let mut seen_added = HashSet::new();
         let mut seen_ambig = HashSet::new();
         let push_skipped = |reason: String, list: &mut Vec<String>| {
@@ -413,10 +443,10 @@ impl RustWorkspaceBackend {
         let mut error_count = 0usize;
         let mut warning_count = 0usize;
         let mut other_file_errors = 0usize;
-        let mut hints: Vec<String> = Vec::new();
         let mut verified = false;
         let mut lsp_diag_skipped_busy = false;
         let mut cargo_timed_out = false;
+        let verify_timeout_secs = parse_verify_timeout_secs(params);
 
         if verify_mode != VerifyMode::None {
             if let Some(ref c) = client {
@@ -486,12 +516,6 @@ impl RustWorkspaceBackend {
 
             // Honest rustc verification: rust-analyzer pull diagnostics omit borrow-checker / E0308 / trait-bound errors.
             // Run bounded `cargo check -p <touched_crate>` (default 22s cap, configurable via verifyTimeoutSec).
-            let verify_timeout_secs = params
-                .get("verifyTimeoutSec")
-                .or_else(|| params.get("arguments").and_then(|a| a.get("verifyTimeoutSec")))
-                .and_then(Value::as_u64)
-                .map(|s| s.clamp(5, 120))
-                .unwrap_or(22);
             let mut cargo_completed = false;
             if verify_mode == VerifyMode::Full {
                 let changed_rel_set: HashSet<String> = changed_keys
@@ -539,7 +563,11 @@ impl RustWorkspaceBackend {
             }
 
             if error_count > 0 {
-                hints = enrich_rust_diagnostics(&self.inner.workspace_root, &diag_items);
+                for h in enrich_rust_diagnostics(&self.inner.workspace_root, &diag_items) {
+                    if !hints.iter().any(|existing| existing == &h) {
+                        hints.push(h);
+                    }
+                }
             }
 
             let _ = cargo_completed;
@@ -561,12 +589,6 @@ impl RustWorkspaceBackend {
         } else {
             String::new()
         };
-        let verify_timeout_secs_note = params
-            .get("verifyTimeoutSec")
-            .or_else(|| params.get("arguments").and_then(|a| a.get("verifyTimeoutSec")))
-            .and_then(Value::as_u64)
-            .map(|s| s.clamp(5, 120))
-            .unwrap_or(22);
         let skipped_note = if checks_skipped.is_empty() {
             String::new()
         } else {
@@ -586,8 +608,13 @@ impl RustWorkspaceBackend {
                 " VERIFY: lsp-only, compile not checked ({lsp_status}; run verify(scope=\"changed\") or build(action=\"clippy_test\") for rustc check)."
             )
         } else if cargo_timed_out {
+            let lsp_note = if verified && (error_count > 0 || warning_count > 0) {
+                format!(" LSP: {error_count} error(s), {warning_count} warning(s).")
+            } else {
+                String::new()
+            };
             format!(
-                " VERIFY: lsp-only, compile not checked (cargo check timed out >{verify_timeout_secs_note}s; LSP: {error_count} error(s), {warning_count} warning(s); run build(action=\"check\"))."
+                " VERIFY: cargo check still running after {verify_timeout_secs}s; result will attach to your next call (edit is applied).{lsp_note}"
             )
         } else if verified {
             format!(" Diagnostics: {error_count} error(s), {warning_count} warning(s).{other_note}")
@@ -648,184 +675,5 @@ impl RustWorkspaceBackend {
         .with_next(vec![format!(
             "refactor(operation=\"undo\", target=\"{undo_id}\") to revert"
         )])
-    }
-
-    async fn stage_new_rust_file(
-        &self,
-        spec: &SemanticEditSpec,
-        working: &mut HashMap<String, WorkingFile>,
-        order: &mut Vec<String>,
-    ) -> Result<(), String> {
-        let raw = spec.target.trim();
-        if raw.is_empty() || raw.contains("::") {
-            return Err(format!("create requires a '.rs' file path, got '{raw}'."));
-        }
-        if !raw.to_ascii_lowercase().ends_with(".rs") {
-            return Err(format!("create target '{raw}' must end with '.rs'."));
-        }
-        let candidate = Path::new(raw);
-        let full_path = if candidate.is_absolute() {
-            normalize_path(candidate)
-        } else {
-            normalize_path(&self.inner.workspace_root.join(candidate))
-        };
-        if !is_inside_workspace(&self.inner.workspace_root, &full_path) {
-            return Err(format!("Access denied: create target '{raw}' is outside workspace."));
-        }
-        if full_path.exists() && !spec.overwrite {
-            return Err(format!(
-                "File '{}' already exists; omit create=true to edit it or pass overwrite=true.",
-                self.relative_path(&full_path)
-            ));
-        }
-
-        let mut content = spec
-            .code
-            .as_deref()
-            .unwrap_or("")
-            .replace("\r\n", "\n");
-        if !content.ends_with('\n') {
-            content.push('\n');
-        }
-
-        let key = path_key(&full_path);
-        let rel_path = self.relative_path(&full_path);
-        let existed = full_path.exists();
-        let orig = if existed {
-            tokio::fs::read_to_string(&full_path)
-                .await
-                .map_err(|e| format!("Failed to read '{}': {e}", self.relative_path(&full_path)))?
-        } else {
-            String::new()
-        };
-        if !working.contains_key(&key) {
-            order.push(key.clone());
-        }
-        working.insert(
-            key,
-            WorkingFile {
-                full_path: full_path.clone(),
-                rel_path,
-                original: orig,
-                current: content,
-                is_new: !existed,
-            },
-        );
-
-        // Auto-register `pub mod <stem>;` (or `mod <stem>;`) in sibling `mod.rs` / `lib.rs` / `main.rs`.
-        if spec.register_mod {
-            if let Some(stem) = full_path.file_stem().and_then(|s| s.to_str()) {
-                if !matches!(stem, "lib" | "main" | "mod" | "build")
-                    && is_valid_rust_mod_ident(stem)
-                {
-                    if let Some(parent_dir) = full_path.parent() {
-                        let parent_mod = ["mod.rs", "lib.rs", "main.rs"]
-                            .iter()
-                            .map(|name| parent_dir.join(name))
-                            .find(|p| p.is_file())
-                            .or_else(|| {
-                                // Rust 2018+ sibling module root: `src/model/expression.rs` -> `src/model.rs`.
-                                let sibling = parent_dir.with_extension("rs");
-                                sibling.is_file().then_some(sibling)
-                            });
-                        if let Some(mod_file) = parent_mod {
-                            let mod_key = path_key(&mod_file);
-                            if !working.contains_key(&mod_key) {
-                                if let Ok(orig_mod) = tokio::fs::read_to_string(&mod_file).await {
-                                    working.insert(
-                                        mod_key.clone(),
-                                        WorkingFile {
-                                            full_path: mod_file.clone(),
-                                            rel_path: self.relative_path(&mod_file),
-                                            original: orig_mod.clone(),
-                                            current: orig_mod,
-                                            is_new: false,
-                                        },
-                                    );
-                                    order.push(mod_key.clone());
-                                }
-                            }
-                            if let Some(wf) = working.get_mut(&mod_key) {
-                                let updated_mod = insert_rust_mod_declaration(&wf.current, stem, spec.pub_mod);
-                                wf.current = updated_mod;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn resolve_rust_edit_target(
-        &self,
-        target: &str,
-        working: &HashMap<String, WorkingFile>,
-    ) -> Result<ResolvedRustEditTarget, String> {
-        // 1. Line range `file.rs:10-25` or `file.rs:10` (not `rs:...` and not `file::sym`).
-        if !target.starts_with("rs:") && !target.contains("::") {
-            if let Some((file_part, start, end)) = parse_edit_line_range(target) {
-                if let Some(full) = resolve_existing_file(&self.inner.workspace_root, file_part) {
-                    let rel = self.relative_path(&full);
-                    return Ok(ResolvedRustEditTarget {
-                        full_path: full,
-                        rel_path: rel,
-                        explicit_range: Some((start, end)),
-                        span_lines: Some((start, end)),
-                        kind: None,
-                        symbol_name: None,
-                    });
-                }
-            }
-            // 2. Plain existing `.rs` file path.
-            if let Some(full) = resolve_existing_file(&self.inner.workspace_root, target) {
-                let rel = self.relative_path(&full);
-                return Ok(ResolvedRustEditTarget {
-                    full_path: full,
-                    rel_path: rel,
-                    explicit_range: None,
-                    span_lines: None,
-                    kind: None,
-                    symbol_name: None,
-                });
-            }
-        }
-
-        // 3. Symbol target (`rs:...`, `file.rs::Symbol`, `Type::method`, bare symbol).
-        let Some(sym) = self.resolve_symbol_target(target).await else {
-            return Err(format!("Edit target not found: '{target}'."));
-        };
-        let key = path_key(&sym.full_path);
-        let (start_line, end_line, kind) = if let Some(wf) = working.get(&key) {
-            // Re-parse in-memory edited text so batch edits to the same file see updated line spans.
-            let decls = parse_declarations(&wf.current);
-            let want_kind = sym.syntax_decl.as_ref().map(|d| d.kind.as_str());
-            if let Some(d) = decls.iter().find(|d| {
-                d.name == sym.name && want_kind.is_none_or(|k| d.kind == k)
-            }) {
-                (d.start_line, d.end_line, Some(d.kind.clone()))
-            } else {
-                let (s, e) = extract_block_range_at_line(&wf.current, sym.line);
-                (s, e, want_kind.map(ToString::to_string))
-            }
-        } else {
-            let content = tokio::fs::read_to_string(&sym.full_path)
-                .await
-                .unwrap_or_default();
-            if let Some(ref decl) = sym.syntax_decl {
-                (decl.start_line, decl.end_line, Some(decl.kind.clone()))
-            } else {
-                let (s, e) = extract_block_range_at_line(&content, sym.line);
-                (s, e, None)
-            }
-        };
-        Ok(ResolvedRustEditTarget {
-            full_path: sym.full_path,
-            rel_path: sym.rel_path,
-            explicit_range: None,
-            span_lines: Some((start_line, end_line)),
-            kind,
-            symbol_name: Some(sym.name),
-        })
     }
 }

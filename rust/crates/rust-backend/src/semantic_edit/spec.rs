@@ -39,6 +39,8 @@ pub(super) fn parse_semantic_edit_specs(
     default_target: &str,
     params: &Value,
 ) -> Result<Vec<SemanticEditSpec>, String> {
+    let default_register_mod = parse_bool_arg(params, "registerMod", true);
+    let default_pub_mod = parse_bool_arg(params, "pubMod", true);
     if let Some(edits_arr) = params
         .get("edits")
         .or_else(|| params.get("arguments").and_then(|a| a.get("edits")))
@@ -71,8 +73,14 @@ pub(super) fn parse_semantic_edit_specs(
                         "arguments.edits[{idx}] requires a target (or top-level target)."
                     ));
                 }
-                let spec = parse_single_edit_spec(op, item_target, item)
-                    .map_err(|e| format!("arguments.edits[{idx}] ({item_target}): {e}"))?;
+                let spec = parse_single_edit_spec_with_defaults(
+                    op,
+                    item_target,
+                    item,
+                    default_register_mod,
+                    default_pub_mod,
+                )
+                .map_err(|e| format!("arguments.edits[{idx}] ({item_target}): {e}"))?;
                 specs.push(spec);
             }
             return Ok(specs);
@@ -92,6 +100,16 @@ pub(super) fn parse_single_edit_spec(
     op: &str,
     target: &str,
     obj: &Value,
+) -> Result<SemanticEditSpec, String> {
+    parse_single_edit_spec_with_defaults(op, target, obj, true, true)
+}
+
+fn parse_single_edit_spec_with_defaults(
+    op: &str,
+    target: &str,
+    obj: &Value,
+    default_register_mod: bool,
+    default_pub_mod: bool,
 ) -> Result<SemanticEditSpec, String> {
     let old_text = get_arg_str(obj, "oldText")
         .or_else(|| get_arg_str(obj, "old_text"))
@@ -113,8 +131,8 @@ pub(super) fn parse_single_edit_spec(
         || matches!(explicit_pos.as_deref(), Some("create" | "create_file"))
         || op == "create_file";
     let overwrite = parse_bool_arg(obj, "overwrite", false);
-    let register_mod = parse_bool_arg(obj, "registerMod", true);
-    let pub_mod = parse_bool_arg(obj, "pubMod", true);
+    let register_mod = parse_bool_arg(obj, "registerMod", default_register_mod);
+    let pub_mod = parse_bool_arg(obj, "pubMod", default_pub_mod);
     let occurrence = parse_occurrence_selector(obj)?;
     let line_hint = parse_line_hint(obj);
 

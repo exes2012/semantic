@@ -702,10 +702,16 @@ fn find_parent_mod_file(file: &Path) -> Option<PathBuf> {
     } else {
         file.parent()?
     };
+    let file_key = path_key(file);
     ["mod.rs", "lib.rs", "main.rs"]
         .iter()
         .map(|name| search_dir.join(name))
-        .find(|p| p.is_file() && path_key(p) != path_key(file))
+        .find(|p| p.is_file() && path_key(p) != file_key)
+        .or_else(|| {
+            // Rust 2018+ sibling module root: `src/model/expression.rs` -> `src/model.rs`.
+            let sibling = search_dir.with_extension("rs");
+            (sibling.is_file() && path_key(&sibling) != file_key).then_some(sibling)
+        })
 }
 
 /// Checks if `trimmed_line` is a `mod <name>;` / `pub mod <name>;` / `pub(...) mod <name>;` declaration.
