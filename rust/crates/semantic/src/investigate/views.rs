@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
@@ -28,14 +29,43 @@ pub(super) struct LoadedWorkspaceGraph {
 struct CachedWorkspace {
     index: FactIndex,
     graph: Option<Arc<ConnectGraph>>,
+    refreshed: bool,
+    refresh_count: u64,
 }
 
 static WORKSPACE_INDEX_CACHE: OnceLock<RwLock<HashMap<String, Arc<Mutex<CachedWorkspace>>>>> =
     OnceLock::new();
 
+tokio::task_local! {
+    static REUSED_INDEX_ROOT: String;
+}
+
 /// Returns `true` when `view` is one of the hub-synthesized investigation views.
 pub fn is_investigation_view(view: &str) -> bool {
     matches!(view, "connect" | "shape" | "compare" | "timeline")
+}
+
+/// Performs one incremental `FactIndex` refresh for `root` before running a batch of views.
+pub async fn refresh_workspace_index(root: &Path) -> Result<IndexStats, String> {
+    let entry = get_or_create_workspace_entry(root);
+    let root_buf = root.to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        let mut guard = entry.lock().unwrap_or_else(|e| e.into_inner());
+        let (stats, _) = ensure_workspace_refreshed(&mut guard, &root_buf, false)?;
+        Ok(stats)
+    })
+    .await
+    .map_err(|err| format!("Investigation worker task failed: {err}"))?
+}
+
+/// Runs `fut` in a task-local scope that reuses the already-refreshed `FactIndex` for `root`.
+pub async fn with_reused_index<F>(root: &Path, fut: F) -> F::Output
+where
+    F: Future,
+{
+    let key = canonical_windows_key(root);
+    REUSED_INDEX_ROOT.scope(key, fut).await
 }
 
 /// Dispatches an investigation `read` view against the per-workspace cached `FactIndex`.
@@ -49,6 +79,16 @@ pub async fn run(view: &str, params: &Value, ctx: &WorkspaceContext) -> AgentRes
     }
 }
 
+#[doc(hidden)]
+pub fn index_refresh_count(root: &Path) -> u64 {
+    let key = canonical_windows_key(root);
+    let map_lock = WORKSPACE_INDEX_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let read = map_lock.read().unwrap_or_else(|e| e.into_inner());
+    read.get(&key)
+        .map(|entry| entry.lock().unwrap_or_else(|e| e.into_inner()).refresh_count)
+        .unwrap_or(0)
+}
+
 pub(super) async fn with_workspace_index<T, F>(
     root: &Path,
     f: F,
@@ -59,12 +99,11 @@ where
 {
     let entry = get_or_create_workspace_entry(root);
     let root_buf = root.to_path_buf();
+    let reuse_cached = is_reused_index_for(&root_buf);
 
     tokio::task::spawn_blocking(move || {
         let mut guard = entry.lock().unwrap_or_else(|e| e.into_inner());
-        let idx_t0 = Instant::now();
-        let stats = guard.index.refresh_checked(&root_buf)?;
-        let index_ms = idx_t0.elapsed().as_millis() as u64;
+        let (stats, index_ms) = ensure_workspace_refreshed(&mut guard, &root_buf, reuse_cached)?;
         let out = f(&guard.index);
         Ok((out, stats, index_ms))
     })
@@ -77,12 +116,11 @@ pub(super) async fn load_workspace_graph(
 ) -> Result<LoadedWorkspaceGraph, String> {
     let entry = get_or_create_workspace_entry(root);
     let root_buf = root.to_path_buf();
+    let reuse_cached = is_reused_index_for(&root_buf);
 
     tokio::task::spawn_blocking(move || {
         let mut guard = entry.lock().unwrap_or_else(|e| e.into_inner());
-        let idx_t0 = Instant::now();
-        let stats = guard.index.refresh_checked(&root_buf)?;
-        let index_ms = idx_t0.elapsed().as_millis() as u64;
+        let (stats, index_ms) = ensure_workspace_refreshed(&mut guard, &root_buf, reuse_cached)?;
 
         let gen = guard.index.generation();
         let mut graph_cached = true;
@@ -112,6 +150,28 @@ pub(super) async fn load_workspace_graph(
     .map_err(|err| format!("Investigation worker task failed: {err}"))?
 }
 
+fn is_reused_index_for(root: &Path) -> bool {
+    let key = canonical_windows_key(root);
+    REUSED_INDEX_ROOT
+        .try_with(|active| active == &key)
+        .unwrap_or(false)
+}
+
+fn ensure_workspace_refreshed(
+    guard: &mut CachedWorkspace,
+    root: &Path,
+    reuse_cached: bool,
+) -> Result<(IndexStats, u64), String> {
+    if reuse_cached && guard.refreshed {
+        return Ok((guard.index.stats().clone(), 0));
+    }
+    let idx_t0 = Instant::now();
+    let stats = guard.index.refresh_checked(root)?;
+    guard.refreshed = true;
+    guard.refresh_count = guard.refresh_count.saturating_add(1);
+    Ok((stats, idx_t0.elapsed().as_millis() as u64))
+}
+
 fn get_or_create_workspace_entry(root: &Path) -> Arc<Mutex<CachedWorkspace>> {
     let key = canonical_windows_key(root);
     let map_lock = WORKSPACE_INDEX_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
@@ -129,6 +189,8 @@ fn get_or_create_workspace_entry(root: &Path) -> Arc<Mutex<CachedWorkspace>> {
                 Arc::new(Mutex::new(CachedWorkspace {
                     index: FactIndex::new(),
                     graph: None,
+                    refreshed: false,
+                    refresh_count: 0,
                 }))
             }),
     )

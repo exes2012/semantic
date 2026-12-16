@@ -8,6 +8,7 @@
 //! 4. Single-colon file+symbol syntax (`path/foo.rs:my_fn`) instead of double-colon (`path/foo.rs::my_fn`).
 
 mod edit_shapes;
+mod question_shapes;
 mod rename_hint;
 
 pub use edit_shapes::{
@@ -161,6 +162,14 @@ fn normalize_inner(
             }
         }
         edit_shapes::hoist_refactor_edit_shapes(map);
+    }
+
+    // 4b. For `read`, normalize `questions` (JSON-string unwrap, `kind` -> `view`,
+    //     target/targets wrapping/unwrapping per view, single-colon file:symbol).
+    if tool == "read" {
+        if let Err(msg) = question_shapes::normalize_read_questions(map, strict) {
+            return Err(Box::new(AgentResult::error(msg)));
+        }
     }
 
     // 5. Normalize single-colon `path/file.rs:symbol_ident` -> `path/file.rs::symbol_ident`
@@ -539,5 +548,23 @@ mod tests {
             .unwrap()
             .expect("expected Ignored hint for unknown key on rust");
         assert!(r_hint.contains("Ignored") && r_hint.contains("customTypoFlag"), "{r_hint}");
+    }
+
+    #[test]
+    fn normalizes_read_questions_json_string_target_wrapping_and_kind_fallback() {
+        let mut p = json!({
+            "questions": "[{\"id\":\"q1\",\"kind\":\"connect\",\"target\":\"src/a.rs:foo\"},{\"id\":\"q2\",\"view\":\"timeline\",\"targets\":[\"bar\"]},{\"id\":\"q3\",\"kind\":\"shape\",\"target\":\"MyType\"}]"
+        });
+        normalize_and_validate_tool_arguments("read", &mut p).unwrap();
+        let arr = p["questions"].as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0]["view"], "connect");
+        assert_eq!(arr[0]["targets"], json!(["src/a.rs::foo"]));
+        assert!(arr[0].get("target").is_none());
+        assert_eq!(arr[1]["view"], "timeline");
+        assert_eq!(arr[1]["target"], "bar");
+        assert!(arr[1].get("targets").is_none());
+        assert_eq!(arr[2]["view"], "shape");
+        assert_eq!(arr[2]["targets"], json!(["MyType"]));
     }
 }

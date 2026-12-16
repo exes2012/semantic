@@ -23,11 +23,13 @@ use crate::types::{is_path_within, AgentResult, AgentResultExt, WorkspaceUnit};
 use super::read_fallback::{
     annotate_resolved_fallback, resolve_rust_module_fallback, RustModuleFallback,
 };
+#[path = "read_questions.rs"]
+mod read_questions;
 use super::{str_param, WorkspaceContext};
 
 impl WorkspaceContext {
     pub(super) fn try_handle_read_sync(&self, params: &Value) -> Option<AgentResult> {
-        if has_batch_targets(params) {
+        if has_batch_targets(params) || read_questions::has_questions_param(params) {
             return None;
         }
         let raw_target = str_param(params, "target").unwrap_or("").trim();
@@ -190,6 +192,9 @@ impl WorkspaceContext {
         params: Value,
         session_cache: Option<&SessionWorkingSet>,
     ) -> AgentResult {
+        if let Some(res) = read_questions::try_handle_read_questions(ctx_arc, &params).await {
+            return res;
+        }
         let raw_view = str_param(&params, "view")
             .unwrap_or("auto")
             .trim()

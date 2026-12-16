@@ -21,6 +21,7 @@ semantic provides compiler-exact navigation, refactoring, and fast verification 
 - Always pass `workspace` (repo/worktree root path) in parallel/multi-agent sessions instead of `workspace(action='open')`.
 - Use `context(task='...')` for hybrid BM25 + graph intent mapping, `context(target='changed')` for semantic git diff, or `context(targets=['Sym1','Sym2'])` to fetch definitions + implementations/callers/callees in 1 bounded call.
 - Use `read(target, view='implementations'|'callers'|'references', include='body'|'context', contextLines=3)` to get code in 1 call without opening full files via read_file.
+- Use `read(view='connect'|'shape'|'compare'|'timeline')` (or `questions=[...]`) for reachability, field usage, fn diffs, or execution timeline instead of reading many files.
 - Use `read(targets=[...], view='body'|'outline'|'auto')` for batch symbol/range/file reads in 1 call (`view='outline'` on C# types lists members + `file:line` + partial files; `view='auto'` returns full numbered source for short files <=90 lines).
 - Use `build(action='build_test', target, arguments={filter})` (C# / Rust / TS), `build(action='clippy_test', arguments={lib:true})` (Rust), `build(action='build', configuration='release')` (Rust/C#), or `build(action='typecheck'|'lint'|'test')` (TypeScript/Angular) to run check + tests in 1 compact call with indexed `artifact://build/<id>` logs (runs exceeding 165s hand off to background without killing the process and attach completion to the next call).
 - Use `verify(scope='changed')` or `verify(targets=[...])` to check all edited files in 1 call (errors include target type signatures/hints).
@@ -211,9 +212,15 @@ pub async fn handle_tool_call_with_cache(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let dedup_req = cache.and_then(|_| {
-        SessionWorkingSet::parse_read_request(name, &mut arguments, &primary_root)
-    });
+    let is_questions_read = name.eq_ignore_ascii_case("read")
+        && arguments.get("questions").is_some_and(|v| !v.is_null());
+    let dedup_req = if is_questions_read {
+        None
+    } else {
+        cache.and_then(|_| {
+            SessionWorkingSet::parse_read_request(name, &mut arguments, &primary_root)
+        })
+    };
 
     let started = std::time::Instant::now();
     let telemetry_params = arguments.clone();
@@ -411,7 +418,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "read",
-            "description": "Compiler-exact semantic views (implementations, callers, callees, references, signature, body, outline, skeleton, diagnostics) for Rust, C#, and TypeScript/Angular (including paired .component.html template refs), hub-synthesized investigation views (connect, shape, compare, timeline; with artifact://investigation/<id>[/E<n>] evidence), plus surgical drill-down into stored build logs ('artifact://build/<id>[:L1-L2]'). Supports include='body'|'context' directly on graph views, parallel batch targets=[...] in 1 call, and disk-mtime-validated session dedup (pass force=true or dedup=false to re-read unchanged files).",
+            "description": "Compiler-exact semantic views (implementations, callers, callees, references, signature, body, outline, skeleton, diagnostics) for Rust, C#, and TypeScript/Angular (including paired .component.html template refs), hub-synthesized investigation views (connect, shape, compare, timeline; with artifact://investigation/<id>[/E<n>] evidence), plus surgical drill-down into stored build logs ('artifact://build/<id>[:L1-L2]'). Supports include='body'|'context' directly on graph views, parallel batch targets=[...] in 1 call, and disk-mtime-validated session dedup (pass force=true or dedup=false to re-read unchanged files). Instead of reading many files, use view=connect|shape|compare|timeline (or questions=[...]) for: how does A reach B / what fields and who uses them / how do these differ / what happens in which order.",
             "_meta": always_load,
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
@@ -422,6 +429,25 @@ pub fn tool_schemas() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Parallel batch list of targets to read in one call (files, symbols, line ranges, build log slices), OR target symbols/types/functions for investigation views (connect: 2-8 symbols/keys, shape: 1-6 types, compare: 2-4 functions)."
+                    },
+                    "questions": {
+                        "type": "array",
+                        "description": "Batch of up to 12 investigation questions (connect|shape|compare|timeline).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "view": { "type": "string", "enum": ["connect", "shape", "compare", "timeline"] },
+                                "target": { "type": "string" },
+                                "targets": { "type": "array", "items": { "type": "string" } },
+                                "depth": { "type": "integer" },
+                                "events": { "type": "array", "items": { "type": "string" } },
+                                "include": { "type": "string" },
+                                "verify": { "type": "boolean" },
+                                "excludeTests": { "type": "boolean" }
+                            },
+                            "required": ["id", "view"]
+                        }
                     },
                     "view": { "type": "string", "description": "auto | outline | skeleton | range | content | signature | body | callers | callees | references | implementations | diagnostics | members | hierarchy | impact | connect | shape | compare | timeline | '40-80'" },
                     "include": { "type": "string", "description": "For implementations/callers/callees/references: 'body' (enclosing/impl block up to maxLines) or 'context' (+/- contextLines around each site); for view='compare': 'diff' (default) or 'all'; for view='shape': optional 'fields' or 'sites'." },

@@ -875,11 +875,301 @@ async fn timeline_handle_read_batch_filter_controls_csharp_and_artifacts() {
         .await;
     assert!(!tl_trivial_match.is_error(), "{}", tl_trivial_match.summary);
     let tm_text = render_compact("read", &tl_trivial_match);
-    assert!(
-        tm_text.contains("unwrap_or(\"default\")")
+    assert!(tm_text.contains("unwrap_or(\"default\")")
             && tm_text.contains("format!")
             && tm_text.contains("PathBuf::from(p)"),
         "events filter must still find trivial calls when asked by name:\n{tm_text}"
+    );
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn questions_batch_normalization_limits_partial_artifacts_cache_and_capabilities() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    create_views_fixture(root);
+
+    let hub = Hub::discover(Some(root), None).unwrap();
+    let session_cache = SessionWorkingSet::new();
+
+    // 1. Batch of 3 investigation views in order with IDs -> 1 FactIndex refresh, ordered sections, all artifacts listed.
+    let before_refreshes = semantic::investigate::views::index_refresh_count(root);
+    let batch_res = handle_tool_call_with_cache(
+        &hub,
+        Some(&session_cache),
+        json!(10),
+        json!({
+            "name": "read",
+            "arguments": {
+                "questions": [
+                    { "id": "q_shape", "view": "shape", "targets": ["ReadRequest"] },
+                    { "id": "q_cmp", "view": "compare", "targets": ["parse_read_explicit_range", "parse_read_request"] },
+                    { "id": "q_tl", "view": "timeline", "target": "BatchRunner::RunAsync" }
+                ],
+                "budget": 6000
+            }
+        }),
+    )
+    .await;
+    let after_refreshes = semantic::investigate::views::index_refresh_count(root);
+    assert_eq!(
+        after_refreshes - before_refreshes,
+        1,
+        "questions batch must perform exactly 1 FactIndex refresh"
+    );
+    assert_eq!(batch_res["result"]["isError"], false);
+    let batch_text = batch_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        batch_text.starts_with("OK: Investigation questions: 3/3 succeeded."),
+        "unexpected batch header:\n{batch_text}"
+    );
+    let pos1 = batch_text.find("=== [q_shape] shape ===").expect("q_shape header");
+    let pos2 = batch_text.find("=== [q_cmp] compare ===").expect("q_cmp header");
+    let pos3 = batch_text.find("=== [q_tl] timeline ===").expect("q_tl header");
+    assert!(pos1 < pos2 && pos2 < pos3, "results must be in input order:\n{batch_text}");
+    assert!(
+        batch_text.contains("start_line: usize")
+            && batch_text.contains("startLine | top-level + arguments | top-level only")
+            && batch_text.contains("SPAWN")
+            && batch_text.contains("artifacts: q_shape=artifact://investigation/")
+            && batch_text.contains("q_cmp=artifact://investigation/")
+            && batch_text.contains("q_tl=artifact://investigation/"),
+        "expected all 3 view outputs and artifact ids:\n{batch_text}"
+    );
+
+    // JSON mode preserves structured per-question artifacts and perQuestionBudget.
+    let batch_json = hub
+        .dispatch(
+            "read",
+            json!({
+                "questions": [
+                    { "id": "a1", "view": "shape", "target": "ReadRequest" },
+                    { "id": "a2", "view": "compare", "targets": ["parse_read_explicit_range", "parse_read_request"] },
+                    { "id": "a3", "view": "timeline", "target": "parse_read_request" }
+                ],
+                "budget": 900
+            }),
+        )
+        .await;
+    assert_eq!(batch_json.status, "ok");
+    let q_data = batch_json.data.as_ref().unwrap();
+    assert_eq!(q_data["perQuestionBudget"], 600, "min 600 chars per question");
+    let q_artifacts = q_data["artifacts"].as_array().unwrap();
+    assert_eq!(q_artifacts.len(), 3);
+    for (idx, expected_id) in ["a1", "a2", "a3"].iter().enumerate() {
+        assert_eq!(q_data["questions"][idx]["id"], *expected_id);
+        let art = q_data["questions"][idx]["artifact"].as_str().unwrap();
+        assert!(art.starts_with("artifact://investigation/"), "bad artifact: {art}");
+        verify_artifact_refs(&hub, art, &["E1"]).await;
+    }
+
+    // Session read cache must NEVER deduplicate `read(questions=[...])`.
+    let batch_res2 = handle_tool_call_with_cache(
+        &hub,
+        Some(&session_cache),
+        json!(11),
+        json!({
+            "name": "read",
+            "arguments": {
+                "questions": [
+                    { "id": "q_shape", "view": "shape", "targets": ["ReadRequest"] },
+                    { "id": "q_cmp", "view": "compare", "targets": ["parse_read_explicit_range", "parse_read_request"] },
+                    { "id": "q_tl", "view": "timeline", "target": "BatchRunner::RunAsync" }
+                ],
+                "budget": 6000
+            }
+        }),
+    )
+    .await;
+    let batch_text2 = batch_res2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !batch_text2.contains("Unchanged since earlier read")
+            && batch_text2.contains("=== [q_shape] shape ==="),
+        "questions batch must bypass session cache:\n{batch_text2}"
+    );
+
+    // 2. One bad question -> status "partial" with the others ok.
+    let partial_rpc = handle_tool_call_with_cache(
+        &hub,
+        Some(&session_cache),
+        json!(12),
+        json!({
+            "name": "read",
+            "arguments": {
+                "questions": [
+                    { "id": "good1", "view": "shape", "targets": ["JobPhase"] },
+                    { "id": "bad_q", "view": "connect", "targets": ["ReadRequest"] },
+                    { "id": "bad_view", "view": "bogus", "target": "ReadRequest" },
+                    { "id": "good2", "view": "timeline", "target": "parse_read_request" }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(partial_rpc["result"]["isError"], false);
+    let partial_text = partial_rpc["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        partial_text.starts_with("PARTIAL: Investigation questions: 2/4 succeeded.")
+            && partial_text.contains("=== [good1] shape ===")
+            && partial_text.contains("enum JobPhase")
+            && partial_text.contains("=== [bad_q] connect ===\nERROR: view='connect' requires 2 to 8 targets")
+            && partial_text.contains("=== [bad_view] bogus ===\nERROR:")
+            && partial_text.contains("=== [good2] timeline ==="),
+        "expected partial batch with ok + error sections:\n{partial_text}"
+    );
+
+    // 3. JSON-string questions + kind->view + target wrap (shape/connect) + 1-item targets unwrap (timeline) + single-colon file:sym.
+    let normalized_rpc = handle_tool_call_with_cache(
+        &hub,
+        Some(&session_cache),
+        json!(13),
+        json!({
+            "name": "read",
+            "arguments": {
+                "questions": serde_json::to_string(&json!([
+                    { "id": "n1", "kind": "shape", "target": "src/models.rs:ReadRequest" },
+                    { "id": "n2", "view": "timeline", "targets": ["src/handlers.rs:parse_read_request"] },
+                    { "id": "n3", "kind": "compare", "targets": ["parse_read_explicit_range", "parse_read_request"] }
+                ])).unwrap()
+            }
+        }),
+    )
+    .await;
+    assert_eq!(normalized_rpc["result"]["isError"], false);
+    let norm_text = normalized_rpc["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        norm_text.starts_with("OK: Investigation questions: 3/3 succeeded.")
+            && norm_text.contains("=== [n1] shape ===")
+            && norm_text.contains("ReadRequest")
+            && norm_text.contains("=== [n2] timeline ===")
+            && norm_text.contains("shared_helper")
+            && norm_text.contains("=== [n3] compare ===")
+            && norm_text.contains("startLine | top-level + arguments | top-level only"),
+        "expected normalized JSON-string questions to succeed:\n{norm_text}"
+    );
+
+    // Also verify `target` wrapping for `connect` turns missing-targets into target-count validation.
+    let wrap_connect = hub
+        .dispatch(
+            "read",
+            json!({
+                "questions": [{ "id": "c1", "view": "connect", "target": "parse_read_request" }]
+            }),
+        )
+        .await;
+    assert!(wrap_connect.is_error());
+    assert_eq!(
+        wrap_connect.data.as_ref().unwrap()["questions"][0]["summary"],
+        "view='connect' requires 2 to 8 targets (got 1)."
+    );
+
+    // 4. >12 questions rejected with clear error.
+    let too_many: Vec<Value> = (1..=13)
+        .map(|i| json!({ "id": format!("q{i}"), "view": "shape", "target": "ReadRequest" }))
+        .collect();
+    let over_res = hub.dispatch("read", json!({ "questions": too_many })).await;
+    assert!(over_res.is_error());
+    assert!(
+        over_res.summary.contains("12") && over_res.summary.contains("13"),
+        "unexpected >12 error: {}",
+        over_res.summary
+    );
+
+    // 5. questions + targets / target rejected (even if target was previously session-cached!).
+    let _seed_cache = handle_tool_call_with_cache(
+        &hub,
+        Some(&session_cache),
+        json!(14),
+        json!({ "name": "read", "arguments": { "target": "src/lib.rs" } }),
+    )
+    .await;
+    let combo_targets = hub
+        .dispatch(
+            "read",
+            json!({
+                "questions": [{ "id": "q1", "view": "shape", "target": "ReadRequest" }],
+                "targets": ["ReadRequest"]
+            }),
+        )
+        .await;
+    assert!(combo_targets.is_error());
+    assert!(
+        combo_targets.summary.contains("cannot be combined"),
+        "unexpected questions+targets error: {}",
+        combo_targets.summary
+    );
+
+    let combo_target_rpc = handle_tool_call_with_cache(
+        &hub,
+        Some(&session_cache),
+        json!(15),
+        json!({
+            "name": "read",
+            "arguments": {
+                "questions": [{ "id": "q1", "view": "shape", "target": "ReadRequest" }],
+                "target": "src/lib.rs"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(combo_target_rpc["result"]["isError"], true);
+    let combo_target_text = combo_target_rpc["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        combo_target_text.contains("cannot be combined"),
+        "questions+target must not hit session cache: {combo_target_text}"
+    );
+
+    // 6. workspace(action="capabilities") lists investigation views, languages, confidence, and questions.
+    let caps = hub
+        .dispatch("workspace", json!({ "action": "capabilities" }))
+        .await;
+    assert_eq!(caps.status, "ok");
+    let inv = &caps.data.as_ref().unwrap()["investigation"];
+    let views: Vec<&str> = inv["views"]
+        .as_array()
+        .expect("investigation.views array")
+        .iter()
+        .filter_map(|v| v["name"].as_str())
+        .collect();
+    assert_eq!(views, vec!["connect", "shape", "compare", "timeline"]);
+    for entry in inv["views"].as_array().unwrap() {
+        assert!(
+            !entry["required"].as_array().unwrap().is_empty(),
+            "missing required params for {entry}"
+        );
+    }
+    assert_eq!(inv["languages"]["indexed"], json!(["rust", "csharp", "config"]));
+    assert_eq!(inv["languages"]["skipped"], json!(["ts"]));
+    assert_eq!(
+        inv["confidence"],
+        json!(["PROVEN", "SYNTACTIC", "AMBIGUOUS(k)", "HEURISTIC", "WEAK", "UNKNOWN"])
+    );
+    assert_eq!(inv["questions"]["max"], 12);
+    assert_eq!(inv["questions"]["required"], json!(["id", "view"]));
+
+    // 7. MCP read schema exposes `questions` with required id/view and view enum.
+    let schemas = tool_schemas();
+    let read_tool = schemas
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "read")
+        .expect("read tool schema");
+    let q_schema = &read_tool["inputSchema"]["properties"]["questions"];
+    assert_eq!(q_schema["type"], "array");
+    assert_eq!(q_schema["items"]["required"], json!(["id", "view"]));
+    assert_eq!(
+        q_schema["items"]["properties"]["view"]["enum"],
+        json!(["connect", "shape", "compare", "timeline"])
+    );
+    let desc = read_tool["description"].as_str().unwrap();
+    assert!(
+        desc.contains("questions=[...]")
+            && desc.contains("how does A reach B / what fields and who uses them / how do these differ / what happens in which order"),
+        "read tool description missing investigation guidance: {desc}"
     );
 
     hub.shutdown().await;

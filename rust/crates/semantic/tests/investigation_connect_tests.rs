@@ -502,7 +502,7 @@ async fn connect_chain_ambiguity_stop_list_heuristic_unresolved_budget_and_artif
     assert!(!timeline_ok.is_error(), "{}", timeline_ok.summary);
     assert!(!timeline_ok.summary.contains("not implemented yet"));
 
-    // 11. MCP read schema exposes connect/shape/compare/timeline + depth + verify (without questions)
+    // 11. MCP read schema exposes connect/shape/compare/timeline + depth + verify + questions
     let schemas = tool_schemas();
     let read_tool = schemas
         .as_array()
@@ -524,7 +524,10 @@ async fn connect_chain_ambiguity_stop_list_heuristic_unresolved_budget_and_artif
         read_tool["inputSchema"]["properties"]["verify"]["type"],
         Value::String("boolean".into())
     );
-    assert!(read_tool["inputSchema"]["properties"].get("questions").is_none());
+    assert_eq!(
+        read_tool["inputSchema"]["properties"]["questions"]["type"],
+        Value::String("array".into())
+    );
 
     hub.shutdown().await;
 }

@@ -662,6 +662,25 @@ impl WorkspaceContext {
                 "verify": ["syntax", "semantic", "analyzers", "cargo", "ngc", "tsc"],
                 "build": ["check", "typecheck", "build", "rebuild", "restore", "lint", "test", "clippy", "build_test", "clippy_test", "check_test", "fmt", "fmt_check"],
                 "backends": crate::normalize::capabilities_backends_json(),
+                "investigation": {
+                    "views": [
+                        { "name": "connect", "required": ["targets"], "optional": ["depth", "verify", "excludeTests", "budget"] },
+                        { "name": "shape", "required": ["targets|target"], "optional": ["include", "excludeTests", "budget"] },
+                        { "name": "compare", "required": ["targets"], "optional": ["include", "excludeTests", "budget"] },
+                        { "name": "timeline", "required": ["target"], "optional": ["events", "excludeTests", "budget"] }
+                    ],
+                    "questions": {
+                        "max": 12,
+                        "minBudgetPerQuestion": 600,
+                        "required": ["id", "view"],
+                        "fields": ["id", "view", "target", "targets", "depth", "events", "include", "verify", "excludeTests"]
+                    },
+                    "languages": {
+                        "indexed": ["rust", "csharp", "config"],
+                        "skipped": ["ts"]
+                    },
+                    "confidence": ["PROVEN", "SYNTACTIC", "AMBIGUOUS(k)", "HEURISTIC", "WEAK", "UNKNOWN"]
+                },
             }),
         )
     }
