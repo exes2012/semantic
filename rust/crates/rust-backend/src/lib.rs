@@ -1,10 +1,14 @@
 //! Embedded async `rust-analyzer` LSP + `cargo` workspace backend for `semantic`.
 
+pub mod affected;
+mod affected_run;
 pub mod backend;
 pub mod bg_build;
+pub mod git_changes;
 pub mod bg_verify;
 pub mod build_log;
 pub mod cargo;
+pub(crate) mod cargo_fmt_pre;
 pub mod cargo_summary;
 pub mod diag_enrich;
 pub mod diff;
@@ -22,6 +26,7 @@ pub mod refactor;
 pub mod semantic_edit;
 pub mod syntax;
 pub mod syntax_search;
+pub mod target_dir;
 pub mod uri;
 
 pub use backend::RustWorkspaceBackend;

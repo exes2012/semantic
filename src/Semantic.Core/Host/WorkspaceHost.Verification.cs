@@ -331,6 +331,11 @@ public sealed partial class WorkspaceHost
     public async Task<AgentResult> BuildAsync(AgentRequest request, CancellationToken ct = default)
     {
         string action = request.Action?.ToLowerInvariant() ?? "build";
+        if (string.Equals(request.Target?.Trim(), "changed", StringComparison.OrdinalIgnoreCase) &&
+            action is "test" or "build_test" or "build+test" or "verify" or "check_test")
+        {
+            return await BuildChangedAsync(request, action, ct).ConfigureAwait(false);
+        }
         string target = string.IsNullOrWhiteSpace(request.Target)
             ? SolutionPath
             : Path.IsPathRooted(request.Target)
@@ -389,6 +394,8 @@ public sealed partial class WorkspaceHost
         JsonElement buildArgs = request.Arguments ?? default;
         bool noRestore = string.Equals(Arg(buildArgs, "noRestore"), "true", StringComparison.OrdinalIgnoreCase);
         bool noBuild = string.Equals(Arg(buildArgs, "noBuild"), "true", StringComparison.OrdinalIgnoreCase);
+        bool runFmt = string.Equals(Arg(buildArgs, "fmt"), "true", StringComparison.OrdinalIgnoreCase);
+        string? fmtNote = runFmt ? "fmt not supported for .NET here" : null;
         int? timeoutSeconds = int.TryParse(Arg(buildArgs, "timeoutSec"), out int parsedTimeout) ? parsedTimeout : null;
         string cfg = request.Configuration ?? Configuration;
 
@@ -404,7 +411,9 @@ public sealed partial class WorkspaceHost
                 noRestore: effectiveNoRestore, timeoutSeconds: timeoutSeconds, softTimeoutOverride: softTotal).ConfigureAwait(false);
             if (buildSoft.StillRunning)
             {
-                return HandoffDotnetToBackground($"dotnet build {Path.GetFileName(SolutionPath)}", cfg, buildSoft, null);
+                return AppendFmtNote(
+                    HandoffDotnetToBackground($"dotnet build {Path.GetFileName(SolutionPath)}", cfg, buildSoft, null),
+                    fmtNote);
             }
 
             Semantic.Core.Process.DotnetRunOutcome buildRun = buildSoft.Completed!.Value;
@@ -414,7 +423,7 @@ public sealed partial class WorkspaceHost
                 string summary = buildRun.TimedOut
                     ? $"dotnet build {Path.GetFileName(SolutionPath)} TIMED OUT (tests skipped)."
                     : $"dotnet build {Path.GetFileName(SolutionPath)} failed with exit code {buildRun.ExitCode} (tests skipped).";
-                return new AgentResult("error",
+                return AppendFmtNote(new AgentResult("error",
                     summary,
                     new
                     {
@@ -427,7 +436,7 @@ public sealed partial class WorkspaceHost
                         checksSkipped = buildRun.TimedOut ? _buildTimeoutSkipped : null,
                     },
                     Artifact: failArtifact,
-                    Degraded: buildRun.TimedOut);
+                    Degraded: buildRun.TimedOut), fmtNote);
             }
 
             await TryRecoverDegradedAfterBuildAsync(cfg, ct).ConfigureAwait(false);
@@ -444,7 +453,7 @@ public sealed partial class WorkspaceHost
             if (testSoft.StillRunning)
             {
                 string testLabel = $"dotnet test {Path.GetFileName(testTarget)}{(testFilter is null ? "" : $" --filter {testFilter}")}";
-                return HandoffDotnetToBackground(testLabel, cfg, testSoft, buildRun.Output);
+                return AppendFmtNote(HandoffDotnetToBackground(testLabel, cfg, testSoft, buildRun.Output), fmtNote);
             }
 
             Semantic.Core.Process.DotnetRunOutcome testRun = testSoft.Completed!.Value;
@@ -457,7 +466,7 @@ public sealed partial class WorkspaceHost
             string comboSummary = testRun.TimedOut
                 ? $"dotnet build + test {Path.GetFileName(testTarget)}{(testFilter is null ? "" : $" --filter {testFilter}")} TIMED OUT."
                 : $"dotnet build + test {Path.GetFileName(testTarget)}{(testFilter is null ? "" : $" --filter {testFilter}")} exited with code {testRun.ExitCode}.";
-            return new AgentResult(testRun.ExitCode == 0 && !testRun.TimedOut ? "ok" : "error",
+            return AppendFmtNote(new AgentResult(testRun.ExitCode == 0 && !testRun.TimedOut ? "ok" : "error",
                 comboSummary,
                 new
                 {
@@ -471,7 +480,7 @@ public sealed partial class WorkspaceHost
                     checksSkipped = testRun.TimedOut ? _testTimeoutSkipped : null,
                 },
                 Artifact: comboArtifact,
-                Degraded: testRun.TimedOut);
+                Degraded: testRun.TimedOut), fmtNote);
         }
 
         string verb = action switch { "restore" => "restore", "test" => "test", _ => "build" };
@@ -482,7 +491,7 @@ public sealed partial class WorkspaceHost
         string label = $"dotnet {verb} {Path.GetFileName(target)}{(filter is null ? "" : $" --filter {filter}")}";
         if (softRun.StillRunning)
         {
-            return HandoffDotnetToBackground(label, cfg, softRun, null);
+            return AppendFmtNote(HandoffDotnetToBackground(label, cfg, softRun, null), fmtNote);
         }
 
         Semantic.Core.Process.DotnetRunOutcome run = softRun.Completed!.Value;
@@ -491,10 +500,8 @@ public sealed partial class WorkspaceHost
             await TryRecoverDegradedAfterBuildAsync(cfg, ct).ConfigureAwait(false);
         }
         string artifact = StoreArtifact("build", run.Output);
-        string verbSummary = run.TimedOut
-            ? $"{label} TIMED OUT."
-            : $"{label} exited with code {run.ExitCode}.";
-        return new AgentResult(run.ExitCode == 0 && !run.TimedOut ? "ok" : "error",
+        string verbSummary = Semantic.Core.Process.DotnetTestSummary.FormatVerbSummary(verb, label, run, SolutionDirectory);
+        return AppendFmtNote(new AgentResult(run.ExitCode == 0 && !run.TimedOut ? "ok" : "error",
             verbSummary,
             new
             {
@@ -506,8 +513,11 @@ public sealed partial class WorkspaceHost
                 checksSkipped = run.TimedOut ? new[] { $"dotnet {verb}" } : null,
             },
             Artifact: artifact,
-            Degraded: run.TimedOut);
+            Degraded: run.TimedOut), fmtNote);
     }
+
+    private static AgentResult AppendFmtNote(AgentResult result, string? fmtNote) =>
+        fmtNote is null ? result : result with { Summary = $"{result.Summary} [{fmtNote}]" };
 
     private AgentResult HandoffDotnetToBackground(
         string label,
@@ -547,7 +557,9 @@ public sealed partial class WorkspaceHost
                         : priorOutput + Environment.NewLine + finalRun.Output;
                     string finalSummary = finalRun.TimedOut
                         ? FormattableString.Invariant($"{label} TIMED OUT after {soft.HardTimeout.TotalSeconds:F0}s (hard limit reached).")
-                        : FormattableString.Invariant($"{label} exited with code {finalRun.ExitCode} in {dur:F1}s.");
+                        : label.StartsWith("dotnet test ", StringComparison.Ordinal)
+                            ? Semantic.Core.Process.DotnetTestSummary.FormatVerbSummary("test", label, finalRun, SolutionDirectory)
+                            : FormattableString.Invariant($"{label} exited with code {finalRun.ExitCode} in {dur:F1}s.");
                     string fullLog = Semantic.Core.Process.BackgroundBuildTracker.FormatCompletedLog(fullBody, finalSummary);
                     Semantic.Core.Process.BackgroundBuildTracker.UpdateBuildArtifactAtomic(artifactId, fullLog);
 

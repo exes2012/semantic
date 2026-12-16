@@ -182,19 +182,19 @@ fn format_completion_summary_with_parsed(
             .map(String::as_str)
             .collect();
         format!(
-            "{label} failed to compile (exit {}) in {:.1}s: {count} error(s); first: {}",
+            "COMPILE FAILED — 0 tests ran: {label} failed to compile (exit {}) in {:.1}s: {count} error(s); first: {}",
             output.exit_code,
             output.duration_seconds,
             preview.join(" | ")
         )
     } else if let Some(ref detail) = diag.fallback_detail {
         format!(
-            "{label} failed to compile (exit {}) in {:.1}s: {detail}",
+            "COMPILE FAILED — 0 tests ran: {label} failed to compile (exit {}) in {:.1}s: {detail}",
             output.exit_code, output.duration_seconds
         )
     } else {
         format!(
-            "{label} failed to compile (exit {}) in {:.1}s (no error output captured).",
+            "COMPILE FAILED — 0 tests ran: {label} failed to compile (exit {}) in {:.1}s (no error output captured).",
             output.exit_code, output.duration_seconds
         )
     };
@@ -583,7 +583,7 @@ error: could not compile `demo` (lib test) due to 2 previous errors
         assert_eq!(res.status, "error");
         assert_eq!(
             res.summary,
-            "cargo test failed to compile (exit 101) in 27.7s: 2 error(s); first: error[E0425]: cannot find value `x` in this scope --> crates/a/src/b.rs:12:5 | error[E0308]: mismatched types --> crates/a/src/b.rs:15:12"
+            "COMPILE FAILED — 0 tests ran: cargo test failed to compile (exit 101) in 27.7s: 2 error(s); first: error[E0425]: cannot find value `x` in this scope --> crates/a/src/b.rs:12:5 | error[E0308]: mismatched types --> crates/a/src/b.rs:15:12"
         );
         let data = res.data.expect("data");
         assert_eq!(data["compileFailed"], json!(true));
@@ -611,7 +611,7 @@ error: could not compile `demo` (lib test) due to 1 previous error
         assert_eq!(res.status, "error");
         assert_eq!(
             res.summary,
-            "cargo test -p demo failed to compile (exit 101) in 1.3s: 1 error(s); first: error: expected `;`, found `}` --> src/lib.rs:4:1"
+            "COMPILE FAILED — 0 tests ran: cargo test -p demo failed to compile (exit 101) in 1.3s: 1 error(s); first: error: expected `;`, found `}` --> src/lib.rs:4:1"
         );
 
         let manifest_err = mk_output(
@@ -623,7 +623,7 @@ error: could not compile `demo` (lib test) due to 1 previous error
         let manifest_res = build_cargo_test_result("", &manifest_err, Duration::from_secs(60));
         assert_eq!(
             manifest_res.summary,
-            "cargo test failed to compile (exit 101) in 0.2s: 1 error(s); first: error: failed to parse manifest at `/repo/Cargo.toml`"
+            "COMPILE FAILED — 0 tests ran: cargo test failed to compile (exit 101) in 0.2s: 1 error(s); first: error: failed to parse manifest at `/repo/Cargo.toml`"
         );
     }
 
@@ -739,7 +739,7 @@ error: could not compile `demo` due to 4 previous errors\n";
         let res = build_cargo_test_result("", &out, Duration::from_secs(60));
         assert_eq!(
             res.summary,
-            "cargo test failed to compile (exit 101) in 0.9s: 1 error(s); first: error[E0425]: cannot find value `z` in this scope --> src/lib.rs:7:9"
+            "COMPILE FAILED — 0 tests ran: cargo test failed to compile (exit 101) in 0.9s: 1 error(s); first: error[E0425]: cannot find value `z` in this scope --> src/lib.rs:7:9"
         );
     }
 }

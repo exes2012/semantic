@@ -1,3 +1,4 @@
+mod build_changed;
 mod build_routing;
 mod lifecycle;
 mod read_fallback;
@@ -36,7 +37,6 @@ use crate::types::{
     WorkspaceUnit, WorkspaceUnitKind,
 };
 use ts_backend::TsWorkspaceBackend;
-
 
 const DEFAULT_MAX_CONTEXTS: usize = 8;
 const DEFAULT_PREWARM_MAX: usize = 2;

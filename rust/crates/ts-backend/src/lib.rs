@@ -6,8 +6,10 @@
 //! - Surgical semantic editing, atomic `.ts` + `.html` batch edits, auto-imports, Myers diffs, and `undo`
 //! - Synchronous `ngc` / `tsc` / `ng` / `nx` / `jest` verification and build execution
 
+mod affected;
 pub mod backend;
 pub mod build;
+mod build_fmt_summary;
 pub mod lsp;
 pub(crate) mod lsp_docs;
 pub(crate) mod lsp_resolve;

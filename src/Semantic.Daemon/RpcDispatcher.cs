@@ -26,7 +26,7 @@ internal sealed class RpcDispatcher
     ];
     private static readonly string[] _cleanupExtraKeys = ["title", "diagnosticId", "code"];
     private static readonly string[] _verifyExtraKeys = ["severity", "code", "targets"];
-    private static readonly string[] _buildExtraKeys = ["filter", "noRestore", "noBuild", "timeoutSec"];
+    private static readonly string[] _buildExtraKeys = ["filter", "noRestore", "noBuild", "fmt", "timeoutSec"];
     private static readonly string[] _workspaceExtraKeys = ["since"];
 
     private readonly WorkspaceHost _host;

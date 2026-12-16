@@ -19,7 +19,11 @@ use rust_backend::AgentResult;
 use serde_json::{json, Value};
 use tokio::process::Command;
 
-use crate::backend::{get_arg_str, get_str, get_usize, TsWorkspaceBackend};
+use crate::backend::{get_arg_str, get_bool, get_str, get_usize, TsWorkspaceBackend};
+use crate::build_fmt_summary::{
+    append_ts_fmt_note, npm_run_cmd, npx_cmd, parse_env_map, parse_ts_u64, run_ts_fmt_pre_step,
+    shell_cmd, shell_cmd_args, summarize_ts_tool_result,
+};
 use crate::syntax::is_ts_or_js_file;
 
 const DEFAULT_VERIFY_LIMIT: usize = 50;
@@ -153,10 +157,11 @@ impl TsWorkspaceBackend {
         let target = get_str(params, "target")
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let effective_target = target.filter(|t| !t.eq_ignore_ascii_case("changed"));
         let project = get_arg_str(params, "project")
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or(target);
+            .or(effective_target);
         let filter = get_arg_str(params, "filter")
             .or_else(|| get_arg_str(params, "testName"))
             .map(str::trim)
@@ -174,8 +179,42 @@ impl TsWorkspaceBackend {
         let severity_filter = get_arg_str(params, "severity");
         let code_filter = get_arg_str(params, "code");
         let timeout_secs = parse_ts_u64(params, "timeoutSec");
+        let run_fmt = get_bool(params, "fmt", false);
+        let fmt_note = if run_fmt
+            && matches!(
+                action.as_str(),
+                "check" | "typecheck" | "ngc" | "tsc" | "test" | "lint" | "build" | "rebuild"
+                    | "build_test" | "check_test" | "clippy_test"
+            )
+        {
+            match run_ts_fmt_pre_step(self, &env_vars, timeout_secs).await {
+                Ok(note) => Some(note),
+                Err(err_res) => return err_res,
+            }
+        } else {
+            None
+        };
 
-        match action.as_str() {
+        if target.is_some_and(|t| t.eq_ignore_ascii_case("changed"))
+            && matches!(action.as_str(), "test" | "build_test" | "check_test" | "clippy_test")
+        {
+            return crate::affected::handle_ts_build_changed(
+                self,
+                &action,
+                filter,
+                tsconfig,
+                &env_vars,
+                severity_filter,
+                code_filter,
+                offset,
+                limit,
+                timeout_secs,
+                fmt_note.as_deref(),
+            )
+            .await;
+        }
+
+        let mut res = match action.as_str() {
             "check" | "typecheck" | "ngc" | "tsc" => {
                 self.run_typecheck_command(
                     tsconfig,
@@ -216,7 +255,9 @@ impl TsWorkspaceBackend {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 if still_running || check_res.status != "ok" {
-                    return check_res;
+                    let mut out = check_res;
+                    append_ts_fmt_note(&mut out, fmt_note.as_deref());
+                    return out;
                 }
                 let remaining_soft = soft_total
                     .saturating_sub(combo_started.elapsed())
@@ -238,14 +279,16 @@ impl TsWorkspaceBackend {
                     degraded: check_res.degraded || test_res.degraded,
                 }
             }
-            other => AgentResult::error(format!(
+            other => return AgentResult::error(format!(
                 "Unsupported TypeScript/Angular build action '{other}'. Use check, typecheck, build, lint, test, or check_test."
             )),
-        }
+        };
+        append_ts_fmt_note(&mut res, fmt_note.as_deref());
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_typecheck_command(
+    pub(crate) async fn run_typecheck_command(
         &self,
         explicit_tsconfig: Option<&str>,
         env_vars: &[(String, String)],
@@ -507,7 +550,7 @@ impl TsWorkspaceBackend {
             (p, wrapped, "npm run build".to_string())
         };
 
-        self.exec_and_summarize_tool(root, &prog, &args, env_vars, &label, timeout_secs, None)
+        self.exec_and_summarize_tool(root, &prog, &args, env_vars, &label, false, timeout_secs, None)
             .await
     }
 
@@ -531,11 +574,11 @@ impl TsWorkspaceBackend {
             let (p, a) = npm_run_cmd("lint", &[]);
             (p, a, "npm run lint".to_string())
         };
-        self.exec_and_summarize_tool(root, &prog, &args, env_vars, &label, timeout_secs, None)
+        self.exec_and_summarize_tool(root, &prog, &args, env_vars, &label, false, timeout_secs, None)
             .await
     }
 
-    async fn run_ts_test(
+    pub(crate) async fn run_ts_test(
         &self,
         project: Option<&str>,
         filter: Option<&str>,
@@ -578,18 +621,19 @@ impl TsWorkspaceBackend {
             (p, a, "npm test".to_string())
         };
 
-        self.exec_and_summarize_tool(root, &prog, &args, env_vars, &label, timeout_secs, soft_override)
+        self.exec_and_summarize_tool(root, &prog, &args, env_vars, &label, true, timeout_secs, soft_override)
             .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn exec_and_summarize_tool(
+    pub(crate) async fn exec_and_summarize_tool(
         &self,
         root: &Path,
         prog: &str,
         args: &[String],
         env_vars: &[(String, String)],
         label: &str,
+        is_test: bool,
         timeout_secs: Option<u64>,
         soft_override: Option<Duration>,
     ) -> AgentResult {
@@ -628,14 +672,17 @@ impl TsWorkspaceBackend {
             .rev()
             .collect();
         let status = if exit_code == 0 && !output.timed_out { "ok" } else { "error" };
-        let summary = if output.timed_out {
-            format!("{label} TIMED OUT after {}s (process tree terminated).", timeout.as_secs())
-        } else {
-            format!(
-                "{label} {} in {duration_seconds:.1}s (exit {exit_code}).",
-                if exit_code == 0 { "passed" } else { "failed" }
-            )
-        };
+        let summary = summarize_ts_tool_result(
+            root,
+            label,
+            is_test,
+            output.timed_out,
+            timeout.as_secs(),
+            exit_code,
+            duration_seconds,
+            &combined,
+            &diags,
+        );
         let mut data = json!({
             "exitCode": exit_code,
             "durationSeconds": duration_seconds,
@@ -803,6 +850,12 @@ pub fn parse_ts_ngc_diagnostics(output: &str, workspace_root: &Path) -> Vec<Rust
             continue;
         };
         let rel_or_abs = c[1].trim();
+        if rel_or_abs.starts_with("> ")
+            || rel_or_abs.contains('"')
+            || rel_or_abs.contains('\'')
+        {
+            continue;
+        }
         let p = Path::new(rel_or_abs);
         let full = if p.is_absolute() {
             p.to_path_buf()
@@ -876,7 +929,7 @@ pub(crate) async fn git_modified_ts_files(workspace_root: &Path) -> Vec<PathBuf>
     files
 }
 
-fn local_node_bin(workspace_root: &Path, name: &str) -> Option<String> {
+pub(crate) fn local_node_bin(workspace_root: &Path, name: &str) -> Option<String> {
     let bin_name = if cfg!(windows) {
         format!("{name}.cmd")
     } else {
@@ -911,76 +964,7 @@ fn read_pkg_scripts(workspace_root: &Path) -> std::collections::HashMap<String, 
         .unwrap_or_default()
 }
 
-fn parse_env_map(params: &Value) -> Vec<(String, String)> {
-    let raw = params
-        .get("env")
-        .or_else(|| params.get("arguments").and_then(|a| a.get("env")));
-    let Some(Value::Object(map)) = raw else {
-        return Vec::new();
-    };
-    map.iter()
-        .filter_map(|(k, v)| {
-            let key = k.trim();
-            if key.is_empty() {
-                return None;
-            }
-            let val = match v {
-                Value::String(s) => s.clone(),
-                Value::Number(n) => n.to_string(),
-                Value::Bool(b) => b.to_string(),
-                _ => return None,
-            };
-            Some((key.to_string(), val))
-        })
-        .collect()
-}
-
-fn npm_run_cmd(script: &str, extra: &[&str]) -> (String, Vec<String>) {
-    let mut args = vec!["run".to_string(), script.to_string()];
-    args.extend(extra.iter().map(|s| s.to_string()));
-    if cfg!(windows) {
-        let mut full = vec!["/C".to_string(), "npm.cmd".to_string()];
-        full.extend(args);
-        ("cmd.exe".to_string(), full)
-    } else {
-        ("npm".to_string(), args)
-    }
-}
-
-fn npx_cmd(inner: &[String]) -> (String, Vec<String>) {
-    if cfg!(windows) {
-        let mut full = vec!["/C".to_string(), "npx.cmd".to_string()];
-        full.extend(inner.iter().cloned());
-        ("cmd.exe".to_string(), full)
-    } else {
-        ("npx".to_string(), inner.to_vec())
-    }
-}
-
-fn shell_cmd() -> (String, &'static str) {
-    if cfg!(windows) {
-        ("cmd.exe".to_string(), "/C")
-    } else {
-        ("sh".to_string(), "-c")
-    }
-}
-
-fn shell_cmd_args(command: &str) -> Vec<String> {
-    vec![shell_cmd().1.to_string(), command.to_string()]
-}
-
-fn parse_ts_u64(params: &Value, key: &str) -> Option<u64> {
-    let raw = params
-        .get(key)
-        .or_else(|| params.get("arguments").and_then(|a| a.get(key)));
-    match raw {
-        Some(Value::Number(n)) => n.as_u64(),
-        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
-        _ => None,
-    }
-}
-
-async fn exec_command_soft_bounded(
+pub(crate) async fn exec_command_soft_bounded(
     workspace_root: &Path,
     prog: &str,
     args: &[String],
@@ -1087,28 +1071,5 @@ fn handoff_ts_to_background(
         artifact: artifact_handle.clone(),
         next: artifact_handle.map(|h| vec![format!("read(\"{h}\")")]),
         degraded: false,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_both_tsc_and_angular_ngc_template_diagnostics() {
-        let raw = r#"
-src/app/order.service.ts(42,11): error TS2339: Property 'badProp' does not exist on type 'Order'.
-Error: apps/web/src/app/card.component.html:18:14 - error NG8002: Can't bind to 'unknownInput' since it isn't a known property of 'fc-button'.
-src/app/helper.ts(7,1): warning TS6133: 'unused' is declared but its value is never read.
-"#;
-        let diags = parse_ts_ngc_diagnostics(raw, Path::new("C:/repo"));
-        assert_eq!(diags.len(), 3);
-        assert_eq!(diags[0].code.as_deref(), Some("TS2339"));
-        assert_eq!(diags[0].line, 42);
-        assert_eq!(diags[1].code.as_deref(), Some("NG8002"));
-        assert_eq!(diags[1].line, 18);
-        assert!(diags[1].file.ends_with("card.component.html"));
-        assert_eq!(diags[2].severity, "Warning");
-        assert_eq!(diags[2].code.as_deref(), Some("TS6133"));
     }
 }

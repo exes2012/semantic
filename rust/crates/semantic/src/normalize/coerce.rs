@@ -52,6 +52,7 @@ const BOOL_KEYS: &[&str] = &[
     "denyWarnings",
     "strict",
     "lib",
+    "fmt",
     "clear",
 ];
 

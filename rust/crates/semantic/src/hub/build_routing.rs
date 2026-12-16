@@ -3,10 +3,11 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::Duration;
 
+use rust_backend::affected::{
+    collect_git_changed_files, is_untracked_lockfile, GitChangedFilesResult,
+};
 use serde_json::Value;
-use tokio::process::Command;
 
 use crate::routing::{route_unit, split_known_alias, RouteDecision};
 use crate::types::WorkspaceUnit;
@@ -207,7 +208,7 @@ impl WorkspaceContext {
 
         // 5. Bare target matching a Rust crate name or .NET project name.
         if let Some(t) = target {
-            if !t.contains('/') && !t.contains('\\') {
+            if !t.eq_ignore_ascii_case("changed") && !t.contains('/') && !t.contains('\\') {
                 for &ru in &rust_units {
                     let crates = rust_backend::cargo::discover_crates_fallback(&ru.root_dir);
                     if crates.iter().any(|c| c.name.eq_ignore_ascii_case(t)) {
@@ -319,53 +320,24 @@ pub(super) async fn infer_build_unit_from_git_status<'a>(
     units: &'a [WorkspaceUnit],
     action: Option<&str>,
 ) -> Option<InferredBuildUnit<'a>> {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(anchor_root)
-        .args(["status", "--porcelain", "-uall"]);
-
-    let output = match rust_backend::process_exec::run_bounded_command(
-        cmd,
-        Duration::from_secs(2),
-        Duration::from_millis(150),
-    )
-    .await
-    {
-        Ok(out) if !out.timed_out && out.exit_code == 0 => out,
-        Ok(out) => {
-            if out.timed_out {
-                eprintln!("[semantic] git status (build routing) timed out after 2s");
-            }
-            return None;
-        }
-        Err(e) => {
-            eprintln!("[semantic] git status (build routing) failed: {e}");
-            return None;
-        }
+    let files = match collect_git_changed_files(anchor_root).await {
+        GitChangedFilesResult::Files { files, .. } => files,
+        GitChangedFilesResult::NotGitRepo(_) => return None,
     };
-
-    let paths = parse_git_porcelain_paths(&output.stdout);
+    let paths: Vec<String> = files
+        .into_iter()
+        .filter(|f| !is_untracked_lockfile(f))
+        .map(|f| f.rel_path)
+        .collect();
     select_unique_unit_from_paths(anchor_root, units, &paths, action)
 }
 
-fn parse_git_porcelain_paths(stdout: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in stdout.lines() {
-        if line.len() < 4 {
-            continue;
-        }
-        let raw = line[3..].trim();
-        let path_part = raw.rsplit(" -> ").next().unwrap_or(raw).trim_matches('"');
-        if !path_part.is_empty() {
-            out.push(path_part.replace('\\', "/"));
-        }
-    }
-    out
-}
-
-fn is_build_relevant_file(rel: &str) -> bool {
+pub(super) fn is_build_relevant_file(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
     lower.ends_with(".rs")
-        || lower.ends_with("cargo.toml")
+        || name == "cargo.toml"
+        || name == "cargo.lock"
         || lower.ends_with(".cs")
         || lower.ends_with(".csproj")
         || lower.ends_with(".sln")
@@ -376,16 +348,24 @@ fn is_build_relevant_file(rel: &str) -> bool {
         || lower.ends_with(".tsx")
         || lower.ends_with(".mts")
         || lower.ends_with(".cts")
+        || lower.ends_with(".js")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
         || lower.ends_with(".html")
-        || lower.ends_with("package.json")
-        || lower.ends_with("tsconfig.json")
+        || name == "package.json"
+        || name == "nx.json"
+        || name == "angular.json"
+        || name == "global.json"
+        || (name.starts_with("tsconfig") && name.ends_with(".json"))
+        || name.starts_with("jest.config.")
+        || name.starts_with("vitest.config.")
 }
 
-fn unit_supports_action(unit: &WorkspaceUnit, action: Option<&str>) -> bool {
+pub(super) fn unit_supports_action(unit: &WorkspaceUnit, action: Option<&str>) -> bool {
     match action {
-        Some("check" | "clippy" | "clippy_test" | "clippy+test" | "fmt" | "fmt_check") => {
-            unit.kind.is_rust()
-        }
+        Some("check" | "clippy" | "clippy+test" | "fmt" | "fmt_check") => unit.kind.is_rust(),
+        Some("check_test" | "clippy_test") => unit.kind.is_rust() || unit.kind.is_frontend(),
         Some("restore" | "rebuild") => unit.kind.is_dotnet(),
         Some("typecheck" | "ngc" | "tsc" | "lint") => unit.kind.is_frontend(),
         _ => unit.kind.is_semantic(),

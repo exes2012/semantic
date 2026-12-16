@@ -218,14 +218,14 @@ impl WorkspaceContext {
     pub(super) async fn handle_build(&self, mut params: Value) -> AgentResult {
         let target = str_param(&params, "target").map(ToOwned::to_owned);
         let action = str_param(&params, "action").map(str::to_ascii_lowercase);
-
-        let mut res = if let Some(inferred) =
+        let is_changed = target.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("changed"));
+        let mut res = if is_changed && self.active_alias().is_none() {
+            self.handle_build_changed(params, action.as_deref()).await
+        } else if let Some(inferred) =
             self.infer_build_unit(action.as_deref(), target.as_deref(), &params).await
         {
             let unit = inferred.unit;
-            // When `target` is purely the unit alias (e.g. `target="rust"` or `target="rust::"`)
-            // or the workspace Cargo.toml path, strip it before forwarding so backends run the full unit
-            // instead of treating the alias or manifest filename as a test filter.
+            // Strip bare unit alias or workspace Cargo.toml target so backends run the full unit.
             if let Some(ref raw_t) = target {
                 let is_manifest_root = unit.kind.is_rust()
                     && raw_t.to_ascii_lowercase().ends_with("cargo.toml");
@@ -250,8 +250,7 @@ impl WorkspaceContext {
             }
             r
         } else {
-            self.forward_single_tool("build", params, target.as_deref())
-                .await
+            self.forward_single_tool("build", params, target.as_deref()).await
         };
 
         // Enrich any persisted artifact (e.g. from C# DotnetRunner) with totalLines + structural TOC.

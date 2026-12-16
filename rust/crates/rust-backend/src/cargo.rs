@@ -13,6 +13,7 @@ use crate::bg_build::{
     spawn_bg_build_continuation_with_initial, SoftBoundedOutcome,
 };
 use crate::build_log::{next_log_id, store_build_log};
+use crate::cargo_fmt_pre::parse_cargo_toml_package;
 use crate::cargo_summary::{
     build_cargo_test_result, combine_test_streams, count_test_totals,
     format_cargo_test_completion_summary,
@@ -20,6 +21,7 @@ use crate::cargo_summary::{
 use crate::process_exec::{
     resolve_build_timeout, resolve_pipe_grace, run_bounded_command, BoundedOutput,
 };
+use crate::target_dir::resolve_effective_target_dir;
 use crate::uri::{enumerate_workspace_files, normalize_path, relative_path};
 use crate::AgentResult;
 
@@ -178,45 +180,6 @@ async fn run_cargo_metadata(workspace_root: &Path) -> Result<Vec<RustCrateInfo>,
 
     crates.sort_by_key(|a| a.name.to_ascii_lowercase());
     Ok(crates)
-}
-
-fn parse_cargo_toml_package(path: &Path) -> Option<(String, Option<String>, Option<String>)> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let mut in_package = false;
-    let mut name = None;
-    let mut version = None;
-    let mut edition = None;
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_package = trimmed.eq_ignore_ascii_case("[package]");
-            continue;
-        }
-        if !in_package {
-            continue;
-        }
-        if let Some((k, v)) = trimmed.split_once('=') {
-            let key = k.trim();
-            let val = v
-                .split('#')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'');
-            if val.is_empty() {
-                continue;
-            }
-            match key {
-                "name" if name.is_none() => name = Some(val.to_string()),
-                "version" if version.is_none() => version = Some(val.to_string()),
-                "edition" if edition.is_none() => edition = Some(val.to_string()),
-                _ => {}
-            }
-        }
-    }
-    name.map(|n| (n, version, edition))
 }
 
 /// Options for executing a `cargo check | build | test | clippy` command.
@@ -447,6 +410,18 @@ pub async fn run_cargo_tracked(
     bg_handles: Option<&Mutex<Vec<JoinHandle<()>>>>,
 ) -> AgentResult {
     let args = build_cargo_args(&opts);
+    run_cargo_tracked_with_args(workspace_root, args, None, &opts, bg_handles).await
+}
+
+pub(crate) async fn run_cargo_tracked_with_args(
+    workspace_root: &Path,
+    args: Vec<String>,
+    custom_scope_label: Option<String>,
+    opts: &CargoRunOptions<'_>,
+    bg_handles: Option<&Mutex<Vec<JoinHandle<()>>>>,
+) -> AgentResult {
+    let target_dir_tag =
+        resolve_effective_target_dir(workspace_root, opts.target_dir, opts.env_vars).summary_tag();
     let CargoRunOptions {
         action,
         crate_info,
@@ -481,7 +456,7 @@ pub async fn run_cargo_tracked(
         jobs: _,
         timeout_secs,
         soft_timeout_override,
-    } = opts;
+    } = *opts;
     let active_filter = if action == "test" {
         test_filter.map(str::trim).filter(|s| !s.is_empty())
     } else {
@@ -497,40 +472,45 @@ pub async fn run_cargo_tracked(
         cmd.env(k, v);
     }
 
-    let mut scope_label = crate_info
-        .map(|c| format!(" -p {}", c.name))
-        .unwrap_or_default();
-    if release {
-        scope_label.push_str(" --release");
-    }
-    for ex in exclude {
-        let trimmed = ex.trim();
-        if !trimmed.is_empty() {
-            scope_label.push_str(&format!(" --exclude {trimmed}"));
+    let scope_label = if let Some(custom) = custom_scope_label {
+        custom
+    } else {
+        let mut label = crate_info
+            .map(|c| format!(" -p {}", c.name))
+            .unwrap_or_default();
+        if release {
+            label.push_str(" --release");
         }
-    }
-    if let Some(triple) = target_triple.map(str::trim).filter(|s| !s.is_empty()) {
-        scope_label.push_str(&format!(" --target {triple}"));
-    }
-    if action == "test" {
-        if let Some(t) = test_target.map(str::trim).filter(|s| !s.is_empty()) {
-            scope_label.push_str(&format!(" --test {t}"));
+        for ex in exclude {
+            let trimmed = ex.trim();
+            if !trimmed.is_empty() {
+                label.push_str(&format!(" --exclude {trimmed}"));
+            }
         }
-        if let Some(b) = bin_target.map(str::trim).filter(|s| !s.is_empty()) {
-            scope_label.push_str(&format!(" --bin {b}"));
+        if let Some(triple) = target_triple.map(str::trim).filter(|s| !s.is_empty()) {
+            label.push_str(&format!(" --target {triple}"));
         }
-        if doc_tests {
-            scope_label.push_str(" --doc");
+        if action == "test" {
+            if let Some(t) = test_target.map(str::trim).filter(|s| !s.is_empty()) {
+                label.push_str(&format!(" --test {t}"));
+            }
+            if let Some(b) = bin_target.map(str::trim).filter(|s| !s.is_empty()) {
+                label.push_str(&format!(" --bin {b}"));
+            }
+            if doc_tests {
+                label.push_str(" --doc");
+            }
         }
-    }
-    if let Some(f) = active_filter {
-        scope_label.push(' ');
-        scope_label.push_str(f);
-    }
-    if action == "test" && !extra_filters.is_empty() {
-        scope_label.push_str(" -- ");
-        scope_label.push_str(&extra_filters.join(" "));
-    }
+        if let Some(f) = active_filter {
+            label.push(' ');
+            label.push_str(f);
+        }
+        if action == "test" && !extra_filters.is_empty() {
+            label.push_str(" -- ");
+            label.push_str(&extra_filters.join(" "));
+        }
+        label
+    };
 
     let output = match run_soft_bounded_command(cmd, soft_timeout, timeout, pipe_grace).await {
         Ok(SoftBoundedOutcome::Finished(out)) => out,
@@ -538,7 +518,7 @@ pub async fn run_cargo_tracked(
             return handoff_cargo_to_background(
                 workspace_root,
                 action,
-                &scope_label,
+                (&scope_label, &target_dir_tag),
                 partial,
                 *bg,
                 timeout,
@@ -547,7 +527,12 @@ pub async fn run_cargo_tracked(
         }
         Err(e) => {
             let missing = e.kind() == std::io::ErrorKind::NotFound;
-            let mut res = AgentResult::error(format!("Failed to execute cargo {action}: {e}"));
+            let suffix = if matches!(action, "fmt" | "fmt_check") {
+                ""
+            } else {
+                target_dir_tag.as_str()
+            };
+            let mut res = AgentResult::error(format!("Failed to execute cargo {action}: {e}{suffix}"));
             if missing {
                 res.degraded = true;
                 res.data = Some(json!({
@@ -594,6 +579,7 @@ pub async fn run_cargo_tracked(
 
     if action == "test" {
         let mut res = build_cargo_test_result(&scope_label, &output, timeout);
+        res.summary.push_str(&target_dir_tag);
         if let (Some(f), Some(Value::Object(ref mut map))) = (active_filter, res.data.as_mut()) {
             map.insert("filter".to_string(), json!(f));
         }
@@ -728,12 +714,12 @@ pub async fn run_cargo_tracked(
 
     let summary = if output.timed_out {
         format!(
-            "cargo {action}{scope_label} TIMED OUT after {}s ({errors} error(s), {warnings} warning(s) captured).",
+            "cargo {action}{scope_label} TIMED OUT after {}s ({errors} error(s), {warnings} warning(s) captured).{target_dir_tag}",
             timeout.as_secs()
         )
     } else {
         format!(
-            "cargo {action}{scope_label} finished in {duration_seconds:.1}s (exit {exit_code}): {errors} error(s), {warnings} warning(s)."
+            "cargo {action}{scope_label} finished in {duration_seconds:.1}s (exit {exit_code}): {errors} error(s), {warnings} warning(s).{target_dir_tag}"
         )
     };
     // For verify(level="cargo"), collecting diagnostics succeeded even when code has compile errors
@@ -772,7 +758,7 @@ fn tail_utf8_on_line_boundary(text: &str, max_bytes: usize) -> &str {
 fn handoff_cargo_to_background(
     workspace_root: &Path,
     action: &str,
-    scope_label: &str,
+    (scope_label, target_dir_tag): (&str, &str),
     partial: BoundedOutput,
     bg: crate::bg_build::BackgroundProcess,
     hard_timeout: Duration,
@@ -824,7 +810,7 @@ fn handoff_cargo_to_background(
     };
 
     let summary = format!(
-        "{label} still running after {:.1}s ({partial_detail}); continuing in background (hard limit {hard_secs}s). Read {artifact_handle} or wait for next tool call for final result.",
+        "{label} still running after {:.1}s ({partial_detail}); continuing in background (hard limit {hard_secs}s). Read {artifact_handle} or wait for next tool call for final result.{target_dir_tag}",
         partial.duration_seconds,
     );
 
@@ -835,6 +821,7 @@ fn handoff_cargo_to_background(
     let init_label = label.clone();
     let final_action = action.to_string();
     let final_label = label.clone();
+    let final_tdir = target_dir_tag.to_string();
 
     let handle = spawn_bg_build_continuation_with_initial(
         workspace_root.to_path_buf(),
@@ -857,9 +844,12 @@ fn handoff_cargo_to_background(
                 build_cargo_raw_log(&final_out.stdout, &final_out.stderr)
             };
             let final_summary = if final_out.timed_out {
-                format!("{final_label} TIMED OUT after {hard_secs}s (hard limit reached).")
+                format!("{final_label} TIMED OUT after {hard_secs}s (hard limit reached).{final_tdir}")
             } else if final_action == "test" {
-                format_cargo_test_completion_summary(&final_label, final_out)
+                format!(
+                    "{}{final_tdir}",
+                    format_cargo_test_completion_summary(&final_label, final_out)
+                )
             } else {
                 let diags = parse_cargo_json_diagnostics(&final_out.stdout);
                 let errs = diags
@@ -872,7 +862,7 @@ fn handoff_cargo_to_background(
                     .count();
                 let warns = diags.len().saturating_sub(errs);
                 format!(
-                    "{final_label} finished in {:.1}s (exit {}): {errs} error(s), {warns} warning(s).",
+                    "{final_label} finished in {:.1}s (exit {}): {errs} error(s), {warns} warning(s).{final_tdir}",
                     final_out.duration_seconds, final_out.exit_code
                 )
             };
@@ -1213,250 +1203,7 @@ fn rustfmt_binary() -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "cargo_tests.rs"]
+mod tests;
 
-    fn base_opts<'a>(action: &'a str) -> CargoRunOptions<'a> {
-        CargoRunOptions {
-            action,
-            crate_info: None,
-            packages: &[],
-            features: &[],
-            all_features: false,
-            no_default_features: false,
-            target_dir: None,
-            no_run: false,
-            test_filter: None,
-            test_target: None,
-            bin_target: None,
-            doc_tests: false,
-            extra_filters: &[],
-            test_args: &[],
-            target_triple: None,
-            exclude: &[],
-            no_fail_fast: false,
-            env_vars: &[],
-            offset: 0,
-            limit: 50,
-            severity_filter: None,
-            code_filter: None,
-            is_verify: false,
-            all_targets: false,
-            deny_warnings: false,
-            strict_lints: false,
-            lib_only: false,
-            release: false,
-            tests_only: false,
-            workspace_all: false,
-            jobs: None,
-            timeout_secs: None,
-            soft_timeout_override: None,
-        }
-    }
 
-    #[test]
-    fn build_cargo_args_supports_features_packages_target_dir_no_run_and_fmt() {
-        let pkgs = vec!["rdaw-nki".to_string(), "rdaw-ksp".to_string()];
-        let feats = vec!["rdaw-ai/mcp".to_string(), "simd".to_string()];
-        let mut opts = base_opts("clippy");
-        opts.packages = &pkgs;
-        opts.features = &feats;
-        opts.target_dir = Some("target-main");
-        opts.all_targets = true;
-        opts.deny_warnings = true;
-        assert_eq!(
-            build_cargo_args(&opts),
-            vec![
-                "clippy",
-                "-p",
-                "rdaw-nki",
-                "-p",
-                "rdaw-ksp",
-                "--features",
-                "rdaw-ai/mcp,simd",
-                "--target-dir",
-                "target-main",
-                "--all-targets",
-                "--message-format=json",
-                "--",
-                "-D",
-                "warnings",
-            ]
-        );
-
-        let mut test_nr = base_opts("test");
-        test_nr.all_features = true;
-        test_nr.no_default_features = true;
-        test_nr.no_run = true;
-        assert_eq!(
-            build_cargo_args(&test_nr),
-            vec!["test", "--all-features", "--no-default-features", "--no-run"]
-        );
-
-        let fmt_chk = base_opts("fmt_check");
-        assert_eq!(
-            build_cargo_args(&fmt_chk),
-            vec!["fmt", "--all", "--", "--check"]
-        );
-    }
-
-    #[test]
-    fn build_cargo_args_supports_integration_test_target_multiple_filters_and_test_args() {
-        let cr = RustCrateInfo {
-            name: "dxf-plan".to_string(),
-            version: None,
-            edition: None,
-            root_dir: PathBuf::from("crates/dxf-plan"),
-            manifest_path: PathBuf::from("crates/dxf-plan/Cargo.toml"),
-            targets: vec![],
-        };
-        let filters = vec!["arch_guard_a".to_string(), "arch_guard_b".to_string()];
-        let test_args = vec!["--nocapture".to_string()];
-        let mut opts = base_opts("test");
-        opts.crate_info = Some(&cr);
-        opts.test_target = Some("it");
-        opts.extra_filters = &filters;
-        opts.test_args = &test_args;
-
-        assert_eq!(
-            build_cargo_args(&opts),
-            vec![
-                "test",
-                "-p",
-                "dxf-plan",
-                "--test",
-                "it",
-                "--",
-                "arch_guard_a",
-                "arch_guard_b",
-                "--nocapture",
-            ]
-        );
-    }
-
-    #[test]
-    fn build_cargo_args_splits_multi_token_filter_after_double_dash_and_keeps_single_filter_positional() {
-        let mut single = base_opts("test");
-        single.test_filter = Some("smoke_test");
-        assert_eq!(build_cargo_args(&single), vec!["test", "smoke_test"]);
-
-        let mut multi = base_opts("test");
-        multi.test_filter = Some("guard_one guard_two");
-        assert_eq!(
-            build_cargo_args(&multi),
-            vec!["test", "--", "guard_one", "guard_two"]
-        );
-
-        let mut doc_bin = base_opts("test");
-        doc_bin.bin_target = Some("my_cli");
-        doc_bin.doc_tests = true;
-        assert_eq!(
-            build_cargo_args(&doc_bin),
-            vec!["test", "--doc", "--bin", "my_cli"]
-        );
-
-        let excludes = vec!["dxf-viewer".to_string()];
-        let mut wasm_check = base_opts("check");
-        wasm_check.target_triple = Some("wasm32-unknown-unknown");
-        wasm_check.exclude = &excludes;
-        wasm_check.all_targets = true;
-        assert_eq!(
-            build_cargo_args(&wasm_check),
-            vec![
-                "check",
-                "--workspace",
-                "--exclude",
-                "dxf-viewer",
-                "--target",
-                "wasm32-unknown-unknown",
-                "--all-targets",
-                "--message-format=json",
-            ]
-        );
-
-        let mut nff = base_opts("test");
-        nff.no_fail_fast = true;
-        nff.exclude = &excludes;
-        assert_eq!(
-            build_cargo_args(&nff),
-            vec!["test", "--workspace", "--exclude", "dxf-viewer", "--no-fail-fast"]
-        );
-    }
-
-    #[test]
-    fn build_cargo_args_strict_lint_profile_enables_production_clippy_rules() {
-        let mut strict = base_opts("clippy");
-        strict.strict_lints = true;
-        strict.all_targets = false;
-        let args = build_cargo_args(&strict);
-        assert!(!args.contains(&"--all-targets".to_string()));
-        assert!(args.contains(&"clippy::unwrap_used".to_string()));
-        assert!(args.contains(&"clippy::expect_used".to_string()));
-        assert!(args.contains(&"clippy::panic".to_string()));
-        assert!(args.contains(&"clippy::await_holding_lock".to_string()));
-        assert!(args.contains(&"warnings".to_string()));
-    }
-
-    #[test]
-    fn looks_like_missing_clippy_detects_missing_subcommand() {
-        assert!(looks_like_missing_clippy("error: no such command: `clippy`"));
-        assert!(looks_like_missing_clippy(
-            "error: the component 'clippy' is not installed for the toolchain 'stable'"
-        ));
-        assert!(!looks_like_missing_clippy("error[E0308]: mismatched types"));
-    }
-
-    #[test]
-    fn build_cargo_args_supports_release_tests_workspace_and_jobs_and_ignores_release_on_fmt() {
-        let mut rel = base_opts("build");
-        rel.release = true;
-        rel.workspace_all = true;
-        rel.tests_only = true;
-        rel.jobs = Some(4);
-        assert_eq!(
-            build_cargo_args(&rel),
-            vec![
-                "build",
-                "--workspace",
-                "--release",
-                "-j",
-                "4",
-                "--tests",
-                "--message-format=json",
-            ]
-        );
-
-        let mut test_only = base_opts("test");
-        test_only.release = true;
-        test_only.tests_only = true;
-        test_only.workspace_all = true;
-        assert_eq!(
-            build_cargo_args(&test_only),
-            vec!["test", "--workspace", "--release", "--tests"]
-        );
-
-        let mut fmt = base_opts("fmt_check");
-        fmt.release = true;
-        fmt.jobs = Some(4);
-        assert_eq!(build_cargo_args(&fmt), vec!["fmt", "--all", "--", "--check"]);
-    }
-
-    #[test]
-    fn parse_cargo_json_diagnostics_deduplicates_all_targets_repeats() {
-        let lib_e0308 = r#"{"reason":"compiler-message","target":{"kind":["lib"],"name":"demo"},"profile":{"test":false},"message":{"message":"mismatched types","code":{"code":"E0308"},"level":"error","spans":[{"file_name":"src/lib.rs","line_start":5,"column_start":9,"is_primary":true}]}}"#;
-        let test_e0308 = r#"{"reason":"compiler-message","target":{"kind":["lib"],"name":"demo"},"profile":{"test":true},"message":{"message":"mismatched types","code":{"code":"E0308"},"level":"error","spans":[{"file_name":"src/lib.rs","line_start":5,"column_start":9,"is_primary":true}]}}"#;
-        let bin_e0599 = r#"{"reason":"compiler-message","target":{"kind":["bin"],"name":"demo"},"profile":{"test":false},"message":{"message":"no method named `is_error` found for struct `AgentResult`","code":{"code":"E0599"},"level":"error","spans":[{"file_name":"src/foo.rs","line_start":10,"column_start":5,"is_primary":true}]}}"#;
-        let test_e0599 = r#"{"reason":"compiler-message","target":{"kind":["bin"],"name":"demo"},"profile":{"test":true},"message":{"message":"no method named `is_error` found for struct `rust_backend::AgentResult`","code":{"code":"E0599"},"level":"error","spans":[{"file_name":"src/foo.rs","line_start":10,"column_start":5,"is_primary":true}]}}"#;
-        let second_line = r#"{"reason":"compiler-message","target":{"kind":["lib"],"name":"demo"},"profile":{"test":false},"message":{"message":"mismatched types","code":{"code":"E0308"},"level":"error","spans":[{"file_name":"src/lib.rs","line_start":12,"column_start":5,"is_primary":true}]}}"#;
-
-        let stdout = [lib_e0308, test_e0308, bin_e0599, test_e0599, second_line].join("\n");
-        let diags = parse_cargo_json_diagnostics(&stdout);
-        assert_eq!(diags.len(), 3, "expected 3 deduplicated diagnostics, got: {diags:?}");
-        assert_eq!(diags[0]["code"], "E0308");
-        assert_eq!(diags[0]["line"], 5);
-        assert_eq!(diags[1]["code"], "E0599");
-        assert_eq!(diags[1]["line"], 10);
-        assert_eq!(diags[2]["code"], "E0308");
-        assert_eq!(diags[2]["line"], 12);
-    }
-}

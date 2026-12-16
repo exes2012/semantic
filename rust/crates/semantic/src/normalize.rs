@@ -670,5 +670,13 @@ mod tests {
         assert_eq!(search_p["budget"], 8000);
         assert_eq!(search_p["queries"][0], "plain_ident");
         assert_eq!(search_p["queries"][1], json!({"query": "foo", "kind": "symbol"}));
+
+        let mut build_p = json!({
+            "action": "test",
+            "arguments": { "fmt": "true", "noRun": "false" }
+        });
+        normalize_and_validate_tool_arguments("build", &mut build_p).unwrap();
+        assert_eq!(build_p["arguments"]["fmt"], true);
+        assert_eq!(build_p["arguments"]["noRun"], false);
     }
 }

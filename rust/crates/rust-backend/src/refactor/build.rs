@@ -6,6 +6,8 @@ use crate::bg_build::{
     scope_request_started_unix_ms,
 };
 use crate::cargo::{run_cargo_tracked, CargoRunOptions, RustCrateInfo};
+use crate::cargo_fmt_pre::{attach_fmt_note, run_cargo_fmt_pre_step};
+use crate::target_dir::{resolve_effective_target_dir, strip_target_dir_tag};
 use crate::{parse_str_list, AgentResult};
 
 use super::{DEFAULT_VERIFY_LIMIT, MAX_VERIFY_LIMIT};
@@ -29,6 +31,7 @@ struct ParsedBuildParams {
     target_triple: Option<String>,
     exclude: Vec<String>,
     no_fail_fast: bool,
+    fmt: bool,
     env_vars: Vec<(String, String)>,
     explicit_filter: Option<String>,
     limit: usize,
@@ -125,7 +128,7 @@ impl ParsedBuildParams {
                 .map(ToString::to_string),
             doc_tests: parse_build_bool(params, "doc", false),
             extra_filters: parse_str_list(params, &["filters"]),
-            test_args: parse_str_list(params, &["testArgs", "extraArgs"]),
+            test_args: parse_test_args(params),
             target_triple: get_arg_str(params, "targetTriple")
                 .or_else(|| get_arg_str(params, "triple"))
                 .map(str::trim)
@@ -133,6 +136,7 @@ impl ParsedBuildParams {
                 .map(ToString::to_string),
             exclude: parse_str_list(params, &["exclude", "excludes"]),
             no_fail_fast: parse_build_bool(params, "noFailFast", false),
+            fmt: parse_build_bool(params, "fmt", false),
             env_vars: parse_build_env_map(params),
             explicit_filter: get_arg_str(params, "filter")
                 .or_else(|| get_arg_str(params, "testName"))
@@ -234,6 +238,23 @@ impl RustWorkspaceBackend {
             Ok(p) => p,
             Err(msg) => return AgentResult::error(msg),
         };
+        if parsed
+            .target
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("changed"))
+            && !matches!(parsed.action.as_str(), "fmt" | "fmt_check")
+        {
+            let base_opts = parsed.single_cargo_options(None, parsed.resolved_test_filter());
+            return crate::affected::handle_rust_build_changed(
+                &self.inner.workspace_root,
+                &self.inner.bg_builds,
+                base_opts,
+                parsed.is_combo,
+                parsed.is_check_combo,
+                parsed.fmt,
+            )
+            .await;
+        }
         let owning_crate = match parsed.target.as_deref() {
             Some(t) => self.find_owning_crate(t).await,
             None => None,
@@ -245,6 +266,30 @@ impl RustWorkspaceBackend {
                 None
             }
         });
+
+        let fmt_outcome = if parsed.fmt && !matches!(parsed.action.as_str(), "fmt" | "fmt_check") {
+            let target_dir_tag = resolve_effective_target_dir(
+                &self.inner.workspace_root,
+                parsed.target_dir.as_deref(),
+                &parsed.env_vars,
+            )
+            .summary_tag();
+            match run_cargo_fmt_pre_step(
+                &self.inner.workspace_root,
+                owning_crate.as_ref(),
+                &parsed.packages,
+                &parsed.env_vars,
+                parsed.timeout_secs,
+                &target_dir_tag,
+            )
+            .await
+            {
+                Ok(out) => Some(out),
+                Err(err_res) => return err_res,
+            }
+        } else {
+            None
+        };
 
         if parsed.is_combo {
             let lint_action = if parsed.is_check_combo { "check" } else { "clippy" };
@@ -295,7 +340,11 @@ impl RustWorkspaceBackend {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if lint_still_running {
-                return lint_res;
+                let mut res = lint_res;
+                if let Some(ref fmt) = fmt_outcome {
+                    attach_fmt_note(&mut res, fmt);
+                }
+                return res;
             }
             let lint_exit = lint_res
                 .data
@@ -304,7 +353,11 @@ impl RustWorkspaceBackend {
                 .and_then(Value::as_i64)
                 .unwrap_or(if lint_res.status == "ok" { 0 } else { 1 });
             if lint_exit != 0 || lint_res.status != "ok" {
-                return lint_res;
+                let mut res = lint_res;
+                if let Some(ref fmt) = fmt_outcome {
+                    attach_fmt_note(&mut res, fmt);
+                }
+                return res;
             }
 
             let test_res = run_cargo_tracked(
@@ -355,23 +408,32 @@ impl RustWorkspaceBackend {
                     map.insert("lintProfile".to_string(), json!("strict"));
                 }
             }
-            return AgentResult {
+            let lint_summary_head = strip_target_dir_tag(&lint_res.summary);
+            let mut res = AgentResult {
                 status: test_res.status,
-                summary: format!("{} | {}", lint_res.summary, test_res.summary),
+                summary: format!("{lint_summary_head} | {}", test_res.summary),
                 data: Some(merged_data),
                 version: test_res.version,
                 artifact: test_res.artifact.or(lint_res.artifact),
                 next: test_res.next,
                 degraded: lint_res.degraded || test_res.degraded,
             };
+            if let Some(ref fmt) = fmt_outcome {
+                attach_fmt_note(&mut res, fmt);
+            }
+            return res;
         }
 
-        run_cargo_tracked(
+        let mut res = run_cargo_tracked(
             &self.inner.workspace_root,
             parsed.single_cargo_options(owning_crate.as_ref(), test_filter),
             Some(&self.inner.bg_builds),
         )
-        .await
+        .await;
+        if let Some(ref fmt) = fmt_outcome {
+            attach_fmt_note(&mut res, fmt);
+        }
+        res
     }
 
     #[cfg(test)]
@@ -392,6 +454,19 @@ impl RustWorkspaceBackend {
             &parsed.single_cargo_options(owning_crate.as_ref(), test_filter),
         ))
     }
+}
+
+fn parse_test_args(params: &Value) -> Vec<String> {
+    let raw = parse_str_list(params, &["testArgs", "extraArgs"]);
+    let mut expanded = Vec::with_capacity(raw.len());
+    for item in raw {
+        if item == "--" || item.starts_with("-- ") || item.starts_with("--\t") {
+            expanded.extend(item.split_whitespace().map(ToString::to_string));
+        } else {
+            expanded.push(item);
+        }
+    }
+    expanded.into_iter().skip_while(|t| t == "--").collect()
 }
 
 pub(super) fn parse_build_bool(params: &Value, key: &str, default: bool) -> bool {
@@ -445,57 +520,5 @@ pub(super) fn parse_build_env_map(params: &Value) -> Vec<(String, String)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn build_configuration_release_on_temp_crate_emits_release_flag() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"rel_arg_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        )
-        .unwrap();
-        std::fs::write(root.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
-
-        let backend = RustWorkspaceBackend::new(root.join("Cargo.toml"));
-
-        let top_release = backend
-            .preview_build_cargo_args(&json!({
-                "action": "build",
-                "configuration": "release"
-            }))
-            .await
-            .expect("top-level configuration=release");
-        assert!(
-            top_release.starts_with(&["build".to_string()]) && top_release.contains(&"--release".to_string()),
-            "expected cargo build --release args, got: {top_release:?}"
-        );
-
-        let nested_release = backend
-            .preview_build_cargo_args(&json!({
-                "action": "build",
-                "arguments": { "configuration": "Release" }
-            }))
-            .await
-            .expect("arguments.configuration=Release");
-        assert!(
-            nested_release.contains(&"--release".to_string()),
-            "expected --release for arguments.configuration='Release', got: {nested_release:?}"
-        );
-
-        let debug_build = backend
-            .preview_build_cargo_args(&json!({
-                "action": "build",
-                "configuration": "debug"
-            }))
-            .await
-            .expect("configuration=debug");
-        assert!(
-            !debug_build.contains(&"--release".to_string()),
-            "debug configuration must NOT emit --release, got: {debug_build:?}"
-        );
-    }
-}
+#[path = "build_tests.rs"]
+mod tests;

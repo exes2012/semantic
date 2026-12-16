@@ -122,6 +122,7 @@ internal static class DotnetRunner
     public static List<string> ExtractImportantLines(string output) =>
         output.Split('\n').Select(line => line.Trim()).Where(line =>
             line.Contains(": error ", StringComparison.OrdinalIgnoreCase) ||
+            line.StartsWith("error ", StringComparison.OrdinalIgnoreCase) ||
             line.Contains(": warning ", StringComparison.OrdinalIgnoreCase) ||
             line.Contains("Warning(s)", StringComparison.OrdinalIgnoreCase) ||
             line.Contains("Error(s)", StringComparison.OrdinalIgnoreCase) ||

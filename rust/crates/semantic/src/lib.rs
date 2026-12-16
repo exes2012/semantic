@@ -13,6 +13,7 @@ pub mod hub;
 pub mod intent_context;
 pub mod investigate;
 pub mod mcp;
+mod mcp_schemas;
 pub mod normalize;
 pub mod routing;
 pub mod rust_bridge;

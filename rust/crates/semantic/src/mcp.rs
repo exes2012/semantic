@@ -9,6 +9,7 @@ use tokio::task::JoinSet;
 use crate::file_cache::invalidate_workspace_file_cache;
 use crate::format::render_compact;
 use crate::hub::Hub;
+use crate::mcp_schemas::{build_arguments_schema, refactor_arguments_schema};
 use crate::session_cache::SessionWorkingSet;
 use crate::telemetry::record_call_anomaly;
 use crate::types::AgentResultExt;
@@ -579,79 +580,21 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "build",
-            "description": "Run compact cargo (check, build, clippy, test, build_test, clippy_test, check_test, fmt, fmt_check), dotnet (restore, build, rebuild, test, build_test), or TypeScript/Angular (check/typecheck/ngc, build, lint, test, check_test) commands with bounded output, non-killing 165s background handoff (updates artifact://build/<id> and piggybacks onto the next tool call), hung-pipe cutoff, honest degraded-check reporting, and durable indexed build logs drillable via `read`/`search`.",
+            "description": "Run compact cargo (check, build, clippy, test, build_test, clippy_test, check_test, fmt, fmt_check), dotnet (restore, build, rebuild, test, build_test), or TypeScript/Angular (check/typecheck/ngc, build, lint, test, check_test) commands with bounded output, non-killing 165s background handoff (updates artifact://build/<id> and piggybacks onto the next tool call), hung-pipe cutoff, honest degraded-check reporting, and durable indexed build logs drillable via `read`/`search`. Pass `arguments.targetDir` to share one warm Cargo target directory across git worktrees. Pass `arguments.env` (`{KEY: VAL}`) to supply per-run process environment variables without shelling out. Pass `arguments.testArgs: [\"--nocapture\"]` to capture test output while full output stays bounded in `artifact://build/<id>`. Pass `arguments.fmt: true` to run formatting before checking, building, or testing.",
             "_meta": always_load,
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "description": "check | typecheck | build | rebuild | restore | lint | test | clippy | build_test | clippy_test | check_test | fmt | fmt_check" },
-                    "target": { "type": "string", "description": "Optional project, crate, unit alias, or test filter target." },
+                    "target": { "type": "string", "description": "Optional project, crate, unit alias, 'changed' (runs only affected tests from git changed files across Rust/C#/TS), or test filter target." },
                     "configuration": { "type": "string", "description": "Build configuration (Debug/Release; passes --release for Rust)." },
                     "workspace": ws_prop,
                     "format": fmt_prop,
-                    "arguments": { "type": "object", "description": "Optional build arguments: {filter?, filters?: [..], packages?: [..] (multiple -p crates), features?: [..], allFeatures?, noDefaultFeatures?, release?: bool (--release), tests?: bool (--tests), workspaceMembers?: bool (--workspace), jobs?: int (-j N), targetDir? (--target-dir), noRun? (--no-run for test), testTarget? (--test <name>), bin? (--bin <name>), doc?, testArgs?: [..] (args after --), targetTriple? (--target <triple>), exclude?: [..] (--exclude), noFailFast?, env?: {K: V}, noRestore?, noBuild?, allTargets?, denyWarnings?, lintProfile?: 'standard'|'strict', strict?: bool, lib?, timeoutSec?: int (5-1800, default 300; runs >165s return partial output + artifact and finish in background)}." }
+                    "arguments": build_arguments_schema()
                 }
             }
         }
     ])
-}
-
-fn refactor_arguments_schema() -> Value {
-    let mut props = serde_json::Map::new();
-    for key in [
-        "code", "oldText", "newText", "position", "namespace", "newName", "to", "from",
-        "rewriteUseFrom", "rewriteUseTo", "declaration", "visibility",
-    ] {
-        props.insert(key.to_string(), json!({ "type": "string" }));
-    }
-    for key in [
-        "create", "overwrite", "registerMod", "pubMod", "autoImport", "format", "force",
-        "copyImports", "reExport", "updateReferences",
-    ] {
-        props.insert(key.to_string(), json!({ "type": "boolean" }));
-    }
-    for key in ["lineHint", "verifyTimeoutSec"] {
-        props.insert(key.to_string(), json!({ "type": "integer" }));
-    }
-    for key in ["items", "ranges"] {
-        props.insert(
-            key.to_string(),
-            json!({ "type": "array", "items": { "type": "string" } }),
-        );
-    }
-    props.insert(
-        "occurrence".to_string(),
-        json!({ "type": "string", "description": "1-based match index as a string (\"2\") or \"all\"; numbers are accepted too" }),
-    );
-    props.insert(
-        "verify".to_string(),
-        json!({ "type": "string", "description": "\"lsp\" (fast default in Rust) | \"cargo\" | \"true\" | \"false\"; booleans are accepted too" }),
-    );
-    props.insert(
-        "edits".to_string(),
-        json!({
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "target": { "type": "string" },
-                    "position": { "type": "string" },
-                    "code": { "type": "string" },
-                    "oldText": { "type": "string" },
-                    "newText": { "type": "string" },
-                    "occurrence": { "type": "string", "description": "1-based match index as a string (\"2\") or \"all\"; numbers are accepted too" },
-                    "lineHint": { "type": "integer" },
-                    "create": { "type": "boolean" },
-                    "overwrite": { "type": "boolean" }
-                }
-            }
-        }),
-    );
-    json!({
-        "type": "object",
-        "description": "Operation arguments: for edit: {code, position?: 'add_member'|'replace'|'insert_before'|'insert_after'|'create', oldText?, newText?, occurrence?, lineHint?, create?: false, overwrite?: false, namespace?, registerMod?: true, pubMod?: true, edits?: [{target?, position?, code?, oldText?, newText?, occurrence?, lineHint?, create?}], autoImport?: true, format?: false, verify?: true|'lsp'|'cargo'|false, verifyTimeoutSec?: 22}; for move_items/extract_module: {to, items?: [..], ranges?: [..], visibility?: 'pub(super)'|'pub(crate)'|'pub'|'private', copyImports?: true, reExport?: false, updateReferences?: true}; for rename: {newName}; for move_file: {to, rewriteUseFrom?, rewriteUseTo?}; for delete_file: {force?: false}; for rewrite_use_path: {from, to, scope?}; for change_signature: {declaration}.",
-        "properties": Value::Object(props)
-    })
 }
 
 #[cfg(test)]
@@ -755,5 +698,15 @@ mod tests {
             ref_args["edits"]["items"]["properties"]["occurrence"]["type"],
             "string"
         );
+
+        let build = tools.iter().find(|t| t["name"] == "build").unwrap();
+        let build_args = &build["inputSchema"]["properties"]["arguments"]["properties"];
+        assert_eq!(build_args["fmt"]["type"], "boolean");
+        let desc = build["description"].as_str().expect("build description");
+        assert!(desc.contains("targetDir"));
+        assert!(desc.contains("env"));
+        assert!(desc.contains("testArgs"));
+        assert!(desc.contains("artifact://build/<id>"));
+        assert!(desc.contains("fmt: true"));
     }
 }
