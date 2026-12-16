@@ -175,6 +175,7 @@ impl<'a> TsExtractor<'a> {
         decl_type: Option<String>,
         value: Option<String>,
         attrs: Vec<String>,
+        is_pub: bool,
     ) -> usize {
         let qualified = match container {
             Some(c) => format!("{c}::{name}"),
@@ -193,6 +194,7 @@ impl<'a> TsExtractor<'a> {
             attrs,
             exits: ExitCounts::default(),
             test: self.file_test,
+            is_pub,
         });
         idx
     }
@@ -261,10 +263,11 @@ impl<'a> TsExtractor<'a> {
                     None,
                     None,
                     decs,
+                    is_exported,
                 );
                 self.collect_class_heritage(child, &name);
                 if let Some(body) = child.child_by_field_name("body") {
-                    self.collect_class_members(body, &name);
+                    self.collect_class_members(body, &name, is_exported);
                 }
             }
             "interface_declaration" => {
@@ -280,12 +283,13 @@ impl<'a> TsExtractor<'a> {
                     None,
                     None,
                     decs,
+                    is_exported,
                 );
                 if let Some(ext) = find_child_kind(child, "extends_type_clause") {
                     self.record_heritage_types(ext, &name);
                 }
                 if let Some(body) = child.child_by_field_name("body") {
-                    self.collect_object_type_members(body, &name);
+                    self.collect_object_type_members(body, &name, is_exported);
                 }
             }
             "type_alias_declaration" => {
@@ -305,9 +309,10 @@ impl<'a> TsExtractor<'a> {
                     decl_type,
                     None,
                     decs,
+                    is_exported,
                 );
                 if let Some(v) = val_node.filter(|n| n.kind() == "object_type") {
-                    self.collect_object_type_members(v, &name);
+                    self.collect_object_type_members(v, &name, is_exported);
                 }
             }
             "enum_declaration" => {
@@ -323,9 +328,10 @@ impl<'a> TsExtractor<'a> {
                     None,
                     None,
                     decs,
+                    is_exported,
                 );
                 if let Some(body) = child.child_by_field_name("body") {
-                    self.collect_enum_members(body, &name);
+                    self.collect_enum_members(body, &name, is_exported);
                 }
             }
             "function_declaration" | "generator_function_declaration" => {
@@ -342,6 +348,7 @@ impl<'a> TsExtractor<'a> {
                     decl_type,
                     None,
                     decs,
+                    is_exported,
                 );
                 self.extract_callable_body(child, child, def_idx, container);
             }
@@ -395,6 +402,7 @@ impl<'a> TsExtractor<'a> {
                     decl_type,
                     None,
                     Vec::new(),
+                    is_exported,
                 );
                 self.extract_callable_body(fn_node, fn_node, def_idx, container);
                 continue;
@@ -419,12 +427,13 @@ impl<'a> TsExtractor<'a> {
                     decl_type,
                     value,
                     Vec::new(),
+                    is_exported,
                 );
             }
         }
     }
 
-    fn collect_class_members(&mut self, body: Node<'_>, class_name: &str) {
+    fn collect_class_members(&mut self, body: Node<'_>, class_name: &str, class_exported: bool) {
         let mut cursor = body.walk();
         let mut pending_decorators: Vec<String> = Vec::new();
 
@@ -461,6 +470,8 @@ impl<'a> TsExtractor<'a> {
                         let decl_type = self
                             .extract_type_annotation(fn_node, "return_type")
                             .or_else(|| self.extract_type_annotation(child, "type"));
+                        let member_pub =
+                            class_exported && !has_ts_private_or_protected(child, self.bytes);
                         let def_idx = self.push_def(
                             DefKind::Method,
                             name,
@@ -470,6 +481,7 @@ impl<'a> TsExtractor<'a> {
                             decl_type,
                             None,
                             attrs,
+                            member_pub,
                         );
                         self.extract_callable_body(fn_node, fn_node, def_idx, Some(class_name));
                         continue;
@@ -484,6 +496,8 @@ impl<'a> TsExtractor<'a> {
                         self.class_field_types
                             .insert((class_name.to_string(), name.clone()), base);
                     }
+                    let member_pub =
+                        class_exported && !has_ts_private_or_protected(child, self.bytes);
                     self.push_def(
                         DefKind::Field,
                         name,
@@ -493,6 +507,7 @@ impl<'a> TsExtractor<'a> {
                         decl_type,
                         None,
                         attrs,
+                        member_pub,
                     );
                 }
                 "method_definition" | "abstract_method_signature" | "method_signature" => {
@@ -501,6 +516,8 @@ impl<'a> TsExtractor<'a> {
                         continue;
                     };
                     let decl_type = self.extract_type_annotation(child, "return_type");
+                    let member_pub =
+                        class_exported && !has_ts_private_or_protected(child, self.bytes);
                     let def_idx = self.push_def(
                         DefKind::Method,
                         name.clone(),
@@ -510,10 +527,11 @@ impl<'a> TsExtractor<'a> {
                         decl_type,
                         None,
                         attrs,
+                        member_pub,
                     );
                     if name == "constructor" {
                         if let Some(plist) = child.child_by_field_name("parameters") {
-                            self.collect_ctor_param_fields(plist, class_name);
+                            self.collect_ctor_param_fields(plist, class_name, class_exported);
                         }
                     }
                     self.extract_callable_body(child, child, def_idx, Some(class_name));
@@ -523,7 +541,12 @@ impl<'a> TsExtractor<'a> {
         }
     }
 
-    fn collect_ctor_param_fields(&mut self, plist: Node<'_>, class_name: &str) {
+    fn collect_ctor_param_fields(
+        &mut self,
+        plist: Node<'_>,
+        class_name: &str,
+        class_exported: bool,
+    ) {
         let mut c = plist.walk();
         for ch in plist.children(&mut c) {
             if !matches!(ch.kind(), "required_parameter" | "optional_parameter") {
@@ -556,6 +579,7 @@ impl<'a> TsExtractor<'a> {
                 self.class_field_types
                     .insert((class_name.to_string(), name.clone()), base);
             }
+            let member_pub = class_exported && !has_ts_private_or_protected(ch, self.bytes);
             self.push_def(
                 DefKind::Field,
                 name,
@@ -565,11 +589,12 @@ impl<'a> TsExtractor<'a> {
                 decl_type,
                 None,
                 attrs,
+                member_pub,
             );
         }
     }
 
-    fn collect_object_type_members(&mut self, body: Node<'_>, owner: &str) {
+    fn collect_object_type_members(&mut self, body: Node<'_>, owner: &str, owner_exported: bool) {
         let mut c = body.walk();
         for child in body.children(&mut c) {
             match child.kind() {
@@ -587,6 +612,7 @@ impl<'a> TsExtractor<'a> {
                         decl_type,
                         None,
                         Vec::new(),
+                        owner_exported,
                     );
                 }
                 "method_signature" => {
@@ -603,6 +629,7 @@ impl<'a> TsExtractor<'a> {
                         decl_type,
                         None,
                         Vec::new(),
+                        owner_exported,
                     );
                 }
                 _ => {}
@@ -610,7 +637,7 @@ impl<'a> TsExtractor<'a> {
         }
     }
 
-    fn collect_enum_members(&mut self, body: Node<'_>, enum_name: &str) {
+    fn collect_enum_members(&mut self, body: Node<'_>, enum_name: &str, enum_exported: bool) {
         let mut c = body.walk();
         for child in body.children(&mut c) {
             match child.kind() {
@@ -626,6 +653,7 @@ impl<'a> TsExtractor<'a> {
                             None,
                             None,
                             Vec::new(),
+                            enum_exported,
                         );
                     }
                 }
@@ -643,6 +671,7 @@ impl<'a> TsExtractor<'a> {
                         None,
                         value,
                         Vec::new(),
+                        enum_exported,
                     );
                 }
                 _ => {}
@@ -744,6 +773,18 @@ impl<'a> TsExtractor<'a> {
             }
         }
     }
+}
+
+fn has_ts_private_or_protected(node: Node<'_>, bytes: &[u8]) -> bool {
+    let mut c = node.walk();
+    let found = node.children(&mut c).any(|ch| {
+        ch.kind() == "accessibility_modifier"
+            && matches!(
+                compact_ws(ch.utf8_text(bytes).unwrap_or("")).as_str(),
+                "private" | "protected"
+            )
+    });
+    found
 }
 
 fn has_ts_token(node: Node<'_>, tok: &str) -> bool {

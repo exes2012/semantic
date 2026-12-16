@@ -31,6 +31,20 @@ struct CacheEntry {
     last_used: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FileGuidanceKey {
+    session_id: String,
+    workspace_key: String,
+    rel_file: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FileGuidanceEntry {
+    raw_reads: u32,
+    seen: bool,
+    last_used: u64,
+}
+
 /// Extracted per-call dedup controls removed before forwarding params to backends.
 #[derive(Debug, Clone)]
 pub struct DedupRequest {
@@ -49,6 +63,7 @@ pub struct DedupRequest {
 #[derive(Clone)]
 pub struct SessionWorkingSet {
     entries: Arc<RwLock<HashMap<CacheKey, CacheEntry>>>,
+    guidance_files: Arc<RwLock<HashMap<FileGuidanceKey, FileGuidanceEntry>>>,
     workspace_epochs: Arc<RwLock<HashMap<String, u64>>>,
     seq: Arc<AtomicU64>,
 }
@@ -63,6 +78,7 @@ impl SessionWorkingSet {
     pub fn new() -> Self {
         Self {
             entries: Arc::new(RwLock::new(HashMap::new())),
+            guidance_files: Arc::new(RwLock::new(HashMap::new())),
             workspace_epochs: Arc::new(RwLock::new(HashMap::new())),
             seq: Arc::new(AtomicU64::new(1)),
         }
@@ -333,6 +349,102 @@ impl SessionWorkingSet {
         }
     }
 
+    /// Extracts the effective session identifier from tool arguments (`session` or `"default"`).
+    pub fn extract_session_id(arguments: &Value) -> String {
+        arguments
+            .get("session")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_string()
+    }
+
+    /// Reads `(already_seen, raw_read_count)` for `(session_id, workspace_key, rel_file)` without mutating state.
+    pub fn peek_file_guidance(
+        &self,
+        session_id: &str,
+        workspace_key: &str,
+        rel_file: &str,
+    ) -> (bool, u32) {
+        let key = FileGuidanceKey {
+            session_id: session_id.to_string(),
+            workspace_key: workspace_key.to_string(),
+            rel_file: normalize_rel_file_key(rel_file),
+        };
+        let guard = self.guidance_files.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&key)
+            .map(|e| (e.seen, e.raw_reads))
+            .unwrap_or((false, 0))
+    }
+
+    /// Records a file read in the bounded LRU (512 files) and returns `(was_passport_new, raw_read_count)`.
+    pub fn record_file_guidance(
+        &self,
+        session_id: &str,
+        workspace_key: &str,
+        rel_file: &str,
+        is_raw_read: bool,
+        mark_passport_shown: bool,
+    ) -> (bool, u32) {
+        let key = FileGuidanceKey {
+            session_id: session_id.to_string(),
+            workspace_key: workspace_key.to_string(),
+            rel_file: normalize_rel_file_key(rel_file),
+        };
+        let tick = self.seq.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.guidance_files.write().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(key).or_insert(FileGuidanceEntry {
+            raw_reads: 0,
+            seen: false,
+            last_used: tick,
+        });
+        let was_first = !entry.seen;
+        if mark_passport_shown {
+            entry.seen = true;
+        }
+        if is_raw_read {
+            entry.raw_reads = entry.raw_reads.saturating_add(1);
+        }
+        entry.last_used = tick;
+        let raw_reads = entry.raw_reads;
+        if guard.len() > MAX_CACHE_ENTRIES {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        (was_first, raw_reads)
+    }
+
+    /// Marks the file's PASSPORT as having been emitted in this session.
+    pub fn mark_passport_shown(&self, session_id: &str, workspace_key: &str, rel_file: &str) {
+        let key = FileGuidanceKey {
+            session_id: session_id.to_string(),
+            workspace_key: workspace_key.to_string(),
+            rel_file: normalize_rel_file_key(rel_file),
+        };
+        let tick = self.seq.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.guidance_files.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&key) {
+            entry.seen = true;
+            entry.last_used = tick;
+        } else {
+            guard.insert(
+                key,
+                FileGuidanceEntry {
+                    raw_reads: 0,
+                    seen: true,
+                    last_used: tick,
+                },
+            );
+        }
+    }
+
     /// Bumps the invalidation epoch for a workspace after a mutating tool (`refactor`, `cleanup`).
     pub fn invalidate_workspace(&self, workspace_root: &Path) {
         let key = canonical_windows_key(workspace_root);
@@ -351,6 +463,18 @@ impl SessionWorkingSet {
             .get(workspace_key)
             .copied()
             .unwrap_or(0)
+    }
+}
+
+fn normalize_rel_file_key(rel_file: &str) -> String {
+    let slash = rel_file.trim().replace('\\', "/");
+    #[cfg(windows)]
+    {
+        slash.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        slash
     }
 }
 

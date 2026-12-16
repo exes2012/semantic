@@ -15,8 +15,8 @@ use crate::routing::{
 };
 use crate::session_cache::{DedupRequest, SessionWorkingSet};
 use crate::syntax::{
-    missing_file_error, read_file_content_opts, read_file_range_opts, syntax_outline_opts,
-    syntax_skeleton,
+    missing_file_error, read_file_content_with_reserve, read_file_range_with_reserve,
+    syntax_outline_opts, syntax_skeleton,
 };
 use crate::types::{is_path_within, AgentResult, AgentResultExt, WorkspaceUnit};
 
@@ -112,13 +112,14 @@ impl WorkspaceContext {
             if !path.is_file() {
                 return Some(missing_file_error(&path, &self.anchor.root, raw_target));
             }
-            return Some(finish(read_file_range_opts(
+            return Some(finish(read_file_range_with_reserve(
                 &path,
                 &self.anchor.root,
                 start,
                 end,
                 budget,
                 exclude_tests,
+                0,
             )));
         }
 
@@ -130,13 +131,14 @@ impl WorkspaceContext {
             if !path.is_file() {
                 return Some(missing_file_error(&path, &self.anchor.root, raw_target));
             }
-            return Some(finish(read_file_content_opts(
+            return Some(finish(read_file_content_with_reserve(
                 &path,
                 &self.anchor.root,
                 offset,
                 limit,
                 budget,
                 exclude_tests,
+                0,
             )));
         }
 
@@ -213,7 +215,7 @@ impl WorkspaceContext {
                     .await;
             }
         }
-        self.handle_read_single(params).await
+        self.handle_read_single_guided(params, session_cache).await
     }
 
     async fn handle_read_batch(
@@ -249,7 +251,7 @@ impl WorkspaceContext {
         // Execute batch targets concurrently (bounded to 8 in-flight workers) while preserving order
         // and applying per-item disk-mtime-validated session deduplication when available.
         let sem = Arc::new(Semaphore::new(8));
-        let mut set: JoinSet<(usize, String, AgentResult, Option<DedupRequest>)> = JoinSet::new();
+        let mut set: JoinSet<(usize, String, Value, AgentResult, Option<DedupRequest>)> = JoinSet::new();
         for (idx, item) in deduped_targets.into_iter().enumerate() {
             let ctx = Arc::clone(ctx_arc);
             let permit_sem = Arc::clone(&sem);
@@ -275,59 +277,57 @@ impl WorkspaceContext {
             let dedup_req = cache_opt.as_ref().and_then(|_| {
                 SessionWorkingSet::build_batch_item_request(&item.target, &single, &self.anchor.root)
             });
+            let item_meta_params = single.clone();
             if let Value::Object(ref mut map) = single {
                 map.remove("session");
                 map.remove("dedup");
                 map.remove("force");
+                map.remove(super::GUIDANCE_SESSION_KEY);
+                map.remove(super::GUIDANCE_SKIP_KEY);
             }
             set.spawn(async move {
                 if let (Some(ref cache), Some(ref req)) = (&cache_opt, &dedup_req) {
                     if let Some(hit) = cache.try_hit(req) {
-                        return (idx, display_target, hit, None);
+                        return (idx, display_target, item_meta_params, hit, None);
                     }
                 }
                 let _permit = permit_sem.acquire_owned().await.ok();
                 let res = ctx.handle_read_single(single).await;
-                (idx, display_target, res, dedup_req)
+                (idx, display_target, item_meta_params, res, dedup_req)
             });
         }
 
-        let mut ordered: Vec<(usize, String, AgentResult, Option<DedupRequest>)> = Vec::new();
+        let mut ordered: Vec<(usize, String, Value, AgentResult, Option<DedupRequest>)> = Vec::new();
         while let Some(joined) = set.join_next().await {
             if let Ok(entry) = joined {
                 ordered.push(entry);
             }
         }
-        ordered.sort_by_key(|(idx, _, _, _)| *idx);
+        ordered.sort_by_key(|(idx, _, _, _, _)| *idx);
 
         let mut results: Vec<(String, AgentResult)> = Vec::with_capacity(ordered.len());
-        let mut ok_count = 0usize;
-        let mut error_count = 0usize;
-        let mut any_degraded = false;
-        let mut used_chars = 0usize;
-        let mut truncated = false;
+        let mut emitted_paging: HashSet<String> = HashSet::new();
+        let (mut ok_count, mut error_count, mut any_degraded, mut used_chars, mut truncated) =
+            (0usize, 0usize, false, 0usize, false);
 
-        for (_, target, res, dedup_req) in ordered {
+        for (_, target, item_params, mut res, dedup_req) in ordered {
             let is_err = res.is_error();
-            if is_err {
-                error_count += 1;
-            } else {
-                ok_count += 1;
-            }
+            if is_err { error_count += 1; } else { ok_count += 1; }
             any_degraded |= res.degraded;
             let approx_len = crate::format::render_compact("read", &res).len();
             if !is_err && !results.is_empty() && used_chars + approx_len > total_budget {
                 truncated = true;
-                results.push((
-                    target,
-                    AgentResult::ok(
-                        "Skipped payload due to shared batch budget; read directly if needed.",
-                        json!({ "budgetSkipped": true }),
-                    ),
-                ));
+                results.push((target, AgentResult::ok(
+                    "Skipped payload due to shared batch budget; read directly if needed.",
+                    json!({ "budgetSkipped": true }),
+                )));
                 continue;
             }
-            used_chars += approx_len;
+            let final_len = super::read_guidance::apply_batch_item_guidance(
+                self, &item_params, base_params, dedup_req.as_ref(), session_cache, &mut res,
+                used_chars, approx_len, total_budget, &mut emitted_paging,
+            );
+            used_chars += final_len;
             if let (Some(cache), Some(ref req)) = (session_cache, &dedup_req) {
                 cache.record_read(req, &res, &self.anchor.root);
             }
@@ -340,18 +340,16 @@ impl WorkspaceContext {
             .map(|(t, r)| json!({ "target": t, "status": r.status, "summary": r.summary, "data": r.data, "degraded": r.degraded }))
             .collect();
         let status = if ok_count == 0 { "error" } else if error_count > 0 { "partial" } else { "ok" };
-        AgentResult {
-            status: status.to_string(),
-            summary: format!("Batch read: {ok_count}/{total} target(s) succeeded."),
-            data: Some(json!({ "batch": true, "total": total, "succeeded": ok_count, "failed": error_count, "degraded": any_degraded, "truncated": truncated, "items": items })),
-            version: None,
-            artifact: None,
-            next: None,
-            degraded: any_degraded,
-        }
+        let mut out = AgentResult::ok(format!("Batch read: {ok_count}/{total} target(s) succeeded."), json!({ "batch": true, "total": total, "succeeded": ok_count, "failed": error_count, "degraded": any_degraded, "truncated": truncated, "items": items })).with_degraded(any_degraded);
+        out.status = status.to_string();
+        out
     }
 
     pub(super) async fn handle_read_single(&self, params: Value) -> AgentResult {
+        self.handle_read_single_with_reserve(params, 0).await
+    }
+
+    pub(super) async fn handle_read_single_with_reserve(&self, params: Value, tail_reserve: usize) -> AgentResult {
         let raw_target = str_param(&params, "target")
             .unwrap_or("")
             .trim()
@@ -438,13 +436,14 @@ impl WorkspaceContext {
             if !path.is_file() {
                 return missing_file_error(&path, &self.anchor.root, &raw_target);
             }
-            return finish(read_file_range_opts(
+            return finish(read_file_range_with_reserve(
                 &path,
                 &self.anchor.root,
                 start,
                 end,
                 budget,
                 exclude_tests,
+                tail_reserve,
             ));
         }
 
@@ -455,26 +454,28 @@ impl WorkspaceContext {
             if !path.is_file() {
                 return missing_file_error(&path, &self.anchor.root, &raw_target);
             }
-            return finish(read_file_content_opts(
+            return finish(read_file_content_with_reserve(
                 &path,
                 &self.anchor.root,
                 offset,
                 limit,
                 budget,
                 exclude_tests,
+                tail_reserve,
             ));
         }
 
         if raw_view == "body" && target_line_spec.is_none() {
             if let Some(ref path) = resolved_path {
                 if path.is_file() {
-                    return finish(read_file_content_opts(
+                    return finish(read_file_content_with_reserve(
                         path,
                         &self.anchor.root,
                         offset,
                         limit,
                         budget,
                         exclude_tests,
+                        0,
                     ));
                 }
                 if looks_like_file_path(&unaliased_target) {
@@ -508,13 +509,14 @@ impl WorkspaceContext {
                             if meta.len() <= 4_096 {
                                 if let Ok(txt) = read_cached_text_file(path, &self.anchor.root) {
                                     if txt.lines().count() <= 90 {
-                                        return finish(read_file_content_opts(
+                                        return finish(read_file_content_with_reserve(
                                             path,
                                             &self.anchor.root,
                                             offset,
                                             limit,
                                             budget,
                                             exclude_tests,
+                                            0,
                                         ));
                                     }
                                 }
@@ -666,10 +668,8 @@ pub(super) fn parse_read_explicit_range(
     if matches!(raw_view, "range" | "lines") {
         return Ok(Some((1, None)));
     }
-
     Ok(None)
 }
-
 
 pub(super) fn has_batch_targets(params: &Value) -> bool {
     params.get("targets").is_some_and(Value::is_array)
@@ -772,18 +772,9 @@ pub(super) fn extract_batch_targets(params: &Value) -> Option<Vec<BatchReadItem>
 
 
 pub(super) fn dispatch_build_log_read(raw_target: &str, params: &Value) -> AgentResult {
-    let start_line = params
-        .get("startLine")
-        .and_then(Value::as_u64)
-        .map(|n| n as usize);
-    let end_line = params
-        .get("endLine")
-        .and_then(Value::as_u64)
-        .map(|n| n as usize);
-    let query = params
-        .get("query")
-        .or_else(|| params.get("arguments").and_then(|a| a.get("query")))
-        .and_then(Value::as_str);
+    let start_line = params.get("startLine").and_then(Value::as_u64).map(|n| n as usize);
+    let end_line = params.get("endLine").and_then(Value::as_u64).map(|n| n as usize);
+    let query = params.get("query").or_else(|| params.get("arguments").and_then(|a| a.get("query"))).and_then(Value::as_str);
     let context_lines = params
         .get("contextLines")
         .or_else(|| params.get("arguments").and_then(|a| a.get("contextLines")))

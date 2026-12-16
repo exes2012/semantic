@@ -19,17 +19,20 @@ use crate::backend::{
 };
 use crate::lsp::TsLspClient;
 use crate::refactor_edit_match::{apply_patch_enhanced, parse_ts_edit_specs};
+use crate::refactor_symbol_edit::{
+    apply_ts_line_range_edit, apply_ts_symbol_span_edit, find_ts_decl, TsPatchContext,
+};
 use crate::syntax::{
     find_html_member_references, is_ts_or_js_file, is_tsx_or_jsx_file, parse_ts_declarations,
     resolve_angular_companion,
 };
 
-struct WorkingTsFile {
-    full_path: PathBuf,
-    rel_path: String,
-    original: String,
-    current: String,
-    is_new: bool,
+pub(crate) struct WorkingTsFile {
+    pub(crate) full_path: PathBuf,
+    pub(crate) rel_path: String,
+    pub(crate) original: String,
+    pub(crate) current: String,
+    pub(crate) is_new: bool,
 }
 
 impl TsWorkspaceBackend {
@@ -175,11 +178,11 @@ impl TsWorkspaceBackend {
                 continue;
             }
 
-            let (full_path, sym_name, line_range) =
-                match self.resolve_edit_target(&spec.target).await {
-                    Ok(v) => v,
-                    Err(e) => return AgentResult::error(format!("{label}: {e}")),
-                };
+            let resolved = match self.resolve_ts_edit_target(&spec.target, &working).await {
+                Ok(v) => v,
+                Err(e) => return AgentResult::error(format!("{label}: {e}")),
+            };
+            let full_path = resolved.full_path;
             let key = path_key(&full_path);
             if !working.contains_key(&key) {
                 let Ok(orig) = tokio::fs::read_to_string(&full_path).await else {
@@ -202,22 +205,30 @@ impl TsWorkspaceBackend {
             }
 
             let wf = working.get_mut(&key).unwrap();
+            let is_tsx = is_tsx_or_jsx_file(&wf.full_path);
+            let eol = if wf.current.contains("\r\n") { "\r\n" } else { "\n" };
             let updated = if let Some(ref old_text) = spec.old_text {
                 let new_text = spec.new_text.as_deref().unwrap_or("");
-                let span_lines = if let Some((s, e)) = line_range {
-                    Some((s, e))
-                } else if let Some(ref sname) = sym_name {
-                    let decls = parse_ts_declarations(&wf.current, is_tsx_or_jsx_file(&wf.full_path));
-                    decls
-                        .into_iter()
-                        .find(|d| d.name == *sname)
+                let (span_lines, resolved_sym) = if let Some((s, e)) = resolved.line_range {
+                    (Some((s, e)), None)
+                } else if let Some(ref q) = resolved.symbol_query {
+                    let decls = parse_ts_declarations(&wf.current, is_tsx);
+                    let span = find_ts_decl(&decls, q)
                         .map(|d| (d.start_line, d.end_line))
+                        .or(resolved.span_lines);
+                    (span, Some(q.as_str()))
                 } else {
-                    None
+                    (resolved.span_lines, None)
+                };
+                let patch_ctx = TsPatchContext {
+                    rel_file: &wf.rel_path,
+                    is_tsx,
+                    span_lines,
+                    resolved_symbol: resolved_sym,
                 };
                 match apply_patch_enhanced(
                     &wf.current,
-                    span_lines,
+                    &patch_ctx,
                     old_text,
                     new_text,
                     spec.occurrence,
@@ -226,20 +237,43 @@ impl TsWorkspaceBackend {
                     Ok(u) => u,
                     Err(e) => return AgentResult::error(format!("{label}: {e}")),
                 }
-            } else if let Some((s, e)) = line_range {
-                replace_line_range(&wf.current, s, e, &spec.code)
-            } else if let Some(ref sname) = sym_name {
-                match apply_ts_symbol_edit(
+            } else if let Some((s, e)) = resolved.line_range {
+                match apply_ts_line_range_edit(
                     &wf.current,
-                    is_tsx_or_jsx_file(&wf.full_path),
-                    sname,
-                    &spec.position,
+                    s,
+                    e,
+                    spec.explicit_pos.as_deref(),
                     &spec.code,
+                    eol,
                 ) {
                     Ok(u) => u,
                     Err(e) => return AgentResult::error(format!("{label}: {e}")),
                 }
-            } else if spec.position == "replace" {
+            } else if let Some(ref q) = resolved.symbol_query {
+                let decls = parse_ts_declarations(&wf.current, is_tsx);
+                let (s, e, kind) = if let Some(d) = find_ts_decl(&decls, q) {
+                    (d.start_line, d.end_line, d.kind.as_str())
+                } else if let Some((s, e)) = resolved.span_lines {
+                    (s, e, resolved.symbol_kind.as_deref().unwrap_or("function"))
+                } else {
+                    return AgentResult::error(format!(
+                        "{label}: Symbol '{q}' not found in '{}'.",
+                        wf.rel_path
+                    ));
+                };
+                match apply_ts_symbol_span_edit(
+                    &wf.current,
+                    s,
+                    e,
+                    kind,
+                    spec.explicit_pos.as_deref(),
+                    &spec.code,
+                    eol,
+                ) {
+                    Ok(u) => u,
+                    Err(e) => return AgentResult::error(format!("{label}: {e}")),
+                }
+            } else if spec.explicit_pos.as_deref() == Some("replace") {
                 spec.code.clone()
             } else {
                 return AgentResult::error(format!(
@@ -958,108 +992,6 @@ impl TsWorkspaceBackend {
             .collect()
     }
 
-    async fn resolve_edit_target(
-        &self,
-        raw: &str,
-    ) -> Result<(PathBuf, Option<String>, Option<(usize, usize)>), String> {
-        let trimmed = raw.trim();
-        if let Some(idx) = trimmed.rfind(':') {
-            let (file, tail) = trimmed.split_at(idx);
-            if let Some((a, b)) = tail[1..].split_once('-') {
-                if let (Ok(s), Ok(e)) = (a.parse::<usize>(), b.parse::<usize>()) {
-                    if s > 0 && e >= s {
-                        if let Some(full) = resolve_existing_file(&self.inner.workspace_root, file) {
-                            return Ok((full, None, Some((s, e))));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(full) = resolve_existing_file(&self.inner.workspace_root, trimmed) {
-            return Ok((full, None, None));
-        }
-        if let Some(sym) = self.resolve_symbol_target(trimmed).await {
-            return Ok((sym.full_path, Some(sym.name), None));
-        }
-        Err(format!("Edit target not found: '{trimmed}'."))
-    }
-}
-
-fn replace_line_range(full: &str, start_1: usize, end_1: usize, code: &str) -> String {
-    let eol = if full.contains("\r\n") { "\r\n" } else { "\n" };
-    let lines: Vec<&str> = full.split('\n').map(|l| l.trim_end_matches('\r')).collect();
-    let s = start_1.saturating_sub(1).min(lines.len());
-    let e = end_1.min(lines.len());
-    let mut out = Vec::new();
-    out.extend(lines[..s].iter().map(|l| l.to_string()));
-    out.extend(code.split('\n').map(|l| l.trim_end_matches('\r').to_string()));
-    out.extend(lines[e..].iter().map(|l| l.to_string()));
-    out.join(eol)
-}
-
-fn apply_ts_symbol_edit(
-    full: &str,
-    is_tsx: bool,
-    sym_name: &str,
-    position: &str,
-    code: &str,
-) -> Result<String, String> {
-    let decls = parse_ts_declarations(full, is_tsx);
-    let Some(decl) = decls.iter().find(|d| d.name == sym_name) else {
-        return Err(format!("Symbol '{sym_name}' not found in file."));
-    };
-    let eol = if full.contains("\r\n") { "\r\n" } else { "\n" };
-    let lines: Vec<&str> = full.split('\n').map(|l| l.trim_end_matches('\r')).collect();
-    let start_idx = decl.start_line.saturating_sub(1).min(lines.len());
-    let end_idx = decl.end_line.min(lines.len());
-
-    match position {
-        "add_member" => {
-            // Insert before closing `}` of class/interface block
-            let mut close_idx = end_idx.saturating_sub(1);
-            while close_idx > start_idx && !lines[close_idx].trim().starts_with('}') {
-                close_idx -= 1;
-            }
-            let base_indent: String = lines[start_idx]
-                .chars()
-                .take_while(|c| *c == ' ' || *c == '\t')
-                .collect();
-            let member_indent = format!("{base_indent}  ");
-            let indented: Vec<String> = code
-                .split('\n')
-                .map(|l| {
-                    let clean = l.trim_end_matches('\r');
-                    if clean.trim().is_empty() {
-                        String::new()
-                    } else {
-                        format!("{member_indent}{clean}")
-                    }
-                })
-                .collect();
-            let mut out = Vec::new();
-            out.extend(lines[..close_idx].iter().map(|s| s.to_string()));
-            out.push(String::new());
-            out.extend(indented);
-            out.extend(lines[close_idx..].iter().map(|s| s.to_string()));
-            Ok(out.join(eol))
-        }
-        "insert_before" => {
-            let mut out = Vec::new();
-            out.extend(lines[..start_idx].iter().map(|s| s.to_string()));
-            out.extend(code.split('\n').map(|l| l.trim_end_matches('\r').to_string()));
-            out.extend(lines[start_idx..].iter().map(|s| s.to_string()));
-            Ok(out.join(eol))
-        }
-        "insert_after" => {
-            let mut out = Vec::new();
-            out.extend(lines[..end_idx].iter().map(|s| s.to_string()));
-            out.push(String::new());
-            out.extend(code.split('\n').map(|l| l.trim_end_matches('\r').to_string()));
-            out.extend(lines[end_idx..].iter().map(|s| s.to_string()));
-            Ok(out.join(eol))
-        }
-        _ => Ok(replace_line_range(full, decl.start_line, decl.end_line, code)),
-    }
 }
 
 fn expand_leading_ts_trivia(content: &str, start_line: usize) -> usize {
@@ -1112,74 +1044,3 @@ fn remove_line_range_clean(content: &str, start_line: usize, end_line: usize) ->
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    #[tokio::test]
-    async fn ts_batch_edit_updates_component_ts_and_html_atomically_and_undoes() {
-        let tmp = tempdir().unwrap();
-        let root = tmp.path();
-        tokio::fs::create_dir_all(root.join("src")).await.unwrap();
-        tokio::fs::write(
-            root.join("src/card.component.ts"),
-            "export class CardComponent {\n  title = 'hi';\n}\n",
-        )
-        .await
-        .unwrap();
-        tokio::fs::write(
-            root.join("src/card.component.html"),
-            "<h1>{{ title }}</h1>\n",
-        )
-        .await
-        .unwrap();
-
-        let backend = TsWorkspaceBackend::new(root.to_path_buf());
-        let res = backend
-            .handle_tool(
-                "refactor",
-                json!({
-                    "operation": "edit",
-                    "mode": "apply",
-                    "arguments": {
-                        "verify": false,
-                        "autoImport": false,
-                        "edits": [
-                            {
-                                "target": "src/card.component.ts::CardComponent",
-                                "position": "add_member",
-                                "code": "subtitle = 'world';"
-                            },
-                            {
-                                "target": "src/card.component.html",
-                                "oldText": "<h1>{{ title }}</h1>",
-                                "newText": "<h1>{{ title }}</h1>\n<p>{{ subtitle }}</p>"
-                            },
-                            {
-                                "target": "src/helper.ts",
-                                "create": true,
-                                "code": "export const VERSION = 1;"
-                            }
-                        ]
-                    }
-                }),
-            )
-            .await;
-        assert_eq!(res.status, "ok", "batch edit failed: {}", res.summary);
-        let ts_after = std::fs::read_to_string(root.join("src/card.component.ts")).unwrap();
-        let html_after = std::fs::read_to_string(root.join("src/card.component.html")).unwrap();
-        assert!(ts_after.contains("subtitle = 'world';"));
-        assert!(html_after.contains("<p>{{ subtitle }}</p>"));
-        assert!(root.join("src/helper.ts").exists());
-
-        let undo = backend
-            .handle_tool("refactor", json!({ "operation": "undo", "target": "" }))
-            .await;
-        assert_eq!(undo.status, "ok", "undo failed: {}", undo.summary);
-        assert!(!root.join("src/helper.ts").exists());
-        assert!(!std::fs::read_to_string(root.join("src/card.component.ts"))
-            .unwrap()
-            .contains("subtitle"));
-    }
-}

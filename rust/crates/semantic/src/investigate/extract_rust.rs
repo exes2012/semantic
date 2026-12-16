@@ -103,6 +103,7 @@ impl<'a> RustExtractor<'a> {
         test: bool,
     ) -> usize {
         let idx = self.defs.len();
+        let is_pub = has_rust_pub(node, &attrs);
         self.defs.push(LocalDef {
             kind,
             name,
@@ -115,6 +116,7 @@ impl<'a> RustExtractor<'a> {
             attrs,
             exits: ExitCounts::default(),
             test,
+            is_pub,
         });
         idx
     }
@@ -515,6 +517,17 @@ fn container_qual(
         None => qualify_mod(mod_stack, name),
     };
     (c_name, qualified)
+}
+
+fn has_rust_pub(node: Node<'_>, attrs: &[String]) -> bool {
+    if attrs.iter().any(|a| a.contains("macro_export")) {
+        return true;
+    }
+    let mut c = node.walk();
+    let found = node
+        .children(&mut c)
+        .any(|ch| ch.kind() == "visibility_modifier");
+    found
 }
 
 fn has_cfg_test_attr(attrs: &[String]) -> bool {

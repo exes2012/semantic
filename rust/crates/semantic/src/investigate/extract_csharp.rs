@@ -126,6 +126,7 @@ impl<'a> CSharpExtractor<'a> {
                         attrs,
                         exits: ExitCounts::default(),
                         test: false,
+                        is_pub: is_cs_pub(child, self.bytes),
                     });
                     if child.kind() == "record_declaration" {
                         self.collect_record_positional_params(child, &name);
@@ -181,6 +182,7 @@ impl<'a> CSharpExtractor<'a> {
                         attrs,
                         exits: ExitCounts::default(),
                         test: false,
+                        is_pub: is_cs_pub(child, self.bytes),
                     });
                     self.local_types.clear();
                     let saved_depth = self.nested_scope_depth;
@@ -223,6 +225,7 @@ impl<'a> CSharpExtractor<'a> {
                         attrs,
                         exits: ExitCounts::default(),
                         test: false,
+                        is_pub: is_cs_pub(child, self.bytes),
                     });
                     self.local_types.clear();
                     let saved_depth = self.nested_scope_depth;
@@ -284,6 +287,7 @@ impl<'a> CSharpExtractor<'a> {
                             attrs: attrs.clone(),
                             exits: ExitCounts::default(),
                             test: false,
+                            is_pub: is_cs_pub(child, self.bytes),
                         });
                     }
                 }
@@ -312,6 +316,7 @@ impl<'a> CSharpExtractor<'a> {
                         attrs,
                         exits: ExitCounts::default(),
                         test: false,
+                        is_pub: true,
                     });
                 }
                 _ => {}
@@ -345,6 +350,7 @@ impl<'a> CSharpExtractor<'a> {
                 attrs,
                 exits: ExitCounts::default(),
                 test: false,
+                is_pub: true,
             });
         }
     }
@@ -535,6 +541,10 @@ impl<'a> CSharpExtractor<'a> {
     pub(super) fn extract_csharp_string(&self, node: Node<'_>) -> Option<String> {
         extract_csharp_string_node(node, self.bytes)
     }
+}
+
+fn is_cs_pub(node: Node<'_>, bytes: &[u8]) -> bool {
+    has_cs_modifier(node, bytes, "public") || has_cs_modifier(node, bytes, "internal")
 }
 
 fn has_cs_modifier(node: Node<'_>, bytes: &[u8], kw: &str) -> bool {

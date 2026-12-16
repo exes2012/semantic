@@ -1,11 +1,15 @@
 mod build_routing;
 mod lifecycle;
 mod read_fallback;
+mod read_guidance;
 mod read_ops;
+mod read_passport;
 mod routing_ops;
 mod search_kind;
 mod search_ops;
 mod workspace_ops;
+
+pub(crate) use read_guidance::{strip_guidance_fields, GUIDANCE_SESSION_KEY, GUIDANCE_SKIP_KEY};
 
 use std::collections::HashMap;
 use std::path::Path;

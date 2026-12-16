@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
@@ -33,7 +34,21 @@ struct CachedWorkspace {
     refresh_count: u64,
 }
 
-static WORKSPACE_INDEX_CACHE: OnceLock<RwLock<HashMap<String, Arc<Mutex<CachedWorkspace>>>>> =
+struct WorkspaceIndexEntry {
+    state: Mutex<CachedWorkspace>,
+    building: AtomicBool,
+    ready: AtomicBool,
+}
+
+struct BuildingGuard<'a>(&'a AtomicBool);
+
+impl Drop for BuildingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+static WORKSPACE_INDEX_CACHE: OnceLock<RwLock<HashMap<String, Arc<WorkspaceIndexEntry>>>> =
     OnceLock::new();
 
 tokio::task_local! {
@@ -51,12 +66,52 @@ pub async fn refresh_workspace_index(root: &Path) -> Result<IndexStats, String> 
     let root_buf = root.to_path_buf();
 
     tokio::task::spawn_blocking(move || {
-        let mut guard = entry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         let (stats, _) = ensure_workspace_refreshed(&mut guard, &root_buf, false)?;
+        entry.ready.store(true, Ordering::Release);
         Ok(stats)
     })
     .await
     .map_err(|err| format!("Investigation worker task failed: {err}"))?
+}
+
+/// Starts a non-blocking single-flight background `FactIndex` build for `root` if none is cached
+/// or in progress. Logs failures to stderr and never blocks the calling request.
+pub(crate) fn schedule_background_fact_index_warmup(root: &Path) {
+    let entry = get_or_create_workspace_entry(root);
+    if entry.ready.load(Ordering::Acquire) || entry.state.try_lock().is_err() {
+        return;
+    }
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if entry
+        .building
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let root_buf = root.to_path_buf();
+    rt.spawn_blocking(move || {
+        let _building_guard = BuildingGuard(&entry.building);
+        let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.refreshed {
+            entry.ready.store(true, Ordering::Release);
+            return;
+        }
+        match ensure_workspace_refreshed(&mut guard, &root_buf, false) {
+            Ok(_) => {
+                entry.ready.store(true, Ordering::Release);
+            }
+            Err(err) => {
+                eprintln!(
+                    "[semantic] background fact index warm-up failed for '{}': {err}",
+                    root_buf.display()
+                );
+            }
+        }
+    });
 }
 
 /// Runs `fut` in a task-local scope that reuses the already-refreshed `FactIndex` for `root`.
@@ -85,7 +140,7 @@ pub fn index_refresh_count(root: &Path) -> u64 {
     let map_lock = WORKSPACE_INDEX_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     let read = map_lock.read().unwrap_or_else(|e| e.into_inner());
     read.get(&key)
-        .map(|entry| entry.lock().unwrap_or_else(|e| e.into_inner()).refresh_count)
+        .map(|entry| entry.state.lock().unwrap_or_else(|e| e.into_inner()).refresh_count)
         .unwrap_or(0)
 }
 
@@ -102,13 +157,35 @@ where
     let reuse_cached = is_reused_index_for(&root_buf);
 
     tokio::task::spawn_blocking(move || {
-        let mut guard = entry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         let (stats, index_ms) = ensure_workspace_refreshed(&mut guard, &root_buf, reuse_cached)?;
+        entry.ready.store(true, Ordering::Release);
         let out = f(&guard.index);
         Ok((out, stats, index_ms))
     })
     .await
     .map_err(|err| format!("Investigation worker task failed: {err}"))?
+}
+
+/// Reads from the cached workspace `FactIndex` without building or refreshing it if absent.
+pub(crate) fn try_inspect_cached_index<T, F>(root: &Path, f: F) -> Option<T>
+where
+    F: FnOnce(&FactIndex) -> T,
+{
+    let key = canonical_windows_key(root);
+    let map_lock = WORKSPACE_INDEX_CACHE.get()?;
+    let entry = {
+        let read = map_lock.read().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(read.get(&key)?)
+    };
+    if !entry.ready.load(Ordering::Acquire) {
+        return None;
+    }
+    let guard = entry.state.try_lock().ok()?;
+    if !guard.refreshed {
+        return None;
+    }
+    Some(f(&guard.index))
 }
 
 pub(super) async fn inspect_cached_index<T, F>(root: &Path, f: F) -> Result<T, String>
@@ -120,9 +197,10 @@ where
     let root_buf = root.to_path_buf();
 
     tokio::task::spawn_blocking(move || {
-        let mut guard = entry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.refreshed {
             let _ = ensure_workspace_refreshed(&mut guard, &root_buf, false)?;
+            entry.ready.store(true, Ordering::Release);
         }
         Ok(f(&guard.index))
     })
@@ -138,8 +216,9 @@ pub(super) async fn load_workspace_graph(
     let reuse_cached = is_reused_index_for(&root_buf);
 
     tokio::task::spawn_blocking(move || {
-        let mut guard = entry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         let (stats, index_ms) = ensure_workspace_refreshed(&mut guard, &root_buf, reuse_cached)?;
+        entry.ready.store(true, Ordering::Release);
 
         let gen = guard.index.generation();
         let mut graph_cached = true;
@@ -191,7 +270,7 @@ fn ensure_workspace_refreshed(
     Ok((stats, idx_t0.elapsed().as_millis() as u64))
 }
 
-fn get_or_create_workspace_entry(root: &Path) -> Arc<Mutex<CachedWorkspace>> {
+fn get_or_create_workspace_entry(root: &Path) -> Arc<WorkspaceIndexEntry> {
     let key = canonical_windows_key(root);
     let map_lock = WORKSPACE_INDEX_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     {
@@ -205,12 +284,16 @@ fn get_or_create_workspace_entry(root: &Path) -> Arc<Mutex<CachedWorkspace>> {
         write
             .entry(key)
             .or_insert_with(|| {
-                Arc::new(Mutex::new(CachedWorkspace {
-                    index: FactIndex::new(),
-                    graph: None,
-                    refreshed: false,
-                    refresh_count: 0,
-                }))
+                Arc::new(WorkspaceIndexEntry {
+                    state: Mutex::new(CachedWorkspace {
+                        index: FactIndex::new(),
+                        graph: None,
+                        refreshed: false,
+                        refresh_count: 0,
+                    }),
+                    building: AtomicBool::new(false),
+                    ready: AtomicBool::new(false),
+                })
             }),
     )
 }

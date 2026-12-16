@@ -14,6 +14,8 @@ pub(crate) mod lsp_resolve;
 pub mod reads;
 pub mod refactor;
 pub(crate) mod refactor_edit_match;
+pub(crate) mod refactor_symbol_edit;
+pub(crate) mod symbol_search;
 pub mod syntax;
 
 pub use backend::TsWorkspaceBackend;

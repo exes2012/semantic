@@ -27,8 +27,8 @@ use crate::AgentResult;
 pub(crate) use self::post_edit::CargoCheckOutcome;
 pub(crate) use self::spec::insert_rust_mod_declaration;
 use self::lsp_budget::{resolve_edit_lsp_budget, LspEditBudget};
-use self::patch::{append_to_file, apply_line_range_replace, apply_rust_node_edit};
-use self::patch_diag::apply_scoped_text_patch_enhanced;
+use self::patch::{append_to_file, apply_line_range_edit, apply_rust_node_edit};
+use self::patch_diag::apply_scoped_text_patch_with_context;
 use self::post_edit::{collect_changed_line_numbers, parse_verify_timeout_secs};
 use crate::lsp::LspError;
 use crate::protocol::RustDiagnostic;
@@ -132,9 +132,11 @@ impl RustWorkspaceBackend {
             };
 
             let updated = if let Some(ref old_snippet) = spec.old_text {
-                match apply_scoped_text_patch_enhanced(
+                match apply_scoped_text_patch_with_context(
                     &wf.current,
+                    Some(&wf.rel_path),
                     resolved.span_lines,
+                    resolved.symbol_name.as_deref(),
                     old_snippet,
                     spec.code.as_deref().unwrap_or(""),
                     spec.occurrence,
@@ -147,10 +149,11 @@ impl RustWorkspaceBackend {
                     }
                 }
             } else if let Some((start_line, end_line)) = resolved.explicit_range {
-                match apply_line_range_replace(
+                match apply_line_range_edit(
                     &wf.current,
                     start_line,
                     end_line,
+                    spec.explicit_pos.as_deref(),
                     spec.code.as_deref().unwrap_or(""),
                     line_ending,
                 ) {

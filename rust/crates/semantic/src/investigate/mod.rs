@@ -428,6 +428,7 @@ impl FactIndex {
                     attrs: ld.attrs.clone(),
                     exits: ld.exits,
                     test: ld.test,
+                    is_pub: ld.is_pub,
                 });
                 self.occs_by_def.push(Vec::new());
 

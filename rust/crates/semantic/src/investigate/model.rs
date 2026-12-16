@@ -54,6 +54,7 @@ pub struct Def {
     pub attrs: Vec<String>,
     pub exits: ExitCounts,
     pub test: bool,
+    pub is_pub: bool,
 }
 
 /// Kind of syntactic occurrence inside a definition body.
@@ -172,6 +173,7 @@ pub(super) struct LocalDef {
     pub attrs: Vec<String>,
     pub exits: ExitCounts,
     pub test: bool,
+    pub is_pub: bool,
 }
 
 /// Per-file occurrence referencing a local definition index within the same file.

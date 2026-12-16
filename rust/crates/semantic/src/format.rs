@@ -296,10 +296,18 @@ fn render_read(data: &Value, out: &mut String) {
         return;
     }
     if let Some(content) = data.get("content").and_then(Value::as_str) {
+        if let Some(passport) = data.get("_readGuidancePassport").and_then(Value::as_str) {
+            out.push('\n');
+            out.push_str(passport);
+        }
         out.push('\n');
         out.push_str(content.trim_end());
         if data.get("truncated").and_then(Value::as_bool) == Some(true) {
             crate::unread_map::append_truncated_read_footer(data, out);
+        }
+        if let Some(paging) = data.get("_readGuidancePaging").and_then(Value::as_str) {
+            out.push('\n');
+            out.push_str(paging);
         }
         return;
     }
@@ -377,12 +385,20 @@ fn render_read(data: &Value, out: &mut String) {
         .and_then(Value::as_array)
         .or_else(|| data.as_array())
     {
+        if let Some(passport) = data.get("_readGuidancePassport").and_then(Value::as_str) {
+            out.push('\n');
+            out.push_str(passport);
+        }
         render_outline_entries(decls, out);
         append_paging_footer(data, out);
         return;
     }
     if data.get("mode").is_some() {
         if let Some(items) = data.get("items").and_then(Value::as_array) {
+            if let Some(passport) = data.get("_readGuidancePassport").and_then(Value::as_str) {
+                out.push('\n');
+                out.push_str(passport);
+            }
             render_outline_entries(items, out);
             append_paging_footer(data, out);
             return;
@@ -397,6 +413,10 @@ fn render_read(data: &Value, out: &mut String) {
 
     // 6. Graph / list views (`references`, `implementations`, `callers`, `callees`, `members`, `hierarchy`, C# type `outline`)
     if let Some(items) = data.get("items").and_then(Value::as_array) {
+        if let Some(passport) = data.get("_readGuidancePassport").and_then(Value::as_str) {
+            out.push('\n');
+            out.push_str(passport);
+        }
         if let Some(parts) = data.get("parts").and_then(Value::as_array) {
             let pstrs: Vec<&str> = parts.iter().filter_map(Value::as_str).collect();
             if pstrs.len() > 1 {

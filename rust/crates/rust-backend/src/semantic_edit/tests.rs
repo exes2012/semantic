@@ -515,3 +515,127 @@ async fn create_batch_sees_same_batch_parent_and_reports_missing_parent_mod() {
         "expected actionable hint: {data}"
     );
 }
+
+#[tokio::test]
+async fn mixed_batch_symbol_and_range_positions_without_top_target_and_old_text_miss_tip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"mixed_batch\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let lib_orig = "pub mod extra;\npub mod other;\n\npub struct Counter {\n    pub n: i32,\n}\n\nimpl Counter {\n    pub fn get(&self) -> i32 {\n        self.n\n    }\n}\n\npub fn alpha_fn() -> i32 {\n    1\n}\n\npub fn beta_fn() -> i32 {\n    2\n}\n";
+    let extra_orig = "pub fn range_target() -> i32 {\n    10\n}\n";
+    let other_orig = "pub fn other_fn() -> i32 {\n    7\n}\n";
+    std::fs::write(root.join("src/lib.rs"), lib_orig).unwrap();
+    std::fs::write(root.join("src/extra.rs"), extra_orig).unwrap();
+    std::fs::write(root.join("src/other.rs"), other_orig).unwrap();
+
+    let backend = RustWorkspaceBackend::new(root.join("Cargo.toml"));
+
+    // 1. Mixed batch with NO top-level target: symbol replace, insert_before, insert_after,
+    //    add_member, range replace + insert_after, and oldText/newText in one preview -> disk untouched!
+    let mixed_args = json!({
+        "operation": "edit",
+        "mode": "preview",
+        "arguments": {
+            "autoImport": false,
+            "verify": false,
+            "edits": [
+                { "target": "src/lib.rs::alpha_fn", "position": "replace", "code": "pub fn alpha_fn() -> i32 {\n    100\n}" },
+                { "target": "src/lib.rs::alpha_fn", "position": "insert_before", "code": "pub fn pre_alpha() -> i32 { 0 }" },
+                { "target": "src/lib.rs::beta_fn", "position": "insert_after", "code": "pub fn post_beta() -> i32 { 3 }" },
+                { "target": "src/lib.rs::Counter", "position": "add_member", "code": "pub fn inc(&mut self) {\n    self.n += 1;\n}" },
+                { "target": "src/extra.rs:1-3", "position": "replace", "code": "pub fn range_target() -> i32 {\n    20\n}" },
+                { "target": "src/extra.rs:1-3", "position": "insert_after", "code": "pub fn after_range() -> i32 { 21 }" },
+                { "target": "src/other.rs", "oldText": "    7", "newText": "    77" }
+            ]
+        }
+    });
+    let prev = backend.handle_refactor(&mixed_args).await;
+    assert_eq!(prev.status, "ok", "mixed batch preview failed: {}", prev.summary);
+    assert_eq!(std::fs::read_to_string(root.join("src/lib.rs")).unwrap(), lib_orig);
+    assert_eq!(std::fs::read_to_string(root.join("src/extra.rs")).unwrap(), extra_orig);
+    assert_eq!(std::fs::read_to_string(root.join("src/other.rs")).unwrap(), other_orig);
+
+    let mut apply_args = mixed_args;
+    apply_args["mode"] = json!("apply");
+    let applied = backend.handle_refactor(&apply_args).await;
+    assert_eq!(applied.status, "ok", "mixed batch apply failed: {}", applied.summary);
+
+    let lib_after = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    let extra_after = std::fs::read_to_string(root.join("src/extra.rs")).unwrap();
+    let other_after = std::fs::read_to_string(root.join("src/other.rs")).unwrap();
+    assert!(lib_after.contains("pub fn pre_alpha() -> i32 { 0 }") && lib_after.contains("    100"), "{lib_after}");
+    assert!(lib_after.contains("pub fn post_beta() -> i32 { 3 }"), "{lib_after}");
+    assert!(lib_after.contains("pub fn inc(&mut self)"), "{lib_after}");
+    assert!(extra_after.contains("    20") && extra_after.contains("pub fn after_range()"), "{extra_after}");
+    assert!(other_after.contains("    77"), "{other_after}");
+
+    // 2. Range insert_before + oldText-miss tips (fuzzy match, lineHint, and generic fallback).
+    let before_range = backend
+        .handle_refactor(&json!({
+            "operation": "edit",
+            "mode": "preview",
+            "arguments": {
+                "edits": [{ "target": "src/other.rs:1-3", "position": "insert_before", "code": "pub fn before_other() -> i32 { 5 }" }]
+            }
+        }))
+        .await;
+    assert_eq!(before_range.status, "ok", "range insert_before failed: {}", before_range.summary);
+
+    // 2a. Fuzzy match inside Counter::get
+    let miss_fuzzy = backend
+        .handle_refactor(&json!({
+            "operation": "edit",
+            "target": "src/lib.rs",
+            "mode": "apply",
+            "arguments": { "oldText": "pub fn get(&self) -> i64 { self.n + 9 }", "newText": "x" }
+        }))
+        .await;
+    assert_eq!(miss_fuzzy.status, "error");
+    assert!(
+        miss_fuzzy.summary.contains("Tip: if you are replacing a whole symbol, use target=\"src/lib.rs::Counter::get\", position=\"replace\", code=... (no oldText needed)."),
+        "expected fuzzy enclosing Counter::get tip:\n{}",
+        miss_fuzzy.summary
+    );
+
+    // 2b. lineHint inside beta_fn (computed after batch edits shifted lines) when oldText has no fuzzy match
+    let beta_line = lib_after
+        .lines()
+        .position(|l| l.contains("pub fn beta_fn"))
+        .expect("beta_fn line")
+        + 1;
+    let miss_hint = backend
+        .handle_refactor(&json!({
+            "operation": "edit",
+            "target": "src/lib.rs",
+            "mode": "apply",
+            "arguments": { "oldText": "ZZZ_UNMATCHED_TOKEN_XYZ", "newText": "x", "lineHint": beta_line }
+        }))
+        .await;
+    assert_eq!(miss_hint.status, "error");
+    assert!(
+        miss_hint.summary.contains("Tip: if you are replacing a whole symbol, use target=\"src/lib.rs::beta_fn\", position=\"replace\", code=... (no oldText needed)."),
+        "expected lineHint enclosing beta_fn tip:\n{}",
+        miss_hint.summary
+    );
+
+    // 2c. Completely unmatched without lineHint -> generic form
+    let miss_generic = backend
+        .handle_refactor(&json!({
+            "operation": "edit",
+            "target": "src/other.rs",
+            "mode": "apply",
+            "arguments": { "oldText": "COMPLETELY_UNMATCHED_NEEDLE_999", "newText": "x" }
+        }))
+        .await;
+    assert_eq!(miss_generic.status, "error");
+    assert!(
+        miss_generic.summary.contains("Tip: if you are replacing a whole symbol, use target=\"src/other.rs::<symbol>\", position=\"replace\", code=... (no oldText needed)."),
+        "expected generic tip:\n{}",
+        miss_generic.summary
+    );
+}

@@ -167,6 +167,18 @@ pub fn read_file_range_opts(
     budget: Option<usize>,
     exclude_tests: bool,
 ) -> AgentResult {
+    read_file_range_with_reserve(path, anchor_root, start_line, end_line, budget, exclude_tests, 0)
+}
+
+pub(crate) fn read_file_range_with_reserve(
+    path: &Path,
+    anchor_root: &Path,
+    start_line: usize,
+    end_line: Option<usize>,
+    budget: Option<usize>,
+    exclude_tests: bool,
+    reserve_tail: usize,
+) -> AgentResult {
     let explicit_large_range = budget.is_none()
         && end_line
             .is_some_and(|e| e.saturating_sub(start_line).saturating_add(1) >= EXPLICIT_LARGE_RANGE_MIN_LINES);
@@ -221,9 +233,16 @@ pub fn read_file_range_opts(
         .iter()
         .map(|l| l.len() + 6)
         .sum();
-    let code_budget = effective_budget.map(|max_chars| {
+    let available_budget = effective_budget.map(|max_chars| {
+        if reserve_tail > 0 && max_chars >= reserve_tail.saturating_add(1_500) {
+            max_chars.saturating_sub(reserve_tail)
+        } else {
+            max_chars
+        }
+    });
+    let code_budget = available_budget.map(|max_chars| {
         if budget.is_none()
-            && max_chars >= 6_000
+            && effective_budget.is_some_and(|m| m >= 6_000)
             && estimated_slice_bytes > max_chars
         {
             max_chars.saturating_sub(crate::unread_map::UNREAD_MAP_RESERVE_CHARS)
@@ -324,6 +343,18 @@ pub fn read_file_content_opts(
     budget: Option<usize>,
     exclude_tests: bool,
 ) -> AgentResult {
+    read_file_content_with_reserve(path, anchor_root, offset, limit, budget, exclude_tests, 0)
+}
+
+pub(crate) fn read_file_content_with_reserve(
+    path: &Path,
+    anchor_root: &Path,
+    offset: usize,
+    limit: Option<usize>,
+    budget: Option<usize>,
+    exclude_tests: bool,
+    reserve_tail: usize,
+) -> AgentResult {
     let max_lines = limit
         .unwrap_or(crate::unread_map::EXPLICIT_CONTENT_MAX_LINES)
         .clamp(1, 5000);
@@ -332,7 +363,15 @@ pub fn read_file_content_opts(
     // Explicit `view="content"` requests full-file text; allow up to 44 KB (~800 lines) so
     // clients spill once cleanly (1 turn) instead of forcing 4-11 range-paging turns.
     let content_budget = budget.or(Some(crate::unread_map::EXPLICIT_CONTENT_MAX_CHARS));
-    let mut res = read_file_range_opts(path, anchor_root, start, Some(end), content_budget, exclude_tests);
+    let mut res = read_file_range_with_reserve(
+        path,
+        anchor_root,
+        start,
+        Some(end),
+        content_budget,
+        exclude_tests,
+        reserve_tail,
+    );
 
     // If `view="content"` stopped at the default line cap (e.g. 800 lines) before EOF, mark as
     // truncated and attach `nextStartLine` + `UNREAD SYMBOLS` covering the remaining lines!

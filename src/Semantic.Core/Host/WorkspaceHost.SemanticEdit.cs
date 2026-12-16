@@ -16,7 +16,8 @@ public sealed partial class WorkspaceHost
         string? ExplicitPos,
         bool Create = false,
         bool Overwrite = false,
-        string? Namespace = null);
+        string? Namespace = null,
+        int? LineHint = null);
 
     private readonly record struct SliceLine(int Start, int End, int EndWithBreak, int IndentLen, string Trimmed);
 
@@ -78,11 +79,14 @@ public sealed partial class WorkspaceHost
             string? editErr;
             if (spec.OldText is not null)
             {
-                (updatedText, editErr) = ApplyScopedTextPatch(currentSource, targetNode, rangeStart, rangeEnd, spec.OldText, spec.Code!);
+                SyntaxNode? docRoot = await doc.GetSyntaxRootAsync(ct).ConfigureAwait(false);
+                (updatedText, editErr) = ApplyScopedTextPatch(
+                    currentSource, Relative(doc.FilePath), docRoot, targetNode, rangeStart, rangeEnd, spec.OldText, spec.Code!, spec.LineHint);
             }
             else if (rangeStart is int sLine)
             {
-                (updatedText, editErr) = ApplyLineRangeReplace(currentSource, sLine, rangeEnd ?? sLine, spec.Code!, lineEnding);
+                (updatedText, editErr) = ApplyLineRangeEdit(
+                    currentSource, sLine, rangeEnd ?? sLine, spec.ExplicitPos ?? "replace", spec.Code!, lineEnding);
             }
             else if (targetNode is not null)
             {
@@ -203,13 +207,16 @@ public sealed partial class WorkspaceHost
             operation == "create_file";
         bool overwrite = string.Equals(Arg(obj, "overwrite"), "true", StringComparison.OrdinalIgnoreCase);
         string? ns = Arg(obj, "namespace");
+        int? lineHint = int.TryParse(Arg(obj, "lineHint") ?? Arg(obj, "line_hint"), out int parsedHint) && parsedHint > 0
+            ? parsedHint
+            : null;
 
         if (oldText is null && string.IsNullOrWhiteSpace(code))
             return (null, "refactor(operation=\"edit\") requires arguments.code (or arguments.oldText + arguments.newText).");
         if (oldText is not null && code is null)
             return (null, "refactor(operation=\"edit\") with arguments.oldText requires arguments.newText (or arguments.code).");
 
-        return (new SemanticEditSpec(target, oldText, code, explicitPos, create, overwrite, ns), null);
+        return (new SemanticEditSpec(target, oldText, code, explicitPos, create, overwrite, ns, lineHint), null);
     }
 
     private async Task<(Document? Doc, SyntaxNode? Node, int? StartLine, int? EndLine, Solution WorkingSolution, string? Error)>
@@ -243,7 +250,7 @@ public sealed partial class WorkspaceHost
             if (rangeMatch.Success)
             {
                 string filePart = rangeMatch.Groups["file"].Value.Trim();
-                Document? rangeDoc = await ResolveFreshDocAsync(FindDocument(filePart)).ConfigureAwait(false);
+                Document? rangeDoc = await ResolveFreshDocAsync(FindDocumentIn(workingSolution, filePart)).ConfigureAwait(false);
                 if (rangeDoc is not null)
                 {
                     int start = int.Parse(rangeMatch.Groups["start"].Value, System.Globalization.CultureInfo.InvariantCulture);
@@ -261,7 +268,7 @@ public sealed partial class WorkspaceHost
         if (!rawTarget.Contains("::", StringComparison.Ordinal) &&
             rawTarget.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
         {
-            Document? plainDoc = await ResolveFreshDocAsync(FindDocument(rawTarget)).ConfigureAwait(false);
+            Document? plainDoc = await ResolveFreshDocAsync(FindDocumentIn(workingSolution, rawTarget)).ConfigureAwait(false);
             if (plainDoc is not null)
                 return (plainDoc, null, null, null, workingSolution, null);
         }
@@ -272,7 +279,7 @@ public sealed partial class WorkspaceHost
         {
             string filePart = rawTarget[..sep].Trim();
             string symPart = rawTarget[(sep + 2)..].Trim();
-            Document? fileDoc = await ResolveFreshDocAsync(FindDocument(filePart)).ConfigureAwait(false);
+            Document? fileDoc = await ResolveFreshDocAsync(FindDocumentIn(workingSolution, filePart)).ConfigureAwait(false);
             if (fileDoc is not null)
             {
                 SyntaxNode? root = await fileDoc.GetSyntaxRootAsync(ct).ConfigureAwait(false);
@@ -311,11 +318,16 @@ public sealed partial class WorkspaceHost
 
     private static MemberDeclarationSyntax? FindDeclarationInSyntaxTree(SyntaxNode root, string symbolQuery)
     {
-        string shortName = symbolQuery.Contains('.', StringComparison.Ordinal)
-            ? symbolQuery[(symbolQuery.LastIndexOf('.') + 1)..]
-            : symbolQuery;
-        string? containerName = symbolQuery.Contains('.', StringComparison.Ordinal)
-            ? symbolQuery[..symbolQuery.LastIndexOf('.')]
+        string normalized = symbolQuery.Trim().Replace("::", ".", StringComparison.Ordinal);
+        int paren = normalized.IndexOf('(');
+        if (paren > 0)
+            normalized = normalized[..paren].Trim();
+
+        string shortName = normalized.Contains('.', StringComparison.Ordinal)
+            ? normalized[(normalized.LastIndexOf('.') + 1)..]
+            : normalized;
+        string? containerName = normalized.Contains('.', StringComparison.Ordinal)
+            ? normalized[..normalized.LastIndexOf('.')]
             : null;
         if (containerName is not null && containerName.Contains('.', StringComparison.Ordinal))
             containerName = containerName[(containerName.LastIndexOf('.') + 1)..];
@@ -327,7 +339,7 @@ public sealed partial class WorkspaceHost
                 continue;
             if (containerName is not null)
             {
-                TypeDeclarationSyntax? parentType = member.Ancestors().OfType<TypeDeclarationSyntax>().FirstOrDefault();
+                BaseTypeDeclarationSyntax? parentType = member.Ancestors().OfType<BaseTypeDeclarationSyntax>().FirstOrDefault();
                 if (parentType is null || !string.Equals(parentType.Identifier.ValueText, containerName, StringComparison.Ordinal))
                     continue;
             }
@@ -339,6 +351,7 @@ public sealed partial class WorkspaceHost
     private static string? GetMemberName(MemberDeclarationSyntax member) => member switch
     {
         BaseTypeDeclarationSyntax type => type.Identifier.ValueText,
+        EnumMemberDeclarationSyntax enumMember => enumMember.Identifier.ValueText,
         MethodDeclarationSyntax method => method.Identifier.ValueText,
         PropertyDeclarationSyntax prop => prop.Identifier.ValueText,
         EventDeclarationSyntax ev => ev.Identifier.ValueText,
@@ -353,7 +366,7 @@ public sealed partial class WorkspaceHost
         node is TypeDeclarationSyntax or EnumDeclarationSyntax or BaseNamespaceDeclarationSyntax;
 
     private static (string Updated, string? Error) ApplyScopedTextPatch(
-        SourceText source, SyntaxNode? scopeNode, int? startLine, int? endLine, string oldText, string newText)
+        SourceText source, string relFile, SyntaxNode? root, SyntaxNode? scopeNode, int? startLine, int? endLine, string oldText, string newText, int? lineHint = null)
     {
         string full = source.ToString();
         int spanStart = 0;
@@ -389,7 +402,13 @@ public sealed partial class WorkspaceHost
         if (first < 0)
         {
             string lineEnding = full.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
-            return TryApplyIndentTolerantPatch(full, spanStart, scopeSlice, oldText, newText, lineEnding);
+            (string updatedIndent, string? indentErr) =
+                TryApplyIndentTolerantPatch(full, spanStart, scopeSlice, oldText, newText, lineEnding);
+            if (indentErr is not null && indentErr.StartsWith("arguments.oldText was not found", StringComparison.Ordinal))
+            {
+                return ("", BuildOldTextMissError(source, relFile, root, scopeNode, startLine, scopeSlice, spanStart, oldText, lineHint));
+            }
+            return (updatedIndent, indentErr);
         }
 
         int second = scopeSlice.IndexOf(effectiveOld, first + Math.Max(effectiveOld.Length, 1), StringComparison.Ordinal);

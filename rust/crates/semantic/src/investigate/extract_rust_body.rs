@@ -44,6 +44,7 @@ impl<'a> RustExtractor<'a> {
                         attrs: Vec::new(),
                         exits: ExitCounts::default(),
                         test: in_test,
+                        is_pub: false,
                     });
                     if let Some(body) = node.child_by_field_name("body") {
                         let saved = std::mem::take(&mut self.local_types);

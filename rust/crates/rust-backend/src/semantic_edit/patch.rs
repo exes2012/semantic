@@ -103,6 +103,51 @@ pub(super) fn reindent_relative_patch(
     out
 }
 
+pub(super) fn apply_line_range_edit(
+    full: &str,
+    start_line: usize,
+    end_line: usize,
+    position: Option<&str>,
+    code: &str,
+    line_ending: &str,
+) -> Result<String, String> {
+    let pos = position.unwrap_or("replace");
+    match pos {
+        "replace" => apply_line_range_replace(full, start_line, end_line, code, line_ending),
+        "insert_after" | "after" => {
+            let lines: Vec<&str> = full.lines().collect();
+            if start_line == 0 || end_line < start_line || end_line > lines.len() {
+                return Err(format!("Target line range {start_line}-{end_line} is out of bounds."));
+            }
+            let indent = leading_indent(lines[start_line - 1]);
+            let block = reindent_block(code, &indent, line_ending);
+            insert_after_lines(full, end_line, &block, line_ending)
+        }
+        "insert_before" | "before" => {
+            let lines: Vec<&str> = full.lines().collect();
+            if start_line == 0 || end_line < start_line || start_line > lines.len() {
+                return Err(format!("Target line range {start_line}-{end_line} is out of bounds."));
+            }
+            let indent = leading_indent(lines[start_line - 1]);
+            let block = reindent_block(code, &indent, line_ending);
+            let (byte_start, _) = line_span_to_bytes(full, start_line, start_line)?;
+            let mut out = String::with_capacity(full.len() + block.len() + 8);
+            out.push_str(&full[..byte_start]);
+            out.push_str(&block);
+            out.push_str(line_ending);
+            out.push_str(line_ending);
+            out.push_str(&full[byte_start..]);
+            Ok(out)
+        }
+        "add_member" | "append_member" | "append" => {
+            insert_inside_braced_block(full, start_line, end_line, code, line_ending)
+        }
+        other => Err(format!(
+            "Unsupported edit position '{other}'. Use: replace, add_member, insert_before, insert_after."
+        )),
+    }
+}
+
 pub(super) fn apply_line_range_replace(
     full: &str,
     start_line: usize,

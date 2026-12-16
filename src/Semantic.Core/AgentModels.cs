@@ -210,6 +210,7 @@ internal sealed class ResultPageJsonConverter<T> : JsonConverter<ResultPage<T>>
 /// <param name="Area">Other files of the folder, attached to the first exactly named type hit.</param>
 /// <param name="Signature">Compact declaration signature (modifiers, return type, parameters or base types).</param>
 /// <param name="Members">Optional compact member signatures for matched types.</param>
+/// <param name="EndLine">Optional 1-based declaration end line.</param>
 public sealed record SymbolHit(
     string Handle,
     string Id,
@@ -220,7 +221,8 @@ public sealed record SymbolHit(
     IReadOnlyList<string>? Parts = null,
     SymbolArea? Area = null,
     string? Signature = null,
-    IReadOnlyList<string>? Members = null);
+    IReadOnlyList<string>? Members = null,
+    int? EndLine = null);
 
 /// <summary>The folder around a found type.</summary>
 /// <param name="Dir">Folder, relative to the solution.</param>

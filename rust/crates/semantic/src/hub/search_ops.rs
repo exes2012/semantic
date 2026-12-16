@@ -17,6 +17,8 @@ use super::search_kind::{
     count_result_items, is_rust_identifier, lookup_rust_module_items,
     merge_module_items_into_result, symbol_kinds_allows_module, AutoKindDecision, BatchSearchQuery,
 };
+#[path = "search_body.rs"]
+mod search_body;
 use super::{str_param, WorkspaceContext};
 
 impl WorkspaceContext {
@@ -162,6 +164,7 @@ impl WorkspaceContext {
             if let Some(ref d) = auto_decision {
                 annotate_auto_result(&mut res, &d.auto_line(false), d.kind.as_str());
             }
+            search_body::maybe_warmup_fact_index_for_search(self, &params, kind, &res);
             return res;
         }
 
@@ -175,6 +178,7 @@ impl WorkspaceContext {
             if let Some(ref d) = auto_decision {
                 annotate_auto_result(&mut res, &d.auto_line(false), d.kind.as_str());
             }
+            search_body::maybe_warmup_fact_index_for_search(self, &params, kind, &res);
             return res;
         }
 
@@ -225,10 +229,12 @@ impl WorkspaceContext {
         let item_count = count_result_items(&res);
         if let Some(ref d) = auto_decision {
             if !res.is_error() && item_count == 0 && d.allow_text_fallback && !has_project_arg {
-                return self.run_symbol_miss_text_fallback(&params, d).await;
+                let fb = self.run_symbol_miss_text_fallback(&params, d).await;
+                search_body::maybe_warmup_fact_index_for_search(self, &params, "text", &fb);
+                return fb;
             }
             if (want_body || want_context) && !res.is_error() {
-                self.enrich_symbol_search_snippets(
+                search_body::enrich_symbol_search_snippets(
                     ctx_arc,
                     &mut res,
                     want_body,
@@ -239,15 +245,19 @@ impl WorkspaceContext {
             }
             if !res.is_error() {
                 annotate_auto_result(&mut res, &d.auto_line(false), "symbol");
+                search_body::attach_auto_short_bodies(self, &params, &mut res);
             }
+            search_body::maybe_warmup_fact_index_for_search(self, &params, "symbol", &res);
             return res;
         }
 
         if (want_body || want_context) && !res.is_error() {
-            self.enrich_symbol_search_snippets(ctx_arc, &mut res, want_body, context_lines, max_lines)
+            search_body::enrich_symbol_search_snippets(ctx_arc, &mut res, want_body, context_lines, max_lines)
                 .await;
         }
         append_explicit_symbol_miss_hint(&mut res, &raw_query);
+        search_body::attach_auto_short_bodies(self, &params, &mut res);
+        search_body::maybe_warmup_fact_index_for_search(self, &params, "symbol", &res);
         res
     }
 
@@ -344,105 +354,6 @@ impl WorkspaceContext {
         .await
         .unwrap_or_default();
         merge_module_items_into_result(params, res, raw_query, found_modules)
-    }
-
-    async fn enrich_symbol_search_snippets(
-        &self,
-        ctx_arc: &Arc<WorkspaceContext>,
-        res: &mut AgentResult,
-        want_body: bool,
-        context_lines: usize,
-        max_lines: usize,
-    ) {
-        let Some(Value::Object(ref mut data)) = res.data else {
-            return;
-        };
-        let Some(items) = data.get_mut("items").and_then(Value::as_array_mut) else {
-            return;
-        };
-        if items.is_empty() {
-            return;
-        }
-
-        let max_enrich = items.len().min(5);
-        let mut set: JoinSet<(usize, Option<String>)> = JoinSet::new();
-        for (idx, item) in items.iter().take(max_enrich).enumerate() {
-            let file = item
-                .get("file")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let line = item.get("line").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let handle = item
-                .get("handle")
-                .or_else(|| item.get("id"))
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            let ctx = Arc::clone(ctx_arc);
-
-            set.spawn(async move {
-                let snippet = if want_body {
-                    let target = handle
-                        .filter(|h| !h.is_empty())
-                        .unwrap_or_else(|| format!("{file}:{line}"));
-                    let body_res = ctx
-                        .handle_read_single(json!({
-                            "target": target,
-                            "view": "body",
-                            "budget": 1_800,
-                        }))
-                        .await;
-                    body_res
-                        .data
-                        .as_ref()
-                        .and_then(|d| {
-                            d.get("body")
-                                .or_else(|| d.get("content"))
-                                .and_then(Value::as_str)
-                        })
-                        .map(|s| clip_lines(s, max_lines))
-                } else if !file.is_empty() && line > 0 {
-                    let start = line.saturating_sub(context_lines).max(1);
-                    let end = line + context_lines;
-                    let range_res = ctx
-                        .handle_read_single(json!({
-                            "target": format!("{file}:{start}-{end}"),
-                            "budget": 1_200,
-                        }))
-                        .await;
-                    range_res
-                        .data
-                        .as_ref()
-                        .and_then(|d| d.get("content").and_then(Value::as_str))
-                        .map(ToString::to_string)
-                } else {
-                    None
-                };
-                (idx, snippet)
-            });
-        }
-
-        let mut collected: Vec<(usize, String)> = Vec::new();
-        while let Some(joined) = set.join_next().await {
-            if let Ok((idx, Some(snip))) = joined {
-                if !snip.trim().is_empty() {
-                    collected.push((idx, snip));
-                }
-            }
-        }
-        collected.sort_by_key(|(idx, _)| *idx);
-
-        let mut used_chars = 0usize;
-        const MAX_ENRICH_CHARS: usize = 5_500;
-        for (idx, snip) in collected {
-            if used_chars > 0 && used_chars + snip.len() > MAX_ENRICH_CHARS {
-                break;
-            }
-            used_chars += snip.len();
-            if let Some(Value::Object(ref mut obj)) = items.get_mut(idx) {
-                obj.insert("snippet".to_string(), Value::String(snip));
-            }
-        }
     }
 
     fn filter_symbol_search_exclude_tests(&self, mut res: AgentResult) -> AgentResult {
@@ -736,18 +647,6 @@ pub(super) fn dispatch_build_log_search(scope: &str, params: &Value) -> AgentRes
         .unwrap_or(0);
     search_build_log(scope, query, is_regex, context_lines, limit, offset)
 }
-
-pub(super) fn clip_lines(text: &str, max_lines: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= max_lines {
-        text.to_string()
-    } else {
-        let mut out = lines[..max_lines].join("\n");
-        out.push_str(&format!("\n... (+{} lines)", lines.len() - max_lines));
-        out
-    }
-}
-
 
 pub(super) fn symbol_match_rank(item: &Value, query_lower: &str) -> u8 {
     let Some(name) = item.get("name").and_then(Value::as_str) else {

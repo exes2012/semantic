@@ -14,7 +14,7 @@ pub(crate) enum OccurrenceSelector {
 
 pub(crate) struct TsEditSpec {
     pub(crate) target: String,
-    pub(crate) position: String,
+    pub(crate) explicit_pos: Option<String>,
     pub(crate) code: String,
     pub(crate) old_text: Option<String>,
     pub(crate) new_text: Option<String>,
@@ -150,24 +150,21 @@ pub(crate) fn parse_ts_edit_specs(
 }
 
 fn parse_single_spec(op: &str, target: &str, obj: &Value) -> Result<TsEditSpec, String> {
-    let mut position = obj_or_args_str(obj, "position")
+    let raw_pos = obj_or_args_str(obj, "position")
         .or_else(|| obj_or_args_str(obj, "action"))
-        .unwrap_or(if op == "add_member" {
-            "add_member"
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let explicit_pos = raw_pos.or_else(|| {
+        if op == "add_member" {
+            Some("add_member".to_string())
         } else {
-            "replace"
-        })
-        .trim()
-        .to_ascii_lowercase();
-    if position.is_empty() {
-        position = if op == "add_member" {
-            "add_member".to_string()
-        } else {
-            "replace".to_string()
-        };
-    }
+            None
+        }
+    });
     let create = obj_or_args_bool(obj, "create", false)
-        || matches!(position.as_str(), "create" | "create_file")
+        || explicit_pos
+            .as_deref()
+            .is_some_and(|p| matches!(p, "create" | "create_file"))
         || op == "create_file";
     let overwrite = obj_or_args_bool(obj, "overwrite", false);
     let old_text = obj_or_args_str(obj, "oldText")
@@ -202,7 +199,7 @@ fn parse_single_spec(op: &str, target: &str, obj: &Value) -> Result<TsEditSpec, 
 
     Ok(TsEditSpec {
         target: target.to_string(),
-        position,
+        explicit_pos,
         code: code_opt.unwrap_or_default(),
         old_text,
         new_text,
@@ -231,7 +228,7 @@ struct TsSliceLine<'a> {
 
 pub(crate) fn apply_patch_enhanced(
     full: &str,
-    span_lines: Option<(usize, usize)>,
+    ctx: &crate::refactor_symbol_edit::TsPatchContext<'_>,
     old_text: &str,
     new_text: &str,
     occurrence: OccurrenceSelector,
@@ -240,7 +237,7 @@ pub(crate) fn apply_patch_enhanced(
     if old_text.is_empty() {
         return Err("oldText must not be empty.".to_string());
     }
-    let (byte_start, byte_end) = match span_lines {
+    let (byte_start, byte_end) = match ctx.span_lines {
         Some((s, e)) => ts_line_span_to_bytes(full, s, e)?,
         None => (0, full.len()),
     };
@@ -264,7 +261,15 @@ pub(crate) fn apply_patch_enhanced(
     }
 
     if matches.is_empty() {
-        return Err("arguments.oldText was not found inside the target scope.".to_string());
+        let base_line_1based = ctx.span_lines.map_or(1, |(s, _)| s.max(1));
+        return Err(crate::refactor_symbol_edit::format_ts_old_text_miss_error(
+            full,
+            ctx,
+            slice,
+            base_line_1based,
+            old_text,
+            line_hint,
+        ));
     }
 
     match occurrence {

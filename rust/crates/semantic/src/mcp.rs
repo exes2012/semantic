@@ -216,6 +216,11 @@ pub async fn handle_tool_call_with_cache(
         .map(PathBuf::from);
     let is_questions_read = name.eq_ignore_ascii_case("read")
         && arguments.get("questions").is_some_and(|v| !v.is_null());
+    let guidance_session = if name.eq_ignore_ascii_case("read") && !is_questions_read {
+        Some(SessionWorkingSet::extract_session_id(&arguments))
+    } else {
+        None
+    };
     let dedup_req = if is_questions_read {
         None
     } else {
@@ -223,10 +228,21 @@ pub async fn handle_tool_call_with_cache(
             SessionWorkingSet::parse_read_request(name, &mut arguments, &primary_root)
         })
     };
+    if let (Some(sess), Value::Object(ref mut map)) = (guidance_session, &mut arguments) {
+        if cache.is_some() {
+            if use_json {
+                map.insert(crate::hub::GUIDANCE_SKIP_KEY.to_string(), json!(true));
+            } else if !map.contains_key("targets")
+                && !map.get("target").is_some_and(Value::is_array)
+            {
+                map.insert(crate::hub::GUIDANCE_SESSION_KEY.to_string(), json!(sess));
+            }
+        }
+    }
 
     let started = std::time::Instant::now();
     let telemetry_params = arguments.clone();
-    let result = if let (Some(c), Some(ref req)) = (cache, &dedup_req) {
+    let mut result = if let (Some(c), Some(ref req)) = (cache, &dedup_req) {
         if let Some(mut hit) = c.try_hit(req) {
             let effective_root = explicit_ws.as_deref().unwrap_or(&primary_root);
             hub.attach_completed_bg_verify(effective_root, &mut hit);
@@ -279,6 +295,7 @@ pub async fn handle_tool_call_with_cache(
     );
 
     let mut text = if use_json {
+        crate::hub::strip_guidance_fields(&mut result);
         if needs_feedback_hint {
             let mut val = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
             if let Value::Object(ref mut map) = val {

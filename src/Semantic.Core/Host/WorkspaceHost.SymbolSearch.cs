@@ -36,7 +36,7 @@ public sealed partial class WorkspaceHost
             string[]? parts = snapshot.PartFilesByDocId.GetValueOrDefault(record.DocId);
             string sig = FormatCompactSymbolSignature(record);
             candidates.Add((new SymbolHit(record.Handle, record.DocId, record.Kind, record.DisplayName,
-                record.File, record.StartLine, parts, Signature: sig), score, depth));
+                record.File, record.StartLine, parts, Signature: sig, EndLine: record.EndLine), score, depth));
         }
 
         List<SymbolHit> all = candidates

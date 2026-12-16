@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::backend::RustWorkspaceBackend;
-use crate::syntax::{extract_block_range_at_line, parse_declarations};
+use crate::syntax::{extract_block_range_at_line, find_by_name, parse_declarations};
 use crate::uri::{is_inside_workspace, normalize_path, path_key, resolve_existing_file};
 
 use super::spec::{
@@ -220,7 +220,31 @@ impl RustWorkspaceBackend {
             }
         }
 
-        // 3. Symbol target (`rs:...`, `file.rs::Symbol`, `Type::method`, bare symbol).
+        // 3a. In-memory `<file>::<Symbol>` from an earlier edit/create in the same batch.
+        if !target.starts_with("rs:") {
+            if let Some((file_part, sym_part)) = target.split_once("::") {
+                if let Some(full) = self.resolve_working_or_disk_file(file_part, working) {
+                    let key = path_key(&full);
+                    if let Some(wf) = working.get(&key) {
+                        let sym_q = sym_part.trim();
+                        let decls = parse_declarations(&wf.current);
+                        let found = find_by_name(&decls, sym_q).cloned().ok_or_else(|| {
+                            format!("Edit target not found: '{target}'.")
+                        })?;
+                        return Ok(ResolvedRustEditTarget {
+                            full_path: full,
+                            rel_path: wf.rel_path.clone(),
+                            explicit_range: None,
+                            span_lines: Some((found.start_line, found.end_line)),
+                            kind: Some(found.kind),
+                            symbol_name: Some(found.name),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3b. Symbol target (`rs:...`, `file.rs::Symbol`, `Type::method`, bare symbol).
         let Some(sym) = self.resolve_symbol_target(target).await else {
             return Err(format!("Edit target not found: '{target}'."));
         };
@@ -229,9 +253,19 @@ impl RustWorkspaceBackend {
             // Re-parse in-memory edited text so batch edits to the same file see updated line spans.
             let decls = parse_declarations(&wf.current);
             let want_kind = sym.syntax_decl.as_ref().map(|d| d.kind.as_str());
-            if let Some(d) = decls
-                .iter()
-                .find(|d| d.name == sym.name && want_kind.is_none_or(|k| d.kind == k))
+            let qualified = sym
+                .syntax_decl
+                .as_ref()
+                .and_then(|d| d.container.as_deref())
+                .map(|c| format!("{c}::{}", sym.name));
+            if let Some(d) = qualified
+                .as_deref()
+                .and_then(|q| find_by_name(&decls, q))
+                .or_else(|| {
+                    decls
+                        .iter()
+                        .find(|d| d.name == sym.name && want_kind.is_none_or(|k| d.kind == k))
+                })
             {
                 (d.start_line, d.end_line, Some(d.kind.clone()))
             } else {
