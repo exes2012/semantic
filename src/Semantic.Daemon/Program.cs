@@ -23,6 +23,7 @@ string slnPath = args.ElementAtOrDefault(0)
     ?? throw new InvalidOperationException("No solution specified. Pass a .sln path or set SEMANTIC_SLN.");
 slnPath = Path.GetFullPath(slnPath);
 string? configuration = args.Skip(1).FirstOrDefault(a => !a.StartsWith("--", StringComparison.Ordinal));
+bool allowAutoRestore = !args.Any(a => string.Equals(a, "--no-auto-restore", StringComparison.OrdinalIgnoreCase));
 string slnHash = DaemonRegistry.HashSolution(slnPath);
 
 using DaemonInstanceLock? instanceLock = DaemonInstanceLock.TryAcquire(slnHash);
@@ -51,7 +52,7 @@ DaemonStartup.MarkLoading(slnPath, Environment.ProcessId);
 WorkspaceHost host;
 try
 {
-    host = await WorkspaceHost.LoadAsync(slnPath, configuration, shutdownCts.Token);
+    host = await WorkspaceHost.LoadAsync(slnPath, configuration, allowAutoRestore, shutdownCts.Token);
 }
 catch
 {

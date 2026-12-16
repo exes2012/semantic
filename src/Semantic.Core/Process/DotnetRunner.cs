@@ -8,6 +8,16 @@ internal readonly record struct DotnetRunOutcome(
     bool TimedOut,
     bool PipeForceClosed);
 
+internal readonly record struct DotnetSoftRunOutcome(
+    bool StillRunning,
+    DotnetRunOutcome? Completed,
+    string? PartialOutput,
+    List<string>? PartialImportant,
+    double ElapsedSeconds,
+    TimeSpan HardTimeout,
+    RunningProcessHandle? BackgroundHandle,
+    string? TrxPath);
+
 internal static class DotnetRunner
 {
     public static async Task<(int ExitCode, List<string> Important, string Output)> RunAsync(
@@ -23,6 +33,7 @@ internal static class DotnetRunner
         string verb, string target, string configuration, bool rebuild, string? filter, CancellationToken ct,
         bool noRestore = false, bool noBuild = false, int? timeoutSeconds = null)
     {
+        using IDisposable? solutionLock = await SolutionBuildLock.AcquireAsync(target, ct).ConfigureAwait(false);
         using IDisposable runnerLease = await RunnerConcurrencyGate.AcquireAsync(ct).ConfigureAwait(false);
         string? trxPath = verb == "test"
             ? Path.Combine(Path.GetTempPath(), $"semantic-{Guid.NewGuid():N}.trx") : null;
@@ -30,17 +41,65 @@ internal static class DotnetRunner
         TimeSpan timeout = BoundedProcessRunner.ResolveTimeout(timeoutSeconds);
         TimeSpan pipeGrace = BoundedProcessRunner.ResolvePipeGrace();
         BoundedProcessResult run = await BoundedProcessRunner.RunAsync(psi, timeout, pipeGrace, ct).ConfigureAwait(false);
+        return FinalizeRunOutcome(run, trxPath);
+    }
+
+    public static async Task<DotnetSoftRunOutcome> RunSoftBoundedAsync(
+        string verb, string target, string configuration, bool rebuild, string? filter, CancellationToken ct,
+        bool noRestore = false, bool noBuild = false, int? timeoutSeconds = null, TimeSpan? softTimeoutOverride = null)
+    {
+        IDisposable? solutionLock = await SolutionBuildLock.AcquireAsync(target, ct).ConfigureAwait(false);
+        IDisposable? runnerLease = null;
+        try
+        {
+            runnerLease = await RunnerConcurrencyGate.AcquireAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            solutionLock?.Dispose();
+            throw;
+        }
+
+        string? trxPath = verb == "test"
+            ? Path.Combine(Path.GetTempPath(), $"semantic-{Guid.NewGuid():N}.trx") : null;
+        ProcessStartInfo psi = CreateStartInfo(verb, target, configuration, rebuild, trxPath, filter, noRestore, noBuild);
+        TimeSpan hardTimeout = BoundedProcessRunner.ResolveTimeout(timeoutSeconds);
+        TimeSpan softTimeout = softTimeoutOverride ?? BoundedProcessRunner.ResolveSoftTimeout();
+        TimeSpan pipeGrace = BoundedProcessRunner.ResolvePipeGrace();
+
+        SoftBoundedProcessResult soft = await BoundedProcessRunner.RunSoftBoundedAsync(
+            psi, softTimeout, hardTimeout, pipeGrace, runnerLease, solutionLock, ct).ConfigureAwait(false);
+
+        if (soft.StillRunning)
+        {
+            string partial = soft.PartialOutput ?? string.Empty;
+            return new DotnetSoftRunOutcome(
+                StillRunning: true,
+                Completed: null,
+                PartialOutput: partial,
+                PartialImportant: ExtractImportantLines(partial),
+                ElapsedSeconds: soft.ElapsedSeconds,
+                HardTimeout: hardTimeout,
+                BackgroundHandle: soft.Handle,
+                TrxPath: trxPath);
+        }
+
+        DotnetRunOutcome completed = FinalizeRunOutcome(soft.Completed!.Value, trxPath);
+        return new DotnetSoftRunOutcome(
+            StillRunning: false,
+            Completed: completed,
+            PartialOutput: null,
+            PartialImportant: null,
+            ElapsedSeconds: soft.ElapsedSeconds,
+            HardTimeout: hardTimeout,
+            BackgroundHandle: null,
+            TrxPath: null);
+    }
+
+    public static DotnetRunOutcome FinalizeRunOutcome(BoundedProcessResult run, string? trxPath)
+    {
         string output = run.Output;
-        List<string> important = output.Split('\n').Select(line => line.Trim()).Where(line =>
-            line.Contains(": error ", StringComparison.OrdinalIgnoreCase) ||
-            line.Contains(": warning ", StringComparison.OrdinalIgnoreCase) ||
-            line.Contains("Warning(s)", StringComparison.OrdinalIgnoreCase) ||
-            line.Contains("Error(s)", StringComparison.OrdinalIgnoreCase) ||
-            line.Contains("Build succeeded", StringComparison.OrdinalIgnoreCase) ||
-            line.Contains("Build FAILED", StringComparison.OrdinalIgnoreCase) ||
-            line.Contains("Passed!", StringComparison.OrdinalIgnoreCase) ||
-            line.Contains("Failed!", StringComparison.OrdinalIgnoreCase) ||
-            line.Contains("Time Elapsed", StringComparison.OrdinalIgnoreCase)).Distinct().Take(100).ToList();
+        List<string> important = ExtractImportantLines(output);
         if (trxPath is not null && File.Exists(trxPath))
         {
             important.InsertRange(0, ParseTrxFailures(trxPath));
@@ -59,6 +118,18 @@ internal static class DotnetRunner
         }
         return new DotnetRunOutcome(run.ExitCode, important, output, run.TimedOut, run.PipeForceClosed);
     }
+
+    public static List<string> ExtractImportantLines(string output) =>
+        output.Split('\n').Select(line => line.Trim()).Where(line =>
+            line.Contains(": error ", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains(": warning ", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("Warning(s)", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("Error(s)", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("Build succeeded", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("Build FAILED", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("Passed!", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("Failed!", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("Time Elapsed", StringComparison.OrdinalIgnoreCase)).Distinct().Take(100).ToList();
 
     public static IReadOnlyList<string> ParseTrxFailures(string path)
     {

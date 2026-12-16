@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 
+use rust_backend::bg_build::BgBuildReport;
 use rust_backend::bg_verify::{BgVerifyManager, BgVerifyReport, DEFAULT_BG_VERIFY_DEBOUNCE_MS};
 use serde_json::{json, Value};
 
@@ -206,11 +207,67 @@ pub fn attach_report(res: &mut AgentResult, report: BgVerifyReport) {
     }
 }
 
-/// Renders `data["bgVerify"]` (if present) into compact text output.
-pub fn append_bg_verify_notice(data: &Value, out: &mut String) {
-    let Some(bg) = data.get("bgVerify").and_then(Value::as_object) else {
+/// Attaches completed soft-timeout background build reports onto `res.data["bgBuilds"]` (merging with any existing entries).
+pub fn attach_bg_builds(res: &mut AgentResult, reports: Vec<BgBuildReport>) {
+    if reports.is_empty() {
         return;
-    };
+    }
+    let vals: Vec<Value> = reports.into_iter().map(|r| r.to_json()).collect();
+    attach_bg_build_values(res, vals);
+}
+
+/// Attaches raw JSON background build report objects onto `res.data["bgBuilds"]` (merging with any existing entries).
+pub fn attach_bg_build_values(res: &mut AgentResult, mut vals: Vec<Value>) {
+    if vals.is_empty() {
+        return;
+    }
+    match res.data {
+        Some(Value::Object(ref mut map)) => {
+            if let Some(Value::Array(existing)) = map.get_mut("bgBuilds") {
+                existing.append(&mut vals);
+            } else {
+                map.insert("bgBuilds".to_string(), Value::Array(vals));
+            }
+        }
+        None => {
+            res.data = Some(json!({ "bgBuilds": vals }));
+        }
+        Some(_) => {}
+    }
+}
+
+/// Renders `data["bgVerify"]` and `data["bgBuilds"]` (if present) into compact text output.
+pub fn append_bg_verify_notice(data: &Value, out: &mut String) {
+    if let Some(bg) = data.get("bgVerify").and_then(Value::as_object) {
+        render_bg_verify_object(bg, out);
+    }
+    if let Some(builds) = data.get("bgBuilds").and_then(Value::as_array) {
+        for b in builds {
+            let timed_out = b.get("timedOut").and_then(Value::as_bool).unwrap_or(false);
+            let exit = b.get("exitCode").and_then(Value::as_i64).unwrap_or(0);
+            let summary = b
+                .get("summary")
+                .and_then(Value::as_str)
+                .or_else(|| b.get("label").and_then(Value::as_str))
+                .unwrap_or("background build finished");
+            let artifact = b.get("artifact").and_then(Value::as_str).unwrap_or("");
+            let tag = if timed_out {
+                "BG BUILD TIMED OUT"
+            } else if exit != 0 {
+                "BG BUILD FAILED"
+            } else {
+                "BG BUILD FINISHED"
+            };
+            if artifact.is_empty() {
+                out.push_str(&format!("\n{tag}: {summary}"));
+            } else {
+                out.push_str(&format!("\n{tag}: {summary} [LOG: {artifact}]"));
+            }
+        }
+    }
+}
+
+fn render_bg_verify_object(bg: &serde_json::Map<String, Value>, out: &mut String) {
     let status = bg.get("status").and_then(Value::as_str).unwrap_or("ok");
     let label = bg.get("editLabel").and_then(Value::as_str).unwrap_or("previous edit");
     let dur = bg

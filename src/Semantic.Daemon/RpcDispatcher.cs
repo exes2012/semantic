@@ -1,6 +1,8 @@
 #pragma warning disable CA1502, CA1506 // RPC dispatcher maps JSON params onto the 8 WorkspaceHost tools plus health/shutdown.
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Semantic.Core;
+using Semantic.Core.Process;
 
 namespace Semantic.Daemon;
 
@@ -24,7 +26,7 @@ internal sealed class RpcDispatcher
     ];
     private static readonly string[] _cleanupExtraKeys = ["title", "diagnosticId", "code"];
     private static readonly string[] _verifyExtraKeys = ["severity", "code", "targets"];
-    private static readonly string[] _buildExtraKeys = ["filter", "noRestore", "noBuild"];
+    private static readonly string[] _buildExtraKeys = ["filter", "noRestore", "noBuild", "timeoutSec"];
     private static readonly string[] _workspaceExtraKeys = ["since"];
 
     private readonly WorkspaceHost _host;
@@ -47,7 +49,7 @@ internal sealed class RpcDispatcher
 
         if (method == "health")
         {
-            var health = new AgentResult("ok", "Daemon is warm.", new
+            var health = AttachCompletedBackgroundBuilds(new AgentResult("ok", "Daemon is warm.", new
             {
                 status = "warm",
                 ready = true,
@@ -60,9 +62,11 @@ internal sealed class RpcDispatcher
                 warnings = _host.LoadWarnings.Count,
                 unresolvedProjects = _host.UnresolvedProjects,
                 degraded = _host.Degraded,
+                autoRestore = _host.AutoRestore,
+                activeBgBuilds = _host.ActiveBackgroundBuildCount,
                 projects = _host.ProjectCount,
                 epoch = _host.SolutionEpoch,
-            }, new VersionStamp(_host.SolutionEpoch), Degraded: _host.Degraded);
+            }, new VersionStamp(_host.SolutionEpoch), Degraded: _host.Degraded));
             return (new RpcResponse(request.Id, Result: health), false);
         }
 
@@ -76,6 +80,11 @@ internal sealed class RpcDispatcher
 
         try
         {
+            if (_host.DeferredAutoRestore && !IsPreviewCall(method, p))
+            {
+                await _host.EnsureAutoRestoredIfDeferredAsync(ct).ConfigureAwait(false);
+            }
+
             AgentResult? result = method switch
             {
                 "workspace" => await _host.WorkspaceAsync(BuildWorkspaceRequest(p), ct).ConfigureAwait(false),
@@ -92,7 +101,7 @@ internal sealed class RpcDispatcher
             if (result is null)
                 return (new RpcResponse(request.Id, Error: new RpcError(-32601, $"Unknown method '{request.Method}'.")), false);
 
-            return (new RpcResponse(request.Id, Result: result), false);
+            return (new RpcResponse(request.Id, Result: AttachCompletedBackgroundBuilds(result)), false);
         }
 #pragma warning disable CA1031 // RPC boundary converts unhandled exceptions into JSON-RPC error responses without killing the daemon.
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -101,6 +110,42 @@ internal sealed class RpcDispatcher
             return (new RpcResponse(request.Id, Result: AgentResult.Error($"{method} failed: {ex.Message}")), false);
         }
 #pragma warning restore CA1031
+    }
+
+    private AgentResult AttachCompletedBackgroundBuilds(AgentResult result)
+    {
+        IReadOnlyList<BackgroundBuildReport> completed = _host.DrainCompletedBackgroundBuilds();
+        if (completed.Count == 0)
+        {
+            return result;
+        }
+        JsonNode? bgNode = JsonSerializer.SerializeToNode(completed, ToolJson.WireOptions);
+        if (result.Data is null)
+        {
+            return result with { Data = new { bgBuilds = completed } };
+        }
+        JsonNode? dataNode = JsonSerializer.SerializeToNode(result.Data, ToolJson.WireOptions);
+        if (dataNode is JsonObject obj)
+        {
+            obj["bgBuilds"] = bgNode;
+            return result with { Data = obj };
+        }
+        return result;
+    }
+
+    private static bool IsPreviewCall(string method, JsonElement p)
+    {
+        if (method is not ("refactor" or "cleanup"))
+        {
+            return false;
+        }
+        string? op = (Str(p, "operation") ?? Str(p, "action"))?.Trim().ToLowerInvariant();
+        if (op is "commit" or "undo")
+        {
+            return false;
+        }
+        string? mode = Str(p, "mode")?.Trim().ToLowerInvariant();
+        return mode is not ("apply" or "commit");
     }
 
     private static JsonElement UnwrapParams(JsonElement? raw)

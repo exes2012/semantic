@@ -19,9 +19,17 @@ impl Hub {
     // ---------------- Hub-Level Workspace Tool ----------------
 
     pub(super) async fn handle_workspace(&self, mut params: Value) -> AgentResult {
-        let action = str_param(&params, "action")
-            .unwrap_or("status")
-            .to_ascii_lowercase();
+        let has_feedback_payload = params
+            .get("arguments")
+            .and_then(|a| a.get("message"))
+            .or_else(|| params.get("message"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let action = match str_param(&params, "action") {
+            Some(a) => a.to_ascii_lowercase(),
+            None if has_feedback_payload => "feedback".to_string(),
+            None => "status".to_string(),
+        };
         let target = str_param(&params, "target").map(ToOwned::to_owned);
         let primary = self.primary_context();
 
@@ -61,9 +69,24 @@ impl Hub {
             "solutions" | "units" => self.build_solutions_result(&ctx),
             "worktrees" => self.build_worktrees_result(&ctx),
             "open" | "switch" => {
-                let (res, evicted) = self.handle_workspace_open_sync(target.as_deref());
+                let (mut res, evicted) = self.handle_workspace_open_sync(target.as_deref());
                 for old in evicted {
                     old.shutdown().await;
+                }
+                if !res.is_error() {
+                    let opened = self.primary_context();
+                    let mut probed_any = false;
+                    for unit in &opened.units {
+                        if unit.kind.is_dotnet() && opened.is_unit_warm_fast(unit) {
+                            let _ = opened.is_unit_warm(unit).await;
+                            probed_any = true;
+                        }
+                    }
+                    if probed_any {
+                        let refreshed = self.build_solutions_result(&opened);
+                        res.data = refreshed.data;
+                        res.degraded = refreshed.degraded;
+                    }
                 }
                 res
             }
@@ -105,6 +128,8 @@ impl Hub {
                     .forward_single_tool("workspace", params, target.as_deref())
                     .await
             }
+            "crates" => ctx.handle_workspace_crates(params, target.as_deref()).await,
+            "projects" => ctx.handle_workspace_projects(params, target.as_deref()).await,
             "feedback" | "report_friction" => record_agent_feedback(&params, &ctx.anchor.root),
             "telemetry" | "friction" => handle_telemetry_report(&params),
             "shutdown" => self.handle_workspace_shutdown(target.as_deref()).await,
@@ -131,6 +156,22 @@ impl Hub {
             if let Some(found) = report {
                 crate::bg_verify_hook::attach_report(&mut res, found);
             }
+            let mut bg_builds = ctx.drain_completed_bg_builds();
+            if bg_builds.is_empty() && action == "status" && !explicit_ws_requested {
+                bg_builds = rust_backend::bg_build::take_any_completed_bg_builds();
+            }
+            crate::bg_verify_hook::attach_bg_builds(&mut res, bg_builds);
+            let mut remote_bg = ctx.drain_remote_bg_builds().await;
+            if remote_bg.is_empty() && action == "status" && !explicit_ws_requested {
+                let contexts: Vec<Arc<WorkspaceContext>> = {
+                    let guard = self.contexts.read().unwrap_or_else(|e| e.into_inner());
+                    guard.values().map(|e| Arc::clone(&e.ctx)).collect()
+                };
+                for other in contexts {
+                    remote_bg.extend(other.drain_remote_bg_builds().await);
+                }
+            }
+            crate::bg_verify_hook::attach_bg_build_values(&mut res, remote_bg);
         }
         res
     }
@@ -225,6 +266,9 @@ impl Hub {
                 if deg {
                     obj["degraded"] = json!(true);
                 }
+                if let Some(ar) = primary.unit_auto_restore_fast(u) {
+                    obj["autoRestore"] = ar;
+                }
                 obj
             })
             .collect();
@@ -272,10 +316,13 @@ impl Hub {
         let active = primary.active_alias();
         let warm = primary.warm_aliases_fast();
         let worktrees = list_git_worktrees(&primary.anchor);
+        let mut any_degraded = false;
         let units: Vec<Value> = primary
             .units
             .iter()
             .map(|u| {
+                let deg = primary.is_unit_degraded_fast(u);
+                any_degraded |= deg;
                 let mut obj = json!({
                     "alias": u.alias,
                     "kind": u.kind.as_str(),
@@ -285,6 +332,12 @@ impl Hub {
                 });
                 if let Some(ref cfg) = u.configuration {
                     obj["configuration"] = json!(cfg);
+                }
+                if deg {
+                    obj["degraded"] = json!(true);
+                }
+                if let Some(ar) = primary.unit_auto_restore_fast(u) {
+                    obj["autoRestore"] = ar;
                 }
                 obj
             })
@@ -299,7 +352,7 @@ impl Hub {
             anchor_obj["gitCommonRoot"] = json!(common.to_string_lossy());
         }
 
-        AgentResult::ok(
+        let mut res = AgentResult::ok(
             format!("Discovered {} workspace unit(s).", primary.units.len()),
             json!({
                 "anchor": anchor_obj,
@@ -308,8 +361,11 @@ impl Hub {
                 "units": units,
                 "worktrees": worktrees,
                 "warnings": primary.warnings,
+                "degraded": any_degraded,
             }),
-        )
+        );
+        res.degraded = any_degraded;
+        res
     }
 
     pub(super) fn build_worktrees_result(&self, primary: &WorkspaceContext) -> AgentResult {
@@ -453,6 +509,84 @@ impl Hub {
 }
 
 impl WorkspaceContext {
+    pub(super) async fn handle_workspace_crates(
+        &self,
+        params: Value,
+        target: Option<&str>,
+    ) -> AgentResult {
+        let rust_units: Vec<&crate::types::WorkspaceUnit> =
+            self.units.iter().filter(|u| u.kind.is_rust()).collect();
+        if rust_units.is_empty() {
+            return AgentResult::error("No Rust Cargo workspaces discovered in this workspace.");
+        }
+        if let Some(t) = target {
+            if let Some(&u) = rust_units.iter().find(|u| u.alias.eq_ignore_ascii_case(t)) {
+                return self.call_unit(u, "workspace", params).await;
+            }
+        }
+        if rust_units.len() == 1 {
+            return self.call_unit(rust_units[0], "workspace", params).await;
+        }
+        let outcomes = self.fanout_units(&rust_units, "workspace", params).await;
+        let items: Vec<Value> = outcomes
+            .into_iter()
+            .map(|(alias, res)| {
+                json!({
+                    "alias": alias,
+                    "status": res.status,
+                    "summary": res.summary,
+                    "data": res.data,
+                })
+            })
+            .collect();
+        AgentResult::ok(
+            format!("Discovered Rust crates across {} unit(s).", items.len()),
+            json!({ "items": items }),
+        )
+    }
+
+    pub(super) async fn handle_workspace_projects(
+        &self,
+        params: Value,
+        target: Option<&str>,
+    ) -> AgentResult {
+        let all_dotnet: Vec<&crate::types::WorkspaceUnit> =
+            self.units.iter().filter(|u| u.kind.is_dotnet()).collect();
+        if all_dotnet.is_empty() {
+            return AgentResult::error("No C#/.NET solutions or projects discovered in this workspace.");
+        }
+        if let Some(t) = target {
+            if let Some(&u) = all_dotnet.iter().find(|u| u.alias.eq_ignore_ascii_case(t)) {
+                return self.call_unit(u, "workspace", params).await;
+            }
+        }
+        let slns: Vec<&crate::types::WorkspaceUnit> = all_dotnet
+            .iter()
+            .copied()
+            .filter(|u| u.kind == crate::types::WorkspaceUnitKind::Solution)
+            .collect();
+        let targets = if !slns.is_empty() { slns } else { all_dotnet };
+        if targets.len() == 1 {
+            return self.call_unit(targets[0], "workspace", params).await;
+        }
+        let outcomes = self.fanout_units(&targets, "workspace", params).await;
+        let items: Vec<Value> = outcomes
+            .into_iter()
+            .map(|(alias, res)| {
+                json!({
+                    "alias": alias,
+                    "status": res.status,
+                    "summary": res.summary,
+                    "data": res.data,
+                })
+            })
+            .collect();
+        AgentResult::ok(
+            format!("Discovered .NET projects across {} unit(s).", items.len()),
+            json!({ "items": items }),
+        )
+    }
+
     pub(super) fn handle_workspace_select(&self, target: Option<&str>) -> AgentResult {
         let Some(req) = target.map(str::trim).filter(|s| !s.is_empty()) else {
             *self.active_alias.write().unwrap_or_else(|e| e.into_inner()) = None;

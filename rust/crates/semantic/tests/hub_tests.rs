@@ -263,17 +263,37 @@ public sealed class Calculator
         .unwrap()
         .contains("pub fn distance"));
 
-    // 7. Actionable missing-file hint: `src/entities.rs` -> lists `src/entities/mod.rs` & `line.rs`!
-    let missing = hub
+    // 7. Sibling Rust module auto-resolve: `src/entities.rs` -> `src/entities/mod.rs`!
+    let auto_mod = hub
         .dispatch("read", json!({"target": "src/entities.rs", "view": "outline"}))
         .await;
+    assert!(
+        !auto_mod.is_error(),
+        "expected src/entities.rs to auto-resolve to src/entities/mod.rs, got: {}",
+        auto_mod.summary
+    );
+    assert!(
+        auto_mod.summary.contains("resolved from 'src/entities.rs' -> 'src/entities/mod.rs'"),
+        "expected provenance tag, got: {}",
+        auto_mod.summary
+    );
+    assert_eq!(
+        auto_mod.data.as_ref().unwrap()["resolvedTo"].as_str(),
+        Some("src/entities/mod.rs")
+    );
+
+    // 7b. Actionable missing-file hint still applies when directory has no `mod.rs`.
+    fs::create_dir_all(root.join("src/nomod")).unwrap();
+    fs::write(root.join("src/nomod/helper.rs"), "pub fn help() {}\n").unwrap();
+    let missing = hub
+        .dispatch("read", json!({"target": "src/nomod.rs", "view": "outline"}))
+        .await;
     assert!(missing.is_error());
-    assert!(missing.summary.contains("src/entities/"));
+    assert!(missing.summary.contains("src/nomod/"));
     let mdata = missing.data.as_ref().unwrap();
-    assert_eq!(mdata["hasModRs"], true);
+    assert_eq!(mdata["hasModRs"], false);
     let mfiles = mdata["files"].as_array().unwrap();
-    assert!(mfiles.contains(&json!("src/entities/mod.rs")));
-    assert!(mfiles.contains(&json!("src/entities/line.rs")));
+    assert!(mfiles.contains(&json!("src/nomod/helper.rs")));
 }
 
 #[test]

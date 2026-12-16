@@ -17,7 +17,7 @@ impl RustWorkspaceBackend {
             .to_ascii_lowercase();
         let is_combo = matches!(
             action.as_str(),
-            "clippy_test" | "clippy+test" | "check_test" | "verify"
+            "clippy_test" | "clippy+test" | "check_test" | "build_test" | "build+test" | "verify"
         );
         if !is_combo
             && !matches!(
@@ -26,7 +26,7 @@ impl RustWorkspaceBackend {
             )
         {
             return AgentResult::error(format!(
-                "Unsupported Rust build action '{action}'. Supported: check, build, test, clippy, clippy_test, check_test, fmt, fmt_check."
+                "Unsupported Rust build action '{action}'. Supported: check, build, test, clippy, build_test, clippy_test, check_test, fmt, fmt_check."
             ));
         }
 
@@ -90,16 +90,34 @@ impl RustWorkspaceBackend {
         // Strict clippy profile targets production crates (lib/bins) by default so `unwrap_used`
         // catches production footguns without breaking unit/integration tests.
         let all_targets = explicit_all_targets.unwrap_or(is_combo && !strict_lints);
+        let is_check_combo = matches!(action.as_str(), "check_test" | "build_test" | "build+test");
         let deny_warnings = parse_build_bool(
             params,
             "denyWarnings",
-            strict_lints || (is_combo && action != "check_test"),
+            strict_lints || (is_combo && !is_check_combo),
         );
         let lib_only = parse_build_bool(params, "lib", false);
+        let configuration = get_str(params, "configuration")
+            .or_else(|| get_arg_str(params, "configuration"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let release = parse_build_bool(params, "release", false)
+            || configuration.is_some_and(|c| c.eq_ignore_ascii_case("release"));
+        let tests_only = parse_build_bool(params, "tests", false);
+        let workspace_all = parse_build_bool(params, "workspaceMembers", false)
+            || parse_build_bool(params, "allMembers", false);
+        let jobs = parse_build_u64(params, "jobs")
+            .and_then(|j| u32::try_from(j).ok())
+            .filter(|&j| j >= 1);
         let timeout_secs = parse_build_u64(params, "timeoutSec");
+        let soft_timeout_param = parse_build_u64(params, "softTimeoutSec")
+            .map(|s| std::time::Duration::from_secs(s.clamp(1, 600)));
 
         if is_combo {
-            let lint_action = if action == "check_test" { "check" } else { "clippy" };
+            let combo_started = std::time::Instant::now();
+            let soft_total =
+                soft_timeout_param.unwrap_or_else(crate::bg_build::resolve_soft_build_timeout);
+            let lint_action = if is_check_combo { "check" } else { "clippy" };
             let lint_res = run_cargo(
                 &self.inner.workspace_root,
                 CargoRunOptions {
@@ -130,10 +148,24 @@ impl RustWorkspaceBackend {
                     deny_warnings,
                     strict_lints,
                     lib_only: false,
+                    release,
+                    tests_only,
+                    workspace_all,
+                    jobs,
                     timeout_secs,
+                    soft_timeout_override: Some(soft_total),
                 },
             )
             .await;
+            let lint_still_running = lint_res
+                .data
+                .as_ref()
+                .and_then(|d| d.get("stillRunning"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if lint_still_running {
+                return lint_res;
+            }
             let lint_exit = lint_res
                 .data
                 .as_ref()
@@ -144,6 +176,9 @@ impl RustWorkspaceBackend {
                 return lint_res;
             }
 
+            let remaining_soft = soft_total
+                .saturating_sub(combo_started.elapsed())
+                .max(std::time::Duration::from_millis(500));
             let test_res = run_cargo(
                 &self.inner.workspace_root,
                 CargoRunOptions {
@@ -174,7 +209,12 @@ impl RustWorkspaceBackend {
                     deny_warnings: false,
                     strict_lints: false,
                     lib_only,
+                    release,
+                    tests_only,
+                    workspace_all,
+                    jobs,
                     timeout_secs,
+                    soft_timeout_override: Some(remaining_soft),
                 },
             )
             .await;
@@ -227,7 +267,12 @@ impl RustWorkspaceBackend {
                 deny_warnings,
                 strict_lints,
                 lib_only,
+                release,
+                tests_only,
+                workspace_all,
+                jobs,
                 timeout_secs,
+                soft_timeout_override: soft_timeout_param,
             },
         )
         .await

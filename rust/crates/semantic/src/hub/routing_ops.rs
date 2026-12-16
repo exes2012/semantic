@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -212,16 +211,20 @@ impl WorkspaceContext {
         let target = str_param(&params, "target").map(ToOwned::to_owned);
         let action = str_param(&params, "action").map(str::to_ascii_lowercase);
 
-        let mut res = if let Some(unit) =
-            self.infer_build_unit(action.as_deref(), target.as_deref(), &params)
+        let mut res = if let Some(inferred) =
+            self.infer_build_unit(action.as_deref(), target.as_deref(), &params).await
         {
-            // When `target` is purely the unit alias (e.g. `target="rust"` or `target="mcp-roslyn-server"`)
+            let unit = inferred.unit;
+            // When `target` is purely the unit alias (e.g. `target="rust"` or `target="rust::"`)
             // or the workspace Cargo.toml path, strip it before forwarding so backends run the full unit
             // instead of treating the alias or manifest filename as a test filter.
             if let Some(ref raw_t) = target {
                 let is_manifest_root = unit.kind.is_rust()
                     && raw_t.to_ascii_lowercase().ends_with("cargo.toml");
+                let is_empty_alias_prefix = split_known_alias(&self.units, raw_t)
+                    .is_some_and(|(_, rest)| rest.trim().is_empty());
                 if is_manifest_root
+                    || is_empty_alias_prefix
                     || (raw_t.eq_ignore_ascii_case(&unit.alias)
                         && !Self::unit_has_named_subtarget(unit, raw_t))
                 {
@@ -230,7 +233,14 @@ impl WorkspaceContext {
                     }
                 }
             }
-            self.call_unit(unit, "build", params).await
+            let mut r = self.call_unit(unit, "build", params).await;
+            if let Some(reason) = inferred.auto_selected_reason {
+                r.summary.push_str(&format!(" [{reason}]"));
+                if let Some(Value::Object(ref mut map)) = r.data {
+                    map.insert("autoSelectedUnit".to_string(), json!(unit.alias));
+                }
+            }
+            r
         } else {
             self.forward_single_tool("build", params, target.as_deref())
                 .await
@@ -256,181 +266,6 @@ impl WorkspaceContext {
             }
         }
         res
-    }
-
-    /// Infers the intended workspace unit for `build` across multi-unit repos using:
-    /// 1. Explicit `<alias>` / `<alias>::...` or target file extension (`.csproj`/`.sln`/`.toml`)
-    /// 2. Action-specific ecosystems (`clippy`/`check` -> Rust, `restore`/`build_test` -> .NET, `typecheck`/`ngc`/`lint` -> Frontend)
-    /// 3. Crate/project/package name matching (`dxf-service` -> Rust crate, `Semantic.Core` -> .NET project)
-    /// 4. Ecosystem-specific build arguments (`lib`, `testTarget`, `filters`, `allTargets` -> Rust; `noRestore`/`noBuild` -> .NET; `tsconfig` -> Frontend)
-    fn infer_build_unit(
-        &self,
-        action: Option<&str>,
-        target: Option<&str>,
-        params: &Value,
-    ) -> Option<&WorkspaceUnit> {
-        let rust_units: Vec<&WorkspaceUnit> =
-            self.units.iter().filter(|u| u.kind.is_rust()).collect();
-        let dotnet_units: Vec<&WorkspaceUnit> =
-            self.units.iter().filter(|u| u.kind.is_dotnet()).collect();
-        let fe_units: Vec<&WorkspaceUnit> =
-            self.units.iter().filter(|u| u.kind.is_frontend()).collect();
-
-        // 1. Explicit alias prefix or target path already handled cleanly by route_unit when unambiguous.
-        if let Some(t) = target {
-            if let Some((u, _)) = split_known_alias(&self.units, t) {
-                return Some(u);
-            }
-            if let Some(u) = self.units.iter().find(|u| u.alias.eq_ignore_ascii_case(t)) {
-                return Some(u);
-            }
-            let lower = t.to_ascii_lowercase();
-            if lower.ends_with(".sln") || lower.ends_with(".slnx") || lower.ends_with(".csproj") {
-                if let RouteDecision::Unit(u) = route_unit(&self.units, &self.anchor.root, Some(t), None) {
-                    return Some(u);
-                }
-                if dotnet_units.len() == 1 {
-                    return Some(dotnet_units[0]);
-                }
-            }
-            if lower.ends_with("cargo.toml") || lower.ends_with(".rs") {
-                if let RouteDecision::Unit(u) = route_unit(&self.units, &self.anchor.root, Some(t), None) {
-                    return Some(u);
-                }
-                if rust_units.len() == 1 {
-                    return Some(rust_units[0]);
-                }
-            }
-        }
-
-        // 2. Ecosystem-specific action names.
-        if matches!(
-            action,
-            Some("check" | "clippy" | "clippy_test" | "clippy+test" | "check_test" | "fmt" | "fmt_check")
-        ) && rust_units.len() == 1
-        {
-            return Some(rust_units[0]);
-        }
-        if matches!(
-            action,
-            Some("restore" | "rebuild" | "build_test" | "build+test")
-        ) && dotnet_units.len() == 1
-        {
-            return Some(dotnet_units[0]);
-        }
-        if matches!(action, Some("typecheck" | "ngc" | "tsc" | "lint")) && fe_units.len() == 1 {
-            return Some(fe_units[0]);
-        }
-
-        // 3. Bare target matching a Rust crate name or .NET project name.
-        if let Some(t) = target {
-            if !t.contains('/') && !t.contains('\\') {
-                for ru in &rust_units {
-                    let crates = rust_backend::cargo::discover_crates_fallback(&ru.root_dir);
-                    if crates.iter().any(|c| c.name.eq_ignore_ascii_case(t)) {
-                        return Some(ru);
-                    }
-                }
-                for du in &dotnet_units {
-                    if du.entry_point
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| s.eq_ignore_ascii_case(t))
-                        || du.referenced_project_dirs.iter().any(|dir| {
-                            Path::new(dir)
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|n| n.eq_ignore_ascii_case(t))
-                        })
-                    {
-                        return Some(du);
-                    }
-                }
-            }
-        }
-
-        // 4. Ecosystem-specific build arguments (resolves `build(action="test", arguments={lib:true})` etc.).
-        let has_arg = |k: &str| {
-            params.get(k).is_some()
-                || params.get("arguments").and_then(|a| a.get(k)).is_some()
-        };
-        let has_rust_arg = [
-            "lib",
-            "testTarget",
-            "integrationTest",
-            "bin",
-            "binTarget",
-            "doc",
-            "filters",
-            "testArgs",
-            "extraArgs",
-            "targetTriple",
-            "triple",
-            "exclude",
-            "excludes",
-            "noFailFast",
-            "allTargets",
-            "denyWarnings",
-            "lintProfile",
-            "strict",
-        ]
-        .iter()
-        .any(|k| has_arg(k));
-        if has_rust_arg && rust_units.len() == 1 {
-            return Some(rust_units[0]);
-        }
-
-        let has_dotnet_arg = ["noRestore", "noBuild"].iter().any(|k| has_arg(k));
-        if has_dotnet_arg && dotnet_units.len() == 1 {
-            return Some(dotnet_units[0]);
-        }
-
-        if has_arg("tsconfig") && fe_units.len() == 1 {
-            return Some(fe_units[0]);
-        }
-
-        // 5. Fallback for generic `test`/`build` in mixed repos with a single primary backend
-        //    (e.g. 1 RustWorkspace + 1 Frontend like `rust-dxf` + `cloud`): route to the primary backend
-        //    unless the target clearly refers to a frontend file/package.
-        if matches!(action, Some("test" | "build")) {
-            let looks_frontend_target = target.is_some_and(|t| {
-                let lower = t.to_ascii_lowercase();
-                lower.ends_with(".ts")
-                    || lower.ends_with(".tsx")
-                    || lower.ends_with(".html")
-                    || lower.ends_with(".json")
-                    || lower.contains("package.json")
-                    || lower.contains("angular.json")
-                    || lower.contains("tsconfig")
-            });
-            if !looks_frontend_target {
-                if rust_units.len() == 1 && dotnet_units.is_empty() {
-                    return Some(rust_units[0]);
-                }
-                if dotnet_units.len() == 1 && rust_units.is_empty() {
-                    return Some(dotnet_units[0]);
-                }
-            }
-        }
-
-        None
-    }
-
-    fn unit_has_named_subtarget(unit: &WorkspaceUnit, name: &str) -> bool {
-        if unit.kind.is_rust() {
-            return rust_backend::cargo::discover_crates_fallback(&unit.root_dir)
-                .iter()
-                .any(|c| c.name.eq_ignore_ascii_case(name));
-        }
-        if unit.kind.is_dotnet() {
-            return unit.referenced_project_dirs.iter().any(|dir| {
-                Path::new(dir)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
-            });
-        }
-        false
     }
 
     // ---------------- Routing & Backend Execution ----------------

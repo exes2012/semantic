@@ -22,7 +22,7 @@ semantic provides compiler-exact navigation, refactoring, and fast verification 
 - Use `context(task='...')` for hybrid BM25 + graph intent mapping, `context(target='changed')` for semantic git diff, or `context(targets=['Sym1','Sym2'])` to fetch definitions + implementations/callers/callees in 1 bounded call.
 - Use `read(target, view='implementations'|'callers'|'references', include='body'|'context', contextLines=3)` to get code in 1 call without opening full files via read_file.
 - Use `read(targets=[...], view='body'|'outline'|'auto')` for batch symbol/range/file reads in 1 call (`view='outline'` on C# types lists members + `file:line` + partial files; `view='auto'` returns full numbered source for short files <=90 lines).
-- Use `build(action='build_test', target, arguments={filter})` (C#), `build(action='clippy_test', arguments={lib:true})` (Rust), or `build(action='typecheck'|'lint'|'test')` (TypeScript/Angular) to run check + tests synchronously in 1 compact call with indexed `artifact://build/<id>` logs.
+- Use `build(action='build_test', target, arguments={filter})` (C# / Rust / TS), `build(action='clippy_test', arguments={lib:true})` (Rust), `build(action='build', configuration='release')` (Rust/C#), or `build(action='typecheck'|'lint'|'test')` (TypeScript/Angular) to run check + tests in 1 compact call with indexed `artifact://build/<id>` logs (runs exceeding 165s hand off to background without killing the process and attach completion to the next call).
 - Use `verify(scope='changed')` or `verify(targets=[...])` to check all edited files in 1 call (errors include target type signatures/hints).
 - Use `refactor(operation='edit', target, mode='apply', arguments={position:'add_member'|'replace'|'insert_after'|'insert_before', code})` or `{oldText, newText}` or `{create:true, code}` (or atomic multi-file batch `arguments={edits:[...]}`) to create/edit files WITHOUT reading full files — automatically infers C# `namespace` / Rust `pub mod`, injects missing imports (`using`/`use`), tolerates indentation shifts in `oldText`, and returns compiler-exact diagnostics (Roslyn in C#, `rust-analyzer` + `rustc` check in Rust) + `HINTS` in 1 call!
 - Use `refactor(operation='safe_delete', target, mode='apply')` to safely remove dead C#, Rust, or TypeScript/Angular symbols after verifying zero external references (including Angular `.html` template bindings).
@@ -528,17 +528,17 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "build",
-            "description": "Run compact synchronous cargo (check, build, clippy, test, clippy_test), dotnet (restore, build, rebuild, test, build_test), or TypeScript/Angular (check/typecheck/ngc, build, lint, test, check_test) commands with bounded output, process-tree timeout + hung-pipe cutoff, honest degraded-check reporting, and durable indexed build logs (`artifact://build/<id>`) drillable via `read`/`search`.",
+            "description": "Run compact cargo (check, build, clippy, test, build_test, clippy_test, check_test, fmt, fmt_check), dotnet (restore, build, rebuild, test, build_test), or TypeScript/Angular (check/typecheck/ngc, build, lint, test, check_test) commands with bounded output, non-killing 165s background handoff (updates artifact://build/<id> and piggybacks onto the next tool call), hung-pipe cutoff, honest degraded-check reporting, and durable indexed build logs drillable via `read`/`search`.",
             "_meta": always_load,
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "description": "check | typecheck | build | rebuild | restore | lint | test | clippy | build_test | clippy_test | check_test | fmt | fmt_check" },
                     "target": { "type": "string", "description": "Optional project, crate, unit alias, or test filter target." },
-                    "configuration": { "type": "string", "description": "Build configuration (Debug/Release)." },
+                    "configuration": { "type": "string", "description": "Build configuration (Debug/Release; passes --release for Rust)." },
                     "workspace": ws_prop,
                     "format": fmt_prop,
-                    "arguments": { "type": "object", "description": "Optional build arguments: {filter?, filters?: [..], packages?: [..] (multiple -p crates), features?: [..], allFeatures?, noDefaultFeatures?, targetDir? (--target-dir), noRun? (--no-run for test), testTarget? (--test <name>), bin? (--bin <name>), doc?, testArgs?: [..] (args after --), targetTriple? (--target <triple>), exclude?: [..] (--exclude), noFailFast?, env?: {K: V}, noRestore?, noBuild?, allTargets?, denyWarnings?, lintProfile?: 'standard'|'strict', strict?: bool, lib?, timeoutSec?: int (5-1800, default 300)}." }
+                    "arguments": { "type": "object", "description": "Optional build arguments: {filter?, filters?: [..], packages?: [..] (multiple -p crates), features?: [..], allFeatures?, noDefaultFeatures?, release?: bool (--release), tests?: bool (--tests), workspaceMembers?: bool (--workspace), jobs?: int (-j N), targetDir? (--target-dir), noRun? (--no-run for test), testTarget? (--test <name>), bin? (--bin <name>), doc?, testArgs?: [..] (args after --), targetTriple? (--target <triple>), exclude?: [..] (--exclude), noFailFast?, env?: {K: V}, noRestore?, noBuild?, allTargets?, denyWarnings?, lintProfile?: 'standard'|'strict', strict?: bool, lib?, timeoutSec?: int (5-1800, default 300; runs >165s return partial output + artifact and finish in background)}." }
                 }
             }
         }

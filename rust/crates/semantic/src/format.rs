@@ -903,6 +903,11 @@ fn render_refactor(data: &Value, out: &mut String) {
 }
 
 fn render_build(data: &Value, artifact: Option<&str>, out: &mut String) {
+    if data.get("stillRunning").and_then(Value::as_bool) == Some(true) {
+        out.push_str(
+            "\nSTATUS: STILL RUNNING IN BACKGROUND (partial output below; full result updates artifact and attaches to next tool call)",
+        );
+    }
     if let Some(profile) = data.get("lintProfile").and_then(Value::as_str) {
         out.push_str(&format!("\nLINT PROFILE: {profile}"));
     }
@@ -1079,10 +1084,16 @@ fn render_workspace(data: &Value, out: &mut String) {
                     let chains = a.get("pagingChains").and_then(Value::as_u64).unwrap_or(0);
                     let rf = a.get("codeReadFile").and_then(Value::as_u64).unwrap_or(0);
                     let wf = a.get("codeWriteFile").and_then(Value::as_u64).unwrap_or(0);
+                    let wf_new = a.get("codeWriteNew").and_then(Value::as_u64);
+                    let wf_ovr = a.get("codeWriteOverwrite").and_then(Value::as_u64);
                     let ef = a.get("codeEditFile").and_then(Value::as_u64).unwrap_or(0);
                     let sh = a.get("shellBuildBypasses").and_then(Value::as_u64).unwrap_or(0);
+                    let wf_desc = match (wf_new, wf_ovr) {
+                        (Some(n), Some(o)) => format!("{wf}(new={n},ovr={o})"),
+                        _ => format!("{wf}"),
+                    };
                     out.push_str(&format!(
-                        "\n  [{ts}] sessions={sess} mcp={mcp} (err={errs}, trunc={trunc}, spills={spills}, paging={chains}) | workarounds: read_file={rf}, write_file={wf}, edit_file={ef}, shellBypass={sh}"
+                        "\n  [{ts}] sessions={sess} mcp={mcp} (err={errs}, trunc={trunc}, spills={spills}, paging={chains}) | workarounds: read_file={rf}, write_file={wf_desc}, edit_file={ef}, shellBypass={sh}"
                     ));
                 }
             }
@@ -1105,13 +1116,27 @@ fn render_workspace(data: &Value, out: &mut String) {
             let kind = u.get("kind").and_then(Value::as_str).unwrap_or("?");
             let entry = u.get("entryPoint").and_then(Value::as_str).unwrap_or("");
             let warm = u.get("warm").and_then(Value::as_bool).unwrap_or(false);
+            let deg = u.get("degraded").and_then(Value::as_bool).unwrap_or(false);
             let cfg = u.get("configuration").and_then(Value::as_str);
             out.push_str(&format!(
-                "\n  {alias} ({kind}, {}) -> {entry}",
-                if warm { "warm" } else { "cold" }
+                "\n  {alias} ({kind}, {}{}) -> {entry}",
+                if warm { "warm" } else { "cold" },
+                if deg { ", degraded" } else { "" }
             ));
             if let Some(c) = cfg {
                 out.push_str(&format!(" [{c}]"));
+            }
+            if let Some(ar) = u.get("autoRestore").and_then(Value::as_object) {
+                if ar.get("attempted").and_then(Value::as_bool) == Some(true) {
+                    let ok = ar.get("succeeded").and_then(Value::as_bool).unwrap_or(false);
+                    let dur = ar.get("durationSeconds").and_then(Value::as_f64).unwrap_or(0.0);
+                    let sum = ar.get("summary").and_then(Value::as_str).unwrap_or("");
+                    out.push_str(&format!(
+                        "\n    autoRestore: {} ({dur:.1}s){}",
+                        if ok { "ok" } else { "failed" },
+                        if sum.is_empty() { String::new() } else { format!(" — {sum}") }
+                    ));
+                }
             }
         }
         return;

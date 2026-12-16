@@ -104,15 +104,26 @@ async fn wave8_batch_read_objects_mod_rs_hint_and_mcp_normalization() {
     assert!(items[0]["data"]["content"].as_str().unwrap().contains("fn alpha"));
     assert!(items[1]["data"]["content"].as_str().unwrap().contains("fn beta"));
 
-    // 2. Requesting missing `src/dsp/mod.rs` suggests sibling `src/dsp.rs`.
-    let missing = hub
+    // 2. Requesting missing `src/dsp/mod.rs` auto-resolves to sibling `src/dsp.rs` with provenance tag.
+    let resolved = hub
         .dispatch("read", json!({ "target": "src/dsp/mod.rs", "view": "range" }))
         .await;
-    assert_eq!(missing.status, "error");
+    assert_eq!(
+        resolved.status, "ok",
+        "expected auto-resolve to src/dsp.rs, got: {}",
+        resolved.summary
+    );
     assert!(
-        missing.summary.contains("src/dsp.rs"),
-        "expected sibling hint, got: {}",
-        missing.summary
+        resolved.summary.contains("src/dsp.rs") && resolved.summary.contains("resolved from"),
+        "expected resolved-from provenance, got: {}",
+        resolved.summary
+    );
+    assert!(
+        resolved.data.as_ref().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("fn alpha"),
+        "expected actual file contents of src/dsp.rs"
     );
 
     // 3. Stringified JSON arguments in MCP tools/call refactor(edit) succeed cleanly.

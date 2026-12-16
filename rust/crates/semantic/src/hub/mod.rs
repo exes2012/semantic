@@ -1,4 +1,6 @@
+mod build_routing;
 mod lifecycle;
+mod read_fallback;
 mod read_ops;
 mod routing_ops;
 mod search_ops;
@@ -270,6 +272,13 @@ impl WorkspaceContext {
         false
     }
 
+    pub(super) fn unit_auto_restore_fast(&self, unit: &WorkspaceUnit) -> Option<Value> {
+        let key = unit.alias.to_ascii_lowercase();
+        self.dotnet_clients
+            .get(&key)
+            .and_then(|dc| dc.auto_restore_info())
+    }
+
     async fn is_unit_warm(&self, unit: &WorkspaceUnit) -> bool {
         let key = unit.alias.to_ascii_lowercase();
         if let Some(rb) = self.rust_backends.get(&key) {
@@ -301,6 +310,25 @@ impl WorkspaceContext {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub(super) fn drain_completed_bg_builds(&self) -> Vec<rust_backend::bg_build::BgBuildReport> {
+        let mut out = rust_backend::bg_build::take_completed_bg_builds(&self.anchor.root);
+        for u in &self.units {
+            out.extend(rust_backend::bg_build::take_completed_bg_builds(&u.root_dir));
+        }
+        out
+    }
+
+    pub(super) async fn drain_remote_bg_builds(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        for rb in self.rust_backends.values() {
+            out.extend(rb.poll_bg_builds_if_active().await);
+        }
+        for dc in self.dotnet_clients.values() {
+            out.extend(dc.poll_bg_builds_if_active().await);
+        }
+        out
     }
 
     fn owns_git_root(&self, git_dir_root: &Path) -> bool {
@@ -472,6 +500,15 @@ impl Hub {
         let tool_lower = tool.to_ascii_lowercase();
         match tool_lower.as_str() {
             "workspace" => {
+                let has_feedback_payload = params
+                    .get("arguments")
+                    .and_then(|a| a.get("message"))
+                    .or_else(|| params.get("message"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if str_param(params, "action").is_none() && has_feedback_payload {
+                    return None;
+                }
                 let action = str_param(params, "action")
                     .unwrap_or("status")
                     .to_ascii_lowercase();
@@ -565,7 +602,7 @@ impl Hub {
         }
     }
 
-    /// Attaches any completed background cargo check report for `root` onto `res` (used on dedup cache hits).
+    /// Attaches any completed background cargo check or build report for `root` onto `res` (used on dedup cache hits).
     pub fn attach_completed_bg_verify(&self, root: &Path, res: &mut AgentResult) {
         let key = canonical_windows_key(root);
         let ctx_opt = {
@@ -576,6 +613,8 @@ impl Hub {
             if let Some(report) = ctx.bg_verify.take_completed() {
                 bg_verify_hook::attach_report(res, report);
             }
+            let bg_builds = ctx.drain_completed_bg_builds();
+            bg_verify_hook::attach_bg_builds(res, bg_builds);
         }
     }
 
@@ -682,6 +721,18 @@ impl Hub {
             if let Some(report) = ctx.bg_verify.take_completed() {
                 bg_verify_hook::attach_report(&mut res, report);
             }
+        }
+        let bg_builds = ctx.drain_completed_bg_builds();
+        bg_verify_hook::attach_bg_builds(&mut res, bg_builds);
+        let just_handed_off = res
+            .data
+            .as_ref()
+            .and_then(|d| d.get("stillRunning"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if !just_handed_off {
+            let remote_bg_builds = ctx.drain_remote_bg_builds().await;
+            bg_verify_hook::attach_bg_build_values(&mut res, remote_bg_builds);
         }
 
         if rebound {

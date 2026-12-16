@@ -8,6 +8,12 @@ public sealed partial class WorkspaceHost
         Semantic.Core.Process.DotnetRunner.RunBoundedAsync(
             verb, target, configuration, rebuild, filter, ct, noRestore, noBuild, timeoutSeconds);
 
+    private static Task<Semantic.Core.Process.DotnetSoftRunOutcome> RunDotnetSoftBoundedAsync(
+        string verb, string target, string configuration, bool rebuild, string? filter, CancellationToken ct,
+        bool noRestore = false, bool noBuild = false, int? timeoutSeconds = null, TimeSpan? softTimeoutOverride = null) =>
+        Semantic.Core.Process.DotnetRunner.RunSoftBoundedAsync(
+            verb, target, configuration, rebuild, filter, ct, noRestore, noBuild, timeoutSeconds, softTimeoutOverride);
+
     private static Task<(int exitCode, List<string> important, string output)> RunDotnetAsync(
         string verb, string target, string configuration, bool rebuild, string? filter, CancellationToken ct,
         bool noRestore = false, bool noBuild = false) =>

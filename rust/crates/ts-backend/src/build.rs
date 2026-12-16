@@ -6,10 +6,12 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use regex::Regex;
-use rust_backend::build_log::store_build_log;
-use rust_backend::process_exec::{
-    resolve_build_timeout, resolve_pipe_grace, run_bounded_command, BoundedOutput,
+use rust_backend::bg_build::{
+    format_partial_running_log, resolve_soft_build_timeout, run_soft_bounded_command,
+    spawn_bg_build_continuation, BackgroundProcess, SoftBoundedOutcome,
 };
+use rust_backend::build_log::store_build_log;
+use rust_backend::process_exec::{resolve_build_timeout, resolve_pipe_grace, BoundedOutput};
 use rust_backend::protocol::RustDiagnostic;
 use rust_backend::uri::{is_inside_workspace, path_key, resolve_existing_file};
 use rust_backend::AgentResult;
@@ -60,6 +62,7 @@ impl TsWorkspaceBackend {
                     limit,
                     true,
                     timeout_secs,
+                    None,
                 )
                 .await;
         }
@@ -185,13 +188,16 @@ impl TsWorkspaceBackend {
                     limit,
                     false,
                     timeout_secs,
+                    None,
                 )
                 .await
             }
-            "test" => self.run_ts_test(project, filter, &env_vars, timeout_secs).await,
+            "test" => self.run_ts_test(project, filter, &env_vars, timeout_secs, None).await,
             "lint" => self.run_ts_lint(project, &env_vars, timeout_secs).await,
             "build" | "rebuild" => self.run_ts_build(project, configuration, &env_vars, timeout_secs).await,
             "build_test" | "check_test" | "clippy_test" => {
+                let combo_started = std::time::Instant::now();
+                let soft_total = resolve_soft_build_timeout();
                 let check_res = self
                     .run_typecheck_command(
                         tsconfig,
@@ -202,12 +208,24 @@ impl TsWorkspaceBackend {
                         limit,
                         false,
                         timeout_secs,
+                        Some(soft_total),
                     )
                     .await;
-                if check_res.status != "ok" {
+                let still_running = check_res
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("stillRunning"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if still_running || check_res.status != "ok" {
                     return check_res;
                 }
-                let test_res = self.run_ts_test(project, filter, &env_vars, timeout_secs).await;
+                let remaining_soft = soft_total
+                    .saturating_sub(combo_started.elapsed())
+                    .max(Duration::from_millis(500));
+                let test_res = self
+                    .run_ts_test(project, filter, &env_vars, timeout_secs, Some(remaining_soft))
+                    .await;
                 let mut merged = test_res.data.unwrap_or_else(|| json!({}));
                 if let Value::Object(ref mut m) = merged {
                     m.insert("checkSummary".to_string(), json!(check_res.summary));
@@ -218,7 +236,7 @@ impl TsWorkspaceBackend {
                     data: Some(merged),
                     version: None,
                     artifact: test_res.artifact.or(check_res.artifact),
-                    next: None,
+                    next: test_res.next,
                     degraded: check_res.degraded || test_res.degraded,
                 }
             }
@@ -239,6 +257,7 @@ impl TsWorkspaceBackend {
         limit: usize,
         is_verify: bool,
         timeout_secs: Option<u64>,
+        soft_override: Option<Duration>,
     ) -> AgentResult {
         let root = &self.inner.workspace_root;
         let scripts = read_pkg_scripts(root);
@@ -318,8 +337,12 @@ impl TsWorkspaceBackend {
         };
 
         let timeout = resolve_build_timeout(timeout_secs);
-        let output = match exec_command_bounded(root, &prog, &args, env_vars, timeout).await {
-            Ok(out) => out,
+        let soft_timeout = soft_override.unwrap_or_else(resolve_soft_build_timeout);
+        let output = match exec_command_soft_bounded(root, &prog, &args, env_vars, soft_timeout, timeout).await {
+            Ok(SoftBoundedOutcome::Finished(out)) => out,
+            Ok(SoftBoundedOutcome::ContinuedInBackground { partial, bg }) => {
+                return handoff_ts_to_background(root, &label, partial, *bg, timeout);
+            }
             Err(e) => {
                 let mut res = AgentResult::error(format!("Failed to execute {label}: {e}"));
                 if e.kind() == std::io::ErrorKind::NotFound {
@@ -486,7 +509,7 @@ impl TsWorkspaceBackend {
             (p, wrapped, "npm run build".to_string())
         };
 
-        self.exec_and_summarize_tool(root, &prog, &args, env_vars, &label, timeout_secs)
+        self.exec_and_summarize_tool(root, &prog, &args, env_vars, &label, timeout_secs, None)
             .await
     }
 
@@ -510,7 +533,7 @@ impl TsWorkspaceBackend {
             let (p, a) = npm_run_cmd("lint", &[]);
             (p, a, "npm run lint".to_string())
         };
-        self.exec_and_summarize_tool(root, &prog, &args, env_vars, &label, timeout_secs)
+        self.exec_and_summarize_tool(root, &prog, &args, env_vars, &label, timeout_secs, None)
             .await
     }
 
@@ -520,6 +543,7 @@ impl TsWorkspaceBackend {
         filter: Option<&str>,
         env_vars: &[(String, String)],
         timeout_secs: Option<u64>,
+        soft_override: Option<Duration>,
     ) -> AgentResult {
         let root = &self.inner.workspace_root;
         let is_nx = root.join("nx.json").is_file();
@@ -556,10 +580,11 @@ impl TsWorkspaceBackend {
             (p, a, "npm test".to_string())
         };
 
-        self.exec_and_summarize_tool(root, &prog, &args, env_vars, &label, timeout_secs)
+        self.exec_and_summarize_tool(root, &prog, &args, env_vars, &label, timeout_secs, soft_override)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn exec_and_summarize_tool(
         &self,
         root: &Path,
@@ -568,10 +593,15 @@ impl TsWorkspaceBackend {
         env_vars: &[(String, String)],
         label: &str,
         timeout_secs: Option<u64>,
+        soft_override: Option<Duration>,
     ) -> AgentResult {
         let timeout = resolve_build_timeout(timeout_secs);
-        let output = match exec_command_bounded(root, prog, args, env_vars, timeout).await {
-            Ok(out) => out,
+        let soft_timeout = soft_override.unwrap_or_else(resolve_soft_build_timeout);
+        let output = match exec_command_soft_bounded(root, prog, args, env_vars, soft_timeout, timeout).await {
+            Ok(SoftBoundedOutcome::Finished(out)) => out,
+            Ok(SoftBoundedOutcome::ContinuedInBackground { partial, bg }) => {
+                return handoff_ts_to_background(root, label, partial, *bg, timeout);
+            }
             Err(e) => {
                 let mut res = AgentResult::error(format!("Failed to execute {label}: {e}"));
                 if e.kind() == std::io::ErrorKind::NotFound {
@@ -938,13 +968,14 @@ fn parse_ts_u64(params: &Value, key: &str) -> Option<u64> {
     }
 }
 
-async fn exec_command_bounded(
+async fn exec_command_soft_bounded(
     workspace_root: &Path,
     prog: &str,
     args: &[String],
     env_vars: &[(String, String)],
-    timeout: Duration,
-) -> std::io::Result<BoundedOutput> {
+    soft_timeout: Duration,
+    hard_timeout: Duration,
+) -> std::io::Result<SoftBoundedOutcome> {
     let mut cmd = if cfg!(windows) && prog.to_ascii_lowercase().ends_with(".cmd") {
         let mut c = Command::new("cmd.exe");
         c.arg("/C").arg(prog).args(args);
@@ -958,7 +989,93 @@ async fn exec_command_bounded(
     for (k, v) in env_vars {
         cmd.env(k, v);
     }
-    run_bounded_command(cmd, timeout, resolve_pipe_grace()).await
+    run_soft_bounded_command(cmd, soft_timeout, hard_timeout, resolve_pipe_grace()).await
+}
+
+fn handoff_ts_to_background(
+    workspace_root: &Path,
+    label: &str,
+    partial: BoundedOutput,
+    bg: BackgroundProcess,
+    hard_timeout: Duration,
+) -> AgentResult {
+    let combined = format!("{}\n{}", partial.stdout, partial.stderr);
+    let partial_log = format_partial_running_log(
+        &combined,
+        label,
+        partial.duration_seconds,
+        hard_timeout.as_secs(),
+    );
+    let stored = store_build_log(&partial_log);
+    let (artifact_id, artifact_handle, total_lines, toc) = match stored {
+        Some(s) => (Some(s.id), Some(s.handle), Some(s.total_lines), s.toc),
+        None => (None, None, None, Vec::new()),
+    };
+    let tail: String = combined
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(25)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let handle_str = artifact_handle
+        .clone()
+        .unwrap_or_else(|| "artifact://build/unavailable".to_string());
+    let summary = format!(
+        "{label} still running after {:.1}s; continuing in background (hard limit {}s). Read {handle_str} or wait for next tool call for final result.",
+        partial.duration_seconds,
+        hard_timeout.as_secs()
+    );
+    if let (Some(id), Some(handle)) = (artifact_id, artifact_handle.clone()) {
+        let label_owned = label.to_string();
+        let hard_secs = hard_timeout.as_secs();
+        spawn_bg_build_continuation(
+            workspace_root.to_path_buf(),
+            id,
+            handle,
+            label.to_string(),
+            bg,
+            move |final_out| {
+                let raw = format!("{}\n{}", final_out.stdout, final_out.stderr);
+                let final_summary = if final_out.timed_out {
+                    format!("{label_owned} TIMED OUT after {hard_secs}s (hard limit reached).")
+                } else {
+                    format!(
+                        "{label_owned} {} in {:.1}s (exit {}).",
+                        if final_out.exit_code == 0 { "passed" } else { "failed" },
+                        final_out.duration_seconds,
+                        final_out.exit_code
+                    )
+                };
+                (final_summary, raw)
+            },
+        );
+    }
+    let mut data = json!({
+        "stillRunning": true,
+        "partial": true,
+        "durationSeconds": partial.duration_seconds,
+        "hardTimeoutSeconds": hard_timeout.as_secs(),
+        "output": tail,
+    });
+    if let Some(n) = total_lines {
+        data["totalLines"] = json!(n);
+    }
+    if !toc.is_empty() {
+        data["logToc"] = json!(toc);
+    }
+    AgentResult {
+        status: "ok".to_string(),
+        summary,
+        data: Some(data),
+        version: None,
+        artifact: artifact_handle.clone(),
+        next: artifact_handle.map(|h| vec![format!("read(\"{h}\")")]),
+        degraded: false,
+    }
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+mod lsp_budget;
 mod patch;
 mod patch_diag;
 mod post_edit;
@@ -19,9 +20,12 @@ use crate::AgentResult;
 
 pub(crate) use self::post_edit::CargoCheckOutcome;
 pub(crate) use self::spec::insert_rust_mod_declaration;
+use self::lsp_budget::{resolve_edit_lsp_budget, LspEditBudget};
 use self::patch::{append_to_file, apply_line_range_replace, apply_rust_node_edit};
 use self::patch_diag::apply_scoped_text_patch_enhanced;
 use self::post_edit::collect_changed_line_numbers;
+use crate::lsp::LspError;
+use crate::protocol::RustDiagnostic;
 use self::spec::{
     is_valid_rust_mod_ident, parse_bool_arg, parse_edit_line_range, parse_semantic_edit_specs,
     parse_verify_mode, ResolvedRustEditTarget, SemanticEditSpec, VerifyMode, WorkingFile,
@@ -272,8 +276,10 @@ impl RustWorkspaceBackend {
             )]);
         }
 
-        // Apply mode: atomic multi-file write -> optional warm auto-import & format -> post-edit diagnostics + HINTS.
-        let client = self.try_get_warm_lsp_briefly().await;
+        // Apply mode: atomic multi-file write -> budgeted warm auto-import & format -> bounded post-edit diagnostics + HINTS.
+        let client = self
+            .try_get_warm_lsp_for_edit(verify_mode == VerifyMode::LspOnly)
+            .await;
         if let Err(err) = self
             .write_files_atomically(&prepared, client.as_ref())
             .await
@@ -281,10 +287,18 @@ impl RustWorkspaceBackend {
             return AgentResult::error(format!("Failed to write edited file(s): {err}"));
         }
 
+        let lsp_budget = LspEditBudget::start(resolve_edit_lsp_budget());
         let mut added_imports: Vec<String> = Vec::new();
         let mut ambiguous_imports: Vec<String> = Vec::new();
+        let mut checks_skipped: Vec<String> = Vec::new();
         let mut seen_added = HashSet::new();
         let mut seen_ambig = HashSet::new();
+        let push_skipped = |reason: String, list: &mut Vec<String>| {
+            if !list.iter().any(|s| s == &reason) {
+                list.push(reason);
+            }
+        };
+        let mut reusable_lsp_diags: HashMap<String, Vec<RustDiagnostic>> = HashMap::new();
 
         if let Some(ref c) = client {
             for k in &changed_keys {
@@ -294,31 +308,37 @@ impl RustWorkspaceBackend {
                 };
                 if auto_import {
                     let changed_line_nums = collect_changed_line_numbers(&orig_snapshot, &current_text);
-                    let (next_text, added, ambig) = self
-                        .auto_import_unresolved_in_file(
+                    let outcome = self
+                        .bounded_auto_import_in_file(
                             c,
                             &full_path,
                             &current_text,
                             &changed_line_nums,
+                            lsp_budget,
                         )
                         .await;
-                    if next_text != current_text
+                    if let Some(reason) = outcome.skipped_reason {
+                        push_skipped(reason, &mut checks_skipped);
+                    }
+                    if outcome.text != current_text
                         && self
                             .write_files_atomically(
-                                &[(full_path.clone(), next_text.clone())],
+                                &[(full_path.clone(), outcome.text.clone())],
                                 Some(c),
                             )
                             .await
                             .is_ok()
                     {
-                        current_text = next_text;
-                        for a in added {
+                        current_text = outcome.text;
+                        for a in outcome.added {
                             if seen_added.insert(a.clone()) {
                                 added_imports.push(a);
                             }
                         }
+                    } else if let Some(diags) = outcome.fresh_diags {
+                        reusable_lsp_diags.insert(k.clone(), diags);
                     }
-                    for amb in ambig {
+                    for amb in outcome.ambiguous {
                         if seen_ambig.insert(amb.clone()) {
                             ambiguous_imports.push(amb);
                         }
@@ -326,18 +346,26 @@ impl RustWorkspaceBackend {
                 }
 
                 if format_doc {
-                    if let Some(formatted) = self.try_lsp_format_file(c, &full_path, &current_text).await {
-                        if formatted != current_text
-                            && self
-                                .write_files_atomically(
-                                    &[(full_path.clone(), formatted.clone())],
-                                    Some(c),
-                                )
-                                .await
-                                .is_ok()
+                    if let Some(rem) = lsp_budget.remaining() {
+                        if let Some(formatted) = self
+                            .try_lsp_format_file_timeout(c, &full_path, &current_text, rem)
+                            .await
                         {
-                            current_text = formatted;
+                            if formatted != current_text
+                                && self
+                                    .write_files_atomically(
+                                        &[(full_path.clone(), formatted.clone())],
+                                        Some(c),
+                                    )
+                                    .await
+                                    .is_ok()
+                            {
+                                current_text = formatted;
+                                reusable_lsp_diags.remove(k);
+                            }
                         }
+                    } else {
+                        push_skipped("format skipped (LSP busy)".to_string(), &mut checks_skipped);
                     }
                 }
 
@@ -345,6 +373,11 @@ impl RustWorkspaceBackend {
                     wf.current = current_text;
                 }
             }
+        } else if auto_import {
+            push_skipped(
+                "auto-import skipped (LSP warming)".to_string(),
+                &mut checks_skipped,
+            );
         }
 
         let undo_id = self.store_undo_with_created(label.clone(), undo_originals, created_files);
@@ -361,45 +394,73 @@ impl RustWorkspaceBackend {
         let mut other_file_errors = 0usize;
         let mut hints: Vec<String> = Vec::new();
         let mut verified = false;
+        let mut lsp_diag_skipped_busy = false;
         let mut cargo_timed_out = false;
 
         if verify_mode != VerifyMode::None {
             if let Some(ref c) = client {
                 for k in &changed_keys {
                     let full_path = &working[k].full_path;
-                    if let Ok(diags) = c.get_diagnostics(full_path).await {
-                        verified = true;
-                        for d in diags {
-                            if d.severity != "Error" && d.severity != "Warning" {
-                                continue;
+                    let fetched = if let Some(cached) = reusable_lsp_diags.remove(k) {
+                        Ok(cached)
+                    } else if let Some(rem) = lsp_budget.remaining() {
+                        c.get_diagnostics_timeout(full_path, rem).await
+                    } else {
+                        Err(LspError::Timeout("textDocument/diagnostic".to_string()))
+                    };
+                    match fetched {
+                        Ok(diags) => {
+                            verified = true;
+                            for d in diags {
+                                if d.severity != "Error" && d.severity != "Warning" {
+                                    continue;
+                                }
+                                let rel = self.relative_path(Path::new(&d.file));
+                                let code_str = d.code.clone().unwrap_or_default();
+                                let dedup_key = (
+                                    rel.to_ascii_lowercase(),
+                                    d.line as u64,
+                                    code_str.clone(),
+                                    d.message.clone(),
+                                );
+                                if !seen_diags.insert(dedup_key) {
+                                    continue;
+                                }
+                                if d.severity == "Error" {
+                                    error_count += 1;
+                                } else {
+                                    warning_count += 1;
+                                }
+                                diag_items.push(json!({
+                                    "file": rel,
+                                    "line": d.line,
+                                    "col": d.column,
+                                    "severity": d.severity,
+                                    "code": d.code,
+                                    "message": d.message,
+                                }));
                             }
-                            let rel = self.relative_path(Path::new(&d.file));
-                            let code_str = d.code.clone().unwrap_or_default();
-                            let dedup_key = (
-                                rel.to_ascii_lowercase(),
-                                d.line as u64,
-                                code_str.clone(),
-                                d.message.clone(),
+                        }
+                        Err(LspError::Timeout(_)) => {
+                            lsp_diag_skipped_busy = true;
+                            push_skipped(
+                                "LSP diagnostics skipped (LSP busy)".to_string(),
+                                &mut checks_skipped,
                             );
-                            if !seen_diags.insert(dedup_key) {
-                                continue;
-                            }
-                            if d.severity == "Error" {
-                                error_count += 1;
-                            } else {
-                                warning_count += 1;
-                            }
-                            diag_items.push(json!({
-                                "file": rel,
-                                "line": d.line,
-                                "col": d.column,
-                                "severity": d.severity,
-                                "code": d.code,
-                                "message": d.message,
-                            }));
+                        }
+                        Err(_) => {
+                            push_skipped(
+                                "LSP diagnostics skipped (LSP unavailable)".to_string(),
+                                &mut checks_skipped,
+                            );
                         }
                     }
                 }
+            } else {
+                push_skipped(
+                    "LSP diagnostics skipped (LSP warming)".to_string(),
+                    &mut checks_skipped,
+                );
             }
 
             // Honest rustc verification: rust-analyzer pull diagnostics omit borrow-checker / E0308 / trait-bound errors.
@@ -485,11 +546,18 @@ impl RustWorkspaceBackend {
             .and_then(Value::as_u64)
             .map(|s| s.clamp(5, 120))
             .unwrap_or(22);
+        let skipped_note = if checks_skipped.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", checks_skipped.join("; "))
+        };
         let verify_note = if verify_mode == VerifyMode::None {
             String::new()
         } else if verify_mode == VerifyMode::LspOnly {
-            let lsp_status = if verified {
+            let lsp_status = if verified && !lsp_diag_skipped_busy {
                 format!("LSP: {error_count} error(s), {warning_count} warning(s)")
+            } else if lsp_diag_skipped_busy {
+                "LSP busy (>1.5s budget); deferred to bg cargo check".to_string()
             } else {
                 "rust-analyzer warming".to_string()
             };
@@ -545,12 +613,15 @@ impl RustWorkspaceBackend {
         if !diag_items.is_empty() {
             data["diagnostics"] = json!(diag_items.into_iter().take(25).collect::<Vec<_>>());
         }
+        if !checks_skipped.is_empty() {
+            data["checksSkipped"] = json!(checks_skipped);
+        }
         if !hints.is_empty() {
             data["hints"] = json!(hints);
         }
 
         AgentResult::ok(
-            format!("Applied {label}.{import_note}{verify_note}"),
+            format!("Applied {label}.{import_note}{skipped_note}{verify_note}"),
             data,
         )
         .with_next(vec![format!(
@@ -628,7 +699,12 @@ impl RustWorkspaceBackend {
                         let parent_mod = ["mod.rs", "lib.rs", "main.rs"]
                             .iter()
                             .map(|name| parent_dir.join(name))
-                            .find(|p| p.is_file());
+                            .find(|p| p.is_file())
+                            .or_else(|| {
+                                // Rust 2018+ sibling module root: `src/model/expression.rs` -> `src/model.rs`.
+                                let sibling = parent_dir.with_extension("rs");
+                                sibling.is_file().then_some(sibling)
+                            });
                         if let Some(mod_file) = parent_mod {
                             let mod_key = path_key(&mod_file);
                             if !working.contains_key(&mod_key) {

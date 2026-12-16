@@ -6,7 +6,18 @@ public sealed partial class WorkspaceHost
     private readonly ConcurrentDictionary<string, HashSet<string>> _diagnosticBaselines = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DiagnosticDeltaSnapshot> _diagnosticDeltaSnapshots = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, (System.Diagnostics.Process Process, string LogPath, DateTimeOffset Started)> _builds = new();
+    private readonly Semantic.Core.Process.BackgroundBuildTracker _bgBuilds = new();
     private readonly object _diagnosticDeltaGate = new();
+
+    /// <summary>Gets the number of soft-timeout background builds currently still executing.</summary>
+    public int ActiveBackgroundBuildCount => _bgBuilds.InFlightCount;
+
+    /// <summary>Drains one-shot completion reports of background builds that surpassed the soft timeout.</summary>
+    public IReadOnlyList<Semantic.Core.Process.BackgroundBuildReport> DrainCompletedBackgroundBuilds() =>
+        _bgBuilds.DrainCompleted();
+
+    internal Task<bool> WaitBackgroundBuildsAsync(TimeSpan timeout, CancellationToken ct = default) =>
+        _bgBuilds.WaitAllAsync(timeout, ct);
 
     private sealed record DiagnosticDeltaSnapshot(long Epoch, IReadOnlyList<string> Added,
         IReadOnlyList<string> Removed, bool BaselineCreated);
@@ -332,11 +343,20 @@ public sealed partial class WorkspaceHost
 
         if (action is "build_test" or "build+test" or "verify")
         {
+            var comboStarted = Stopwatch.StartNew();
+            TimeSpan softTotal = Semantic.Core.Process.BoundedProcessRunner.ResolveSoftTimeout();
             bool effectiveNoRestore = !string.Equals(Arg(buildArgs, "noRestore"), "false", StringComparison.OrdinalIgnoreCase) &&
                 CurrentSolution.Projects.Any(p => p.FilePath is not null &&
                     File.Exists(Path.Combine(Path.GetDirectoryName(p.FilePath)!, "obj", "project.assets.json")));
-            Semantic.Core.Process.DotnetRunOutcome buildRun = await RunDotnetBoundedAsync(
-                "build", SolutionPath, cfg, false, null, ct, noRestore: effectiveNoRestore, timeoutSeconds: timeoutSeconds).ConfigureAwait(false);
+            Semantic.Core.Process.DotnetSoftRunOutcome buildSoft = await RunDotnetSoftBoundedAsync(
+                "build", SolutionPath, cfg, false, null, ct,
+                noRestore: effectiveNoRestore, timeoutSeconds: timeoutSeconds, softTimeoutOverride: softTotal).ConfigureAwait(false);
+            if (buildSoft.StillRunning)
+            {
+                return HandoffDotnetToBackground($"dotnet build {Path.GetFileName(SolutionPath)}", cfg, buildSoft, null);
+            }
+
+            Semantic.Core.Process.DotnetRunOutcome buildRun = buildSoft.Completed!.Value;
             if (buildRun.ExitCode != 0 || buildRun.TimedOut)
             {
                 string failArtifact = StoreArtifact("build", buildRun.Output);
@@ -359,9 +379,24 @@ public sealed partial class WorkspaceHost
                     Degraded: buildRun.TimedOut);
             }
 
+            await TryRecoverDegradedAfterBuildAsync(cfg, ct).ConfigureAwait(false);
+
             (string testTarget, string? testFilter) = ResolveDotnetTarget(request, "test", target);
-            Semantic.Core.Process.DotnetRunOutcome testRun = await RunDotnetBoundedAsync(
-                "test", testTarget, cfg, false, testFilter, ct, noRestore: true, noBuild: true, timeoutSeconds: timeoutSeconds).ConfigureAwait(false);
+            TimeSpan remainingSoft = softTotal - comboStarted.Elapsed;
+            if (remainingSoft < TimeSpan.FromMilliseconds(500))
+            {
+                remainingSoft = TimeSpan.FromMilliseconds(500);
+            }
+            Semantic.Core.Process.DotnetSoftRunOutcome testSoft = await RunDotnetSoftBoundedAsync(
+                "test", testTarget, cfg, false, testFilter, ct,
+                noRestore: true, noBuild: true, timeoutSeconds: timeoutSeconds, softTimeoutOverride: remainingSoft).ConfigureAwait(false);
+            if (testSoft.StillRunning)
+            {
+                string testLabel = $"dotnet test {Path.GetFileName(testTarget)}{(testFilter is null ? "" : $" --filter {testFilter}")}";
+                return HandoffDotnetToBackground(testLabel, cfg, testSoft, buildRun.Output);
+            }
+
+            Semantic.Core.Process.DotnetRunOutcome testRun = testSoft.Completed!.Value;
             var combined = new List<string>(buildRun.Important.Count + testRun.Important.Count + 2) { "--- build ---" };
             combined.AddRange(buildRun.Important);
             combined.Add("--- test ---");
@@ -390,12 +425,24 @@ public sealed partial class WorkspaceHost
 
         string verb = action switch { "restore" => "restore", "test" => "test", _ => "build" };
         (target, string? filter) = ResolveDotnetTarget(request, verb, target);
-        Semantic.Core.Process.DotnetRunOutcome run = await RunDotnetBoundedAsync(
-            verb, target, cfg, action == "rebuild", filter, ct, noRestore: noRestore, noBuild: noBuild, timeoutSeconds: timeoutSeconds).ConfigureAwait(false);
+        Semantic.Core.Process.DotnetSoftRunOutcome softRun = await RunDotnetSoftBoundedAsync(
+            verb, target, cfg, action == "rebuild", filter, ct,
+            noRestore: noRestore, noBuild: noBuild, timeoutSeconds: timeoutSeconds).ConfigureAwait(false);
+        string label = $"dotnet {verb} {Path.GetFileName(target)}{(filter is null ? "" : $" --filter {filter}")}";
+        if (softRun.StillRunning)
+        {
+            return HandoffDotnetToBackground(label, cfg, softRun, null);
+        }
+
+        Semantic.Core.Process.DotnetRunOutcome run = softRun.Completed!.Value;
+        if (run.ExitCode == 0 && !run.TimedOut)
+        {
+            await TryRecoverDegradedAfterBuildAsync(cfg, ct).ConfigureAwait(false);
+        }
         string artifact = StoreArtifact("build", run.Output);
         string verbSummary = run.TimedOut
-            ? $"dotnet {verb} {Path.GetFileName(target)}{(filter is null ? "" : $" --filter {filter}")} TIMED OUT."
-            : $"dotnet {verb} {Path.GetFileName(target)}{(filter is null ? "" : $" --filter {filter}")} exited with code {run.ExitCode}.";
+            ? $"{label} TIMED OUT."
+            : $"{label} exited with code {run.ExitCode}.";
         return new AgentResult(run.ExitCode == 0 && !run.TimedOut ? "ok" : "error",
             verbSummary,
             new
@@ -409,6 +456,92 @@ public sealed partial class WorkspaceHost
             },
             Artifact: artifact,
             Degraded: run.TimedOut);
+    }
+
+    private AgentResult HandoffDotnetToBackground(
+        string label,
+        string configuration,
+        Semantic.Core.Process.DotnetSoftRunOutcome soft,
+        string? priorOutput)
+    {
+        string partialBody = string.IsNullOrEmpty(priorOutput)
+            ? (soft.PartialOutput ?? string.Empty)
+            : priorOutput + Environment.NewLine + (soft.PartialOutput ?? string.Empty);
+        string partialLog = Semantic.Core.Process.BackgroundBuildTracker.FormatPartialLog(
+            partialBody, label, soft.ElapsedSeconds, soft.HardTimeout.TotalSeconds);
+        (string artifactId, string artifactHandle) = Semantic.Core.Process.BackgroundBuildTracker.CreateBuildArtifact(partialLog);
+
+        string[] partialTailLines = partialBody
+            .Split('\n')
+            .Select(l => l.TrimEnd('\r'))
+            .Where(l => !string.IsNullOrWhiteSpace(l))
+            .TakeLast(25)
+            .ToArray();
+        string partialTail = string.Join('\n', partialTailLines);
+
+        if (soft.BackgroundHandle is { } bgHandle)
+        {
+            IDisposable inFlightLease = _bgBuilds.BeginInFlight();
+            string? trxPath = soft.TrxPath;
+            _ = Task.Run(async () =>
+            {
+                using (inFlightLease)
+                {
+                    (Semantic.Core.Process.BoundedProcessResult procRes, double dur) =
+                        await bgHandle.WaitToCompletionAsync().ConfigureAwait(false);
+                    Semantic.Core.Process.DotnetRunOutcome finalRun =
+                        Semantic.Core.Process.DotnetRunner.FinalizeRunOutcome(procRes, trxPath);
+                    string fullBody = string.IsNullOrEmpty(priorOutput)
+                        ? finalRun.Output
+                        : priorOutput + Environment.NewLine + finalRun.Output;
+                    string finalSummary = finalRun.TimedOut
+                        ? FormattableString.Invariant($"{label} TIMED OUT after {soft.HardTimeout.TotalSeconds:F0}s (hard limit reached).")
+                        : FormattableString.Invariant($"{label} exited with code {finalRun.ExitCode} in {dur:F1}s.");
+                    string fullLog = Semantic.Core.Process.BackgroundBuildTracker.FormatCompletedLog(fullBody, finalSummary);
+                    Semantic.Core.Process.BackgroundBuildTracker.UpdateBuildArtifactAtomic(artifactId, fullLog);
+
+                    if (finalRun.ExitCode == 0 && !finalRun.TimedOut)
+                    {
+                        await TryRecoverDegradedAfterBuildAsync(configuration, CancellationToken.None).ConfigureAwait(false);
+                    }
+
+                    _bgBuilds.RecordCompleted(new Semantic.Core.Process.BackgroundBuildReport(
+                        label, artifactHandle, finalRun.ExitCode, finalRun.TimedOut, dur, finalSummary));
+                }
+            });
+        }
+
+        string handoffSummary = FormattableString.Invariant(
+            $"{label} still running after {soft.ElapsedSeconds:F1}s; continuing in background (hard limit {soft.HardTimeout.TotalSeconds:F0}s). Read {artifactHandle} or wait for next tool call for final result.");
+        return new AgentResult(
+            "ok",
+            handoffSummary,
+            new
+            {
+                stillRunning = true,
+                partial = true,
+                durationSeconds = soft.ElapsedSeconds,
+                hardTimeoutSeconds = (int)soft.HardTimeout.TotalSeconds,
+                lines = soft.PartialImportant,
+                output = partialTail,
+            },
+            Artifact: artifactHandle).WithNext($"read(\"{artifactHandle}\")");
+    }
+
+    private async Task TryRecoverDegradedAfterBuildAsync(string configuration, CancellationToken ct)
+    {
+        if (!Degraded)
+        {
+            return;
+        }
+        try
+        {
+            await ReloadSolutionAsync(configuration, allowAutoRestore: false, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException or OperationCanceledException)
+        {
+            await Console.Error.WriteLineAsync($"[reload] post-build degraded recovery skipped: {ex.Message}").ConfigureAwait(false);
+        }
     }
 
     private IEnumerable<Project> AffectedProjects(string? target)

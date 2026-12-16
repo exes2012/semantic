@@ -63,7 +63,7 @@ public sealed partial class WorkspaceHost : IDisposable
 
     private WorkspaceHost(Microsoft.CodeAnalysis.Workspace workspace, Solution solution, string slnPath,
         string configuration, double loadSeconds, IReadOnlyList<string> warnings, IReadOnlyList<string> unresolvedProjects,
-        SolutionManifest manifest, bool degraded)
+        SolutionManifest manifest, bool degraded, AutoRestoreInfo? autoRestore, bool deferredAutoRestore)
     {
         _workspace = workspace;
         _solution = solution;
@@ -74,6 +74,8 @@ public sealed partial class WorkspaceHost : IDisposable
         UnresolvedProjects = unresolvedProjects;
         Manifest = manifest;
         Degraded = degraded;
+        AutoRestore = autoRestore;
+        DeferredAutoRestore = deferredAutoRestore;
         _indexStore = new DocumentIndexStore(slnPath, configuration);
         RecordKnownFileStamps(solution);
         SeedEpochHistory();
@@ -83,8 +85,17 @@ public sealed partial class WorkspaceHost : IDisposable
     /// <param name="slnPath">Solution path.</param>
     /// <param name="configuration">Optional configuration.</param>
     /// <param name="ct">Cancellation token.</param>
-    public static async Task<WorkspaceHost> LoadAsync(string slnPath, string? configuration = null,
-        CancellationToken ct = default)
+    public static Task<WorkspaceHost> LoadAsync(string slnPath, string? configuration = null,
+        CancellationToken ct = default) =>
+        LoadAsync(slnPath, configuration, allowAutoRestore: true, ct);
+
+    /// <summary>Loads a solution into a warm workspace host with explicit auto-restore control.</summary>
+    /// <param name="slnPath">Solution path.</param>
+    /// <param name="configuration">Optional configuration.</param>
+    /// <param name="allowAutoRestore">When false (e.g. preview calls), never runs automatic <c>dotnet restore</c>.</param>
+    /// <param name="ct">Cancellation token.</param>
+    public static async Task<WorkspaceHost> LoadAsync(string slnPath, string? configuration,
+        bool allowAutoRestore, CancellationToken ct = default)
     {
         var phases = Stopwatch.StartNew();
         void Phase(string name)
@@ -104,15 +115,16 @@ public sealed partial class WorkspaceHost : IDisposable
         Phase("mef");
 
         var sw = Stopwatch.StartNew();
-        WorkspaceOpenOutcome opened = await OpenWorkspaceCoreAsync(slnPath, configuration, msbuildConfiguration, ct)
-            .ConfigureAwait(false);
+        WorkspaceOpenOutcome opened = await OpenWorkspaceCoreAsync(
+            slnPath, configuration, msbuildConfiguration, allowAutoRestore, ct).ConfigureAwait(false);
         sw.Stop();
         Phase("msbuild-open");
 
         await MaterializeDocumentTextsAsync(opened.Solution, ct).ConfigureAwait(false);
         Phase("document-texts");
         return new WorkspaceHost(opened.Workspace, opened.Solution, slnPath, configuration,
-            sw.Elapsed.TotalSeconds, opened.Warnings, opened.UnresolvedProjects, manifest, opened.Degraded);
+            sw.Elapsed.TotalSeconds, opened.Warnings, opened.UnresolvedProjects, manifest, opened.Degraded,
+            opened.AutoRestore, opened.DeferredAutoRestore);
     }
 
     private sealed record WorkspaceOpenOutcome(
@@ -120,25 +132,24 @@ public sealed partial class WorkspaceHost : IDisposable
         Solution Solution,
         List<string> Warnings,
         IReadOnlyList<string> UnresolvedProjects,
-        bool Degraded);
+        bool Degraded,
+        AutoRestoreInfo? AutoRestore,
+        bool DeferredAutoRestore);
 
     private static async Task<WorkspaceOpenOutcome> OpenWorkspaceCoreAsync(
-        string slnPath, string configuration, string msbuildConfiguration, CancellationToken ct)
+        string slnPath, string configuration, string msbuildConfiguration, bool allowAutoRestore, CancellationToken ct)
     {
         var warnings = new List<string>();
         Microsoft.CodeAnalysis.Workspace workspace;
         Solution solution;
         bool degraded = false;
+        AutoRestoreInfo? autoRestore = null;
+        bool deferredAutoRestore = false;
         IReadOnlyList<string> unresolvedProjects = Array.Empty<string>();
         MSBuildWorkspace? msbuildWorkspace = null;
         try
         {
-            msbuildWorkspace = MSBuildWorkspace.Create(new Dictionary<string, string>
-            {
-                ["Configuration"] = msbuildConfiguration,
-                ["WarningsNotAsErrors"] = "NU1603",
-            }, SharedHostServices.Value);
-            msbuildWorkspace.WorkspaceFailed += (_, e) => warnings.Add($"[{e.Diagnostic.Kind}] {e.Diagnostic.Message}");
+            msbuildWorkspace = CreateConfiguredMsBuildWorkspace(msbuildConfiguration, warnings);
             using var loadCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             loadCts.CancelAfter(LoadTimeout);
             solution = await OpenEntryPointAsync(msbuildWorkspace, slnPath, warnings, loadCts.Token).ConfigureAwait(false);
@@ -146,10 +157,36 @@ public sealed partial class WorkspaceHost : IDisposable
             List<string> unrestored = GetUnrestoredProjects(solution);
             int packageProjects = CountPackageConsumingProjects(solution);
             List<string> otherConfiguration = GetOtherConfigurationRestores(solution, msbuildConfiguration);
+            bool everyPackageProjectUnrestored = packageProjects > 0 && unrestored.Count >= packageProjects;
+
+            if (everyPackageProjectUnrestored)
+            {
+                if (allowAutoRestore)
+                {
+                    autoRestore = await TryAutoRestoreForUnrestoredSolutionAsync(
+                        slnPath, msbuildConfiguration, warnings, ct).ConfigureAwait(false);
+                    if (autoRestore is { Succeeded: true })
+                    {
+                        msbuildWorkspace.Dispose();
+                        msbuildWorkspace = CreateConfiguredMsBuildWorkspace(msbuildConfiguration, warnings);
+                        using var reloadCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        reloadCts.CancelAfter(LoadTimeout);
+                        solution = await OpenEntryPointAsync(msbuildWorkspace, slnPath, warnings, reloadCts.Token).ConfigureAwait(false);
+                        unrestored = GetUnrestoredProjects(solution);
+                        packageProjects = CountPackageConsumingProjects(solution);
+                        otherConfiguration = GetOtherConfigurationRestores(solution, msbuildConfiguration);
+                        everyPackageProjectUnrestored = packageProjects > 0 && unrestored.Count >= packageProjects;
+                    }
+                }
+                else
+                {
+                    deferredAutoRestore = true;
+                }
+            }
+
             unresolvedProjects = [.. unrestored, .. otherConfiguration];
             warnings.AddRange(unrestored);
             warnings.AddRange(otherConfiguration);
-            bool everyPackageProjectUnrestored = packageProjects > 0 && unrestored.Count >= packageProjects;
             if (solution.ProjectIds.Count == 0 || solution.Projects.All(project => !project.SupportsCompilation) ||
                 everyPackageProjectUnrestored)
             {
@@ -176,7 +213,18 @@ public sealed partial class WorkspaceHost : IDisposable
         }
 
         AddRestoreHint(warnings, configuration);
-        return new WorkspaceOpenOutcome(workspace, solution, warnings, unresolvedProjects, degraded);
+        return new WorkspaceOpenOutcome(workspace, solution, warnings, unresolvedProjects, degraded, autoRestore, deferredAutoRestore);
+    }
+
+    private static MSBuildWorkspace CreateConfiguredMsBuildWorkspace(string msbuildConfiguration, List<string> warnings)
+    {
+        var msbuildWorkspace = MSBuildWorkspace.Create(new Dictionary<string, string>
+        {
+            ["Configuration"] = msbuildConfiguration,
+            ["WarningsNotAsErrors"] = "NU1603",
+        }, SharedHostServices.Value);
+        msbuildWorkspace.WorkspaceFailed += (_, e) => warnings.Add($"[{e.Diagnostic.Kind}] {e.Diagnostic.Message}");
+        return msbuildWorkspace;
     }
 
     private static async Task<Solution> OpenEntryPointAsync(
@@ -205,15 +253,22 @@ public sealed partial class WorkspaceHost : IDisposable
     /// <summary>Reloads the solution atomically with timeout, cleanup on error, and degraded fallback.</summary>
     /// <param name="configuration">Optional configuration.</param>
     /// <param name="ct">Cancellation token.</param>
-    public async Task ReloadSolutionAsync(string? configuration = null, CancellationToken ct = default)
+    public Task ReloadSolutionAsync(string? configuration = null, CancellationToken ct = default) =>
+        ReloadSolutionAsync(configuration, allowAutoRestore: true, ct);
+
+    /// <summary>Reloads the solution atomically with explicit auto-restore control.</summary>
+    /// <param name="configuration">Optional configuration.</param>
+    /// <param name="allowAutoRestore">Whether to attempt automatic <c>dotnet restore</c> if packages are unrestored.</param>
+    /// <param name="ct">Cancellation token.</param>
+    public async Task ReloadSolutionAsync(string? configuration, bool allowAutoRestore, CancellationToken ct = default)
     {
         configuration = string.IsNullOrWhiteSpace(configuration) ? Configuration : configuration;
         await _reloadGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             string msbuildConfiguration = MsBuildConfiguration(SolutionPath, configuration);
-            WorkspaceOpenOutcome opened = await OpenWorkspaceCoreAsync(SolutionPath, configuration, msbuildConfiguration, ct)
-                .ConfigureAwait(false);
+            WorkspaceOpenOutcome opened = await OpenWorkspaceCoreAsync(
+                SolutionPath, configuration, msbuildConfiguration, allowAutoRestore, ct).ConfigureAwait(false);
             await MaterializeDocumentTextsAsync(opened.Solution, ct).ConfigureAwait(false);
 
             long nextEpoch;
@@ -231,6 +286,11 @@ public sealed partial class WorkspaceHost : IDisposable
                 LoadWarnings = opened.Warnings;
                 UnresolvedProjects = opened.UnresolvedProjects;
                 Degraded = opened.Degraded;
+                if (opened.AutoRestore is not null)
+                {
+                    AutoRestore = opened.AutoRestore;
+                }
+                DeferredAutoRestore = opened.DeferredAutoRestore;
                 nextEpoch = ++_solutionEpoch;
             }
 

@@ -42,6 +42,7 @@ public sealed partial class WorkspaceHost
                 indexCacheMisses = _indexStore.CacheMisses,
                 manifest = Manifest.Path,
                 degraded = Degraded,
+                autoRestore = AutoRestore,
             });
         }
 
@@ -77,6 +78,8 @@ public sealed partial class WorkspaceHost
                 configuration = Configuration,
                 projects = CurrentSolution.ProjectIds.Count,
                 epoch = SolutionEpoch,
+                degraded = Degraded,
+                autoRestore = AutoRestore,
             });
         }
 

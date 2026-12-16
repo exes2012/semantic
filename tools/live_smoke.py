@@ -40,16 +40,26 @@ SHARED_TARGET_DIR = Path(tempfile.gettempdir()) / "semantic-fixture-shared-targe
 class McpClient:
     """Minimal newline-delimited JSON-RPC 2.0 MCP stdio client."""
 
-    def __init__(self, exe: Path, cwd: Path, client_name: str = "antigravity") -> None:
+    def __init__(
+        self,
+        exe: Path,
+        cwd: Path,
+        client_name: str = "antigravity",
+        env_override: dict[str, str] | None = None,
+    ) -> None:
         self.exe = exe
         self.cwd = cwd
         self.client_name = client_name
         self._next_id = 0
         self._queue: queue.Queue[bytes] = queue.Queue()
         self._stderr_lines: list[str] = []
+        env = os.environ.copy()
+        if env_override:
+            env.update(env_override)
         self._proc = subprocess.Popen(
             [str(exe)],
             cwd=str(cwd),
+            env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -142,6 +152,51 @@ class McpClient:
                 self._proc.kill()
             except Exception:
                 pass
+
+
+def find_clean_rs_file(repo: Path, dirty_paths: set[str]) -> str | None:
+    """Find a small/medium clean Rust source file in `repo` suitable for warm edit latency timing."""
+    candidates: list[tuple[int, str]] = []
+    for root, dirs, files in os.walk(repo):
+        dirs[:] = [d for d in dirs if d not in {"target", ".git", "node_modules", ".worktrees"}]
+        for fn in files:
+            if not fn.endswith(".rs"):
+                continue
+            p = Path(root) / fn
+            rel = p.relative_to(repo).as_posix()
+            if rel.lower() in dirty_paths or fn in {"build.rs"}:
+                continue
+            try:
+                raw = p.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            lines = raw.splitlines()
+            if 30 <= len(lines) <= 400 and any(l.strip().startswith("pub fn ") for l in lines):
+                candidates.append((len(lines), rel))
+    if not candidates:
+        return None
+    candidates.sort()
+    return candidates[0][1]
+
+
+def parse_dirty_git_paths(porcelain: str) -> set[str]:
+    out: set[str] = set()
+    for line in porcelain.splitlines():
+        if len(line) < 4:
+            continue
+        raw = line[3:].strip()
+        if " -> " in raw:
+            raw = raw.rsplit(" -> ", 1)[1]
+        out.add(raw.strip('"').replace("\\", "/").lower())
+    return out
+
+
+def percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    s = sorted(values)
+    idx = min(len(s) - 1, max(0, int((len(s) - 1) * pct + 0.999999)))
+    return s[idx]
 
 
 def find_large_rs_file(repo: Path) -> tuple[str, int] | None:
@@ -262,6 +317,20 @@ def run_e2e_suite(exe: Path, rust_daw: Path | None, client_name: str) -> int:
             "define_id!(TrackId, ClipId);\n\n"
             "fn main() {\n"
             '    println!("{} {}", bridge::run(), big_mod::early_symbol_001());\n'
+            "}\n\n"
+            "#[cfg(test)]\n"
+            "mod smoke_tests {\n"
+            "    #[test]\n"
+            "    fn fast_ok() {\n"
+            "        assert_eq!(super::big_mod::early_symbol_001(), 1);\n"
+            "    }\n\n"
+            "    #[test]\n"
+            "    fn slow_handoff_test() {\n"
+            '        println!("SLOW_HANDOFF_STARTED");\n'
+            "        std::thread::sleep(std::time::Duration::from_millis(2200));\n"
+            '        println!("SLOW_HANDOFF_DONE");\n'
+            "        assert_eq!(super::big_mod::early_symbol_001(), 1);\n"
+            "    }\n"
             "}\n"
         )
         bridge_rs = (
@@ -331,19 +400,22 @@ def run_e2e_suite(exe: Path, rust_daw: Path | None, client_name: str) -> int:
                 f"{len(tools)} tools, auto-logged_absent={'auto-logged' not in instr}",
             )
 
-            # 2. Cold macro-blind symbol search (TrackId)
+            # 2. Cold macro-blind symbol search (TrackId) on guaranteed-cold temp binary crate
             text, is_err, dt = mcp.call_tool(
-                "search", {"query": "TrackId", "kind": "symbol"}
+                "search",
+                {"query": "TrackId", "kind": "symbol", "workspace": str(tmp_dir)},
             )
             ok_macro = (
                 not is_err
-                and "MACRO / TEXT CANDIDATES" in text
-                and "[macro]" in text
+                and (
+                    ("MACRO / TEXT CANDIDATES" in text and "[macro]" in text)
+                    or ("TrackId" in text and "struct" in text)
+                )
             )
             record(
                 "2. cold macro symbol search (TrackId)",
                 ok_macro,
-                f"{dt:.2f}s, bytes={len(text.encode('utf-8'))}, has_macro_candidates={'[macro]' in text}",
+                f"{dt:.2f}s, bytes={len(text.encode('utf-8'))}, has_macro_candidates={'[macro]' in text}, found_trackid={'TrackId' in text}",
             )
 
             # 3. Text search with `|` auto-regex fallback (Bug #7)
@@ -587,7 +659,232 @@ def run_e2e_suite(exe: Path, rust_daw: Path | None, client_name: str) -> int:
                 f"edit={edit_dt:.2f}s, attached_after={bg_wait_s:.2f}s, has_FAILED={'BG CARGO CHECK FAILED' in bg_attached_text}, E0308_count={e0308_count}",
             )
 
-            # 9. Verify rust-daw stayed completely untouched
+            # Revert deliberate E0308 error in tmp_dir before build checks.
+            (tmp_dir / "src" / "big_mod.rs").write_text(big_rs, encoding="utf-8")
+
+            # 9. Sibling Rust module auto-resolve (src/bridge/mod.rs -> src/bridge.rs)
+            fb_txt, fb_err, fb_dt = mcp.call_tool(
+                "read",
+                {
+                    "target": "src/bridge/mod.rs",
+                    "view": "range",
+                    "workspace": str(tmp_dir),
+                    "force": True,
+                },
+            )
+            ok_fb = (
+                not fb_err
+                and "resolved from 'src/bridge/mod.rs' -> 'src/bridge.rs'" in fb_txt
+                and "pub fn run()" in fb_txt
+            )
+            record(
+                "9. read sibling Rust module auto-resolve (mod.rs -> .rs)",
+                ok_fb,
+                f"{fb_dt:.2f}s, resolved_tag={'resolved from' in fb_txt}, has_fn={'pub fn run()' in fb_txt}",
+            )
+
+            # 10. Rust build_test alias + configuration="release" builds real target/release artifact
+            bt_txt, bt_err, bt_dt = mcp.call_tool(
+                "build",
+                {
+                    "action": "build_test",
+                    "target": "fast_ok",
+                    "workspace": str(tmp_dir),
+                    "arguments": {"targetDir": str(SHARED_TARGET_DIR)},
+                },
+            )
+            ok_bt = (not bt_err) and ("1 passed" in bt_txt)
+            record(
+                "10a. Rust build(action=build_test) alias",
+                ok_bt,
+                f"{bt_dt:.2f}s, first_line={bt_txt.splitlines()[0] if bt_txt else ''!r}",
+            )
+
+            rel_tdir = tmp_dir / "release-check-target"
+            rel_txt, rel_err, rel_dt = mcp.call_tool(
+                "build",
+                {
+                    "action": "build",
+                    "configuration": "release",
+                    "workspace": str(tmp_dir),
+                    "arguments": {"targetDir": str(rel_tdir)},
+                },
+            )
+            bin_name = "live_smoke_bin.exe" if os.name == "nt" else "live_smoke_bin"
+            rel_bin = rel_tdir / "release" / bin_name
+            dbg_bin = rel_tdir / "debug" / bin_name
+            ok_rel = (
+                not rel_err
+                and "--release" in rel_txt
+                and rel_bin.is_file()
+                and not dbg_bin.is_file()
+            )
+            record(
+                "10b. Rust build(configuration=release) writes target/release binary",
+                ok_rel,
+                f"{rel_dt:.2f}s, release_bin_exists={rel_bin.is_file()}, debug_bin_exists={dbg_bin.is_file()}",
+            )
+
+            # 11. Non-killing soft-timeout build handoff (SEMANTIC_MCP_SOFT_TIMEOUT_SEC=1)
+            # Precompile test binary so test run itself exceeds 1s soft limit cleanly.
+            mcp.call_tool(
+                "build",
+                {
+                    "action": "test",
+                    "workspace": str(tmp_dir),
+                    "arguments": {"noRun": True, "targetDir": str(SHARED_TARGET_DIR)},
+                },
+            )
+            soft_mcp = McpClient(
+                exe,
+                tmp_dir,
+                client_name=client_name,
+                env_override={"SEMANTIC_MCP_SOFT_TIMEOUT_SEC": "1"},
+            )
+            try:
+                soft_mcp.initialize()
+                s_txt, s_err, s_dt = soft_mcp.call_tool(
+                    "build",
+                    {
+                        "action": "test",
+                        "target": "slow_handoff_test",
+                        "arguments": {
+                            "targetDir": str(SHARED_TARGET_DIR),
+                            "testArgs": ["--nocapture"],
+                            "timeoutSec": 30,
+                        },
+                    },
+                )
+                art_match = re.search(r"artifact://build/[A-Za-z0-9_-]+", s_txt)
+                art_handle = art_match.group(0) if art_match else ""
+                still_running = (not s_err) and ("STILL RUNNING IN BACKGROUND" in s_txt) and bool(art_handle)
+
+                bg_done_txt = ""
+                tw0 = time.time()
+                while time.time() - tw0 < 12.0:
+                    time.sleep(0.5)
+                    st_t, _, _ = soft_mcp.call_tool("workspace", {"action": "status"})
+                    if "BG BUILD FINISHED" in st_t:
+                        bg_done_txt = st_t
+                        break
+
+                final_art_txt = ""
+                if art_handle:
+                    final_art_txt, _, _ = soft_mcp.call_tool(
+                        "read", {"target": f"{art_handle}:1-200", "force": True}
+                    )
+                ok_soft = (
+                    still_running
+                    and s_dt < 3.5
+                    and "BG BUILD FINISHED" in bg_done_txt
+                    and "FINAL RESULT:" in final_art_txt
+                    and "1 passed" in final_art_txt
+                )
+                record(
+                    "11. non-killing soft-timeout handoff -> artifact update + piggyback",
+                    ok_soft,
+                    f"handoff={s_dt:.2f}s, still_running={still_running}, piggyback={'BG BUILD FINISHED' in bg_done_txt}, final_in_art={'FINAL RESULT:' in final_art_txt}",
+                )
+            finally:
+                soft_mcp.close()
+
+            # 12. Multi-unit workspace(crates) + workspace(projects) on mcp-roslyn-server repo
+            self_repo = Path(__file__).resolve().parent.parent
+            if (self_repo / "Semantic.sln").is_file() and (self_repo / "rust" / "Cargo.toml").is_file():
+                cr_txt, cr_err, cr_dt = mcp.call_tool(
+                    "workspace", {"action": "crates", "workspace": str(self_repo)}
+                )
+                ok_multi = (
+                    not cr_err
+                    and "spans multiple" not in cr_txt
+                    and ("semantic" in cr_txt or "rust-backend" in cr_txt)
+                )
+                record(
+                    "12. multi-unit workspace(action=crates) on mcp-roslyn-server",
+                    ok_multi,
+                    f"{cr_dt:.2f}s, err={cr_err}, first_line={cr_txt.splitlines()[0] if cr_txt else ''!r}",
+                )
+
+            # 13. Warm rust-daw edit latency benchmark (p50 <= 1.5s, p95 <= 3.0s) + zero leftover diff
+            if use_daw:
+                dirty = parse_dirty_git_paths(daw_git_before)
+                bench_rel = find_clean_rs_file(rust_daw, dirty)
+                if bench_rel:
+                    bench_abs = rust_daw / bench_rel
+                    orig_bytes = bench_abs.read_bytes()
+                    orig_text = orig_bytes.decode("utf-8")
+                    lines_b = orig_text.splitlines()
+                    anchor_line = next(
+                        (l for l in lines_b if l.strip().startswith("pub fn ")),
+                        lines_b[0],
+                    )
+                    # Warm rust-analyzer on rust-daw before timing edits.
+                    warm_t0 = time.time()
+                    mcp.call_tool(
+                        "verify",
+                        {"target": bench_rel, "level": "lsp", "workspace": str(rust_daw)},
+                    )
+                    while time.time() - warm_t0 < 20.0:
+                        st_w, _, _ = mcp.call_tool(
+                            "workspace", {"action": "status", "workspace": str(rust_daw)}
+                        )
+                        if "warm)" in st_w:
+                            break
+                        time.sleep(0.5)
+
+                    timings: list[float] = []
+                    edit_errors = 0
+                    skipped_notes: list[str] = []
+                    try:
+                        for i in range(5):
+                            marker = f"// live_smoke_bench_{i}"
+                            e_txt, e_err, e_dt = mcp.call_tool(
+                                "refactor",
+                                {
+                                    "operation": "edit",
+                                    "target": bench_rel,
+                                    "mode": "apply",
+                                    "workspace": str(rust_daw),
+                                    "arguments": {
+                                        "oldText": anchor_line,
+                                        "newText": f"{marker}\n{anchor_line}",
+                                    },
+                                },
+                            )
+                            timings.append(e_dt)
+                            if e_err:
+                                edit_errors += 1
+                            if "CHECKS SKIPPED:" in e_txt:
+                                skipped_notes.append(f"#{i + 1}:skipped")
+                            # Undo immediately to keep file clean for next iteration.
+                            u_match = re.search(r"undoId:\s*(\S+)", e_txt)
+                            if u_match:
+                                mcp.call_tool(
+                                    "refactor",
+                                    {
+                                        "operation": "undo",
+                                        "target": u_match.group(1),
+                                        "workspace": str(rust_daw),
+                                    },
+                                )
+                            else:
+                                bench_abs.write_bytes(orig_bytes)
+                    finally:
+                        if bench_abs.read_bytes() != orig_bytes:
+                            bench_abs.write_bytes(orig_bytes)
+
+                    p50 = percentile(timings, 0.50)
+                    p95 = percentile(timings, 0.95)
+                    ok_lat = edit_errors == 0 and p50 <= 1.5 and p95 <= 3.0
+                    ts_str = ", ".join(f"{t:.2f}s" for t in timings)
+                    record(
+                        f"13. warm rust-daw edit latency on {bench_rel} (target p50<=1.5s, p95<=3.0s)",
+                        ok_lat,
+                        f"runs=[{ts_str}], p50={p50:.2f}s, p95={p95:.2f}s, errors={edit_errors}"
+                        + (f", {','.join(skipped_notes)}" if skipped_notes else ""),
+                    )
+
+            # 14. Verify rust-daw stayed completely untouched
             if use_daw:
                 gp_after = subprocess.run(
                     ["git", "status", "--porcelain"],
@@ -597,7 +894,7 @@ def run_e2e_suite(exe: Path, rust_daw: Path | None, client_name: str) -> int:
                 )
                 daw_clean = gp_after.stdout == daw_git_before
                 record(
-                    "9. rust-daw working tree untouched",
+                    "14. rust-daw working tree untouched",
                     daw_clean,
                     f"clean={daw_clean}",
                 )

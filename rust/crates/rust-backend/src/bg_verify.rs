@@ -310,7 +310,12 @@ async fn run_bg_cargo_with_lock_watch(
         deny_warnings: false,
         strict_lints: false,
         lib_only: false,
+        release: false,
+        tests_only: false,
+        workspace_all: false,
+        jobs: None,
         timeout_secs: Some(timeout.as_secs().max(5)),
+        soft_timeout_override: None,
     });
 
     let mut cmd = Command::new(cargo_binary());

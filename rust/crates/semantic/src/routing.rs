@@ -744,6 +744,7 @@ fn prefix_recursive(value: &mut Value, alias: &str, prefix: &str) {
 pub fn strip_alias_in_params(params: &mut Value, alias: &str) {
     let prefix = format!("{alias}::");
     if let Value::Object(map) = params {
+        let mut remove_keys: Vec<String> = Vec::new();
         for (k, v) in map.iter_mut() {
             let is_id_key = k.eq_ignore_ascii_case("target")
                 || k.eq_ignore_ascii_case("scope")
@@ -753,13 +754,22 @@ pub fn strip_alias_in_params(params: &mut Value, alias: &str) {
             }
             if let Value::String(s) = v {
                 if let Some(rest) = strip_prefix_ascii_ci(s, &prefix) {
-                    if !rest.is_empty() {
+                    if rest.trim().is_empty() {
+                        if k.eq_ignore_ascii_case("target") {
+                            remove_keys.push(k.clone());
+                        } else {
+                            *v = Value::Null;
+                        }
+                    } else {
                         *s = rest.to_string();
                     }
                 } else if k.eq_ignore_ascii_case("scope") && s.eq_ignore_ascii_case(alias) {
                     *v = Value::Null;
                 }
             }
+        }
+        for k in remove_keys {
+            map.remove(&k);
         }
     }
 }

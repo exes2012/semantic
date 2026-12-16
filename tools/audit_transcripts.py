@@ -82,6 +82,26 @@ def is_code_path(path_str: str) -> bool:
     return ext in CODE_EXTS
 
 
+def norm_abs_path(path_str: str) -> str:
+    return path_str.replace("\\", "/").strip().lower()
+
+
+def norm_rel_tail(path_str: str) -> str:
+    p = path_str.replace("\\", "/").strip().lstrip("./").lower()
+    if ":" in p and not (len(p) >= 2 and p[1] == ":"):
+        p = p.split(":", 1)[0]
+    return p
+
+
+def path_was_seen(abs_norm: str, known_abs: set[str], known_rel: set[str]) -> bool:
+    if abs_norm in known_abs:
+        return True
+    for rel in known_rel:
+        if rel and (abs_norm == rel or abs_norm.endswith("/" + rel)):
+            return True
+    return False
+
+
 def audit_transcript(path: Path) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     with path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -97,6 +117,11 @@ def audit_transcript(path: Path) -> dict[str, Any]:
     stats = Counter()
     mcp_tool_counts = Counter()
     read_range_turns: dict[str, list[int]] = defaultdict(list)
+    known_abs_code: set[str] = set()
+    known_rel_code: set[str] = set()
+    code_path_re = re.compile(
+        r"([A-Za-z0-9_./\\-]+\.(?:rs|cs|ts|tsx|js|jsx|html))\b", re.IGNORECASE
+    )
 
     i = 0
     turn_idx = 0
@@ -141,28 +166,60 @@ def audit_transcript(path: Path) -> dict[str, Any]:
                     if tname == "read":
                         view = str(ia.get("view") or "auto").lower()
                         tgt = str(ia.get("target") or "").split(":")[0].replace("\\", "/")
-                        if is_code_path(tgt) and view in ("range", "content", "auto"):
-                            read_range_turns[tgt].append(turn_idx)
+                        if is_code_path(tgt):
+                            known_rel_code.add(norm_rel_tail(tgt))
+                            if view in ("range", "content", "auto"):
+                                read_range_turns[tgt].append(turn_idx)
+                    elif tname in ("refactor", "cleanup", "verify"):
+                        tgt = str(ia.get("target") or "").split(":")[0].replace("\\", "/")
+                        if is_code_path(tgt):
+                            known_rel_code.add(norm_rel_tail(tgt))
+                    if tname in ("search", "workspace", "context", "read") and not is_err:
+                        for m in code_path_re.findall(body):
+                            if is_code_path(m):
+                                known_rel_code.add(norm_rel_tail(m))
                 elif srv == "fastsh" and tname in ("run", "run_batch"):
                     cmd = str(ia.get("cmd") or "") + " " + json.dumps(ia.get("cmds") or ia.get("jobs") or "")
                     if SHELL_BYPASS_RE.search(cmd):
                         stats["shellBuildBypasses"] += 1
+                    if not is_err:
+                        for m in code_path_re.findall(body):
+                            if is_code_path(m):
+                                known_rel_code.add(norm_rel_tail(m))
             elif name == "run_command":
                 cmd = str(args.get("CommandLine") or "")
                 if SHELL_BYPASS_RE.search(cmd):
                     stats["shellBuildBypasses"] += 1
+                if not is_err:
+                    for m in code_path_re.findall(body):
+                        if is_code_path(m):
+                            known_rel_code.add(norm_rel_tail(m))
             elif name == "read_file":
                 p = str(args.get("Path") or args.get("AbsolutePath") or "")
                 if is_code_path(p):
                     stats["codeReadFile"] += 1
+                    known_abs_code.add(norm_abs_path(p))
             elif name == "write_file":
                 p = str(args.get("Path") or args.get("TargetFile") or "")
                 if is_code_path(p):
                     stats["codeWriteFile"] += 1
+                    ap = norm_abs_path(p)
+                    overwrite_flag = bool(args.get("Overwrite")) or bool(args.get("Append"))
+                    seen_before = path_was_seen(ap, known_abs_code, known_rel_code)
+                    if seen_before or (overwrite_flag and "Overwrote" in body):
+                        stats["codeWriteOverwrite"] += 1
+                    elif not overwrite_flag and not is_err:
+                        stats["codeWriteNew"] += 1
+                    elif seen_before:
+                        stats["codeWriteOverwrite"] += 1
+                    else:
+                        stats["codeWriteNew"] += 1
+                    known_abs_code.add(ap)
             elif name == "edit_file":
                 p = str(args.get("Path") or "")
                 if is_code_path(p):
                     stats["codeEditFile"] += 1
+                    known_abs_code.add(norm_abs_path(p))
 
         turn_idx += 1
         i = j
@@ -270,6 +327,8 @@ def main() -> int:
         "pagingChains": agg["pagingChains"],
         "codeReadFile": agg["codeReadFile"],
         "codeWriteFile": agg["codeWriteFile"],
+        "codeWriteNew": agg["codeWriteNew"],
+        "codeWriteOverwrite": agg["codeWriteOverwrite"],
         "codeEditFile": agg["codeEditFile"],
         "shellBuildBypasses": agg["shellBuildBypasses"],
         "mcpTools": dict(mcp_tools),
@@ -279,7 +338,8 @@ def main() -> int:
         f"Audited {audited_sessions} session(s) ({record['turns']} turns): "
         f"mcp={record['mcpCalls']} (err={record['mcpErrors']}, trunc={record['mcpTruncated']}, "
         f"spills={record['spills']}, paging>=3={record['pagingChains']}) | "
-        f"workarounds: read_file={record['codeReadFile']}, write_file={record['codeWriteFile']}, "
+        f"workarounds: read_file={record['codeReadFile']}, "
+        f"write_file={record['codeWriteFile']}(new={record['codeWriteNew']},overwrite={record['codeWriteOverwrite']}), "
         f"edit_file={record['codeEditFile']}, shellBypass={record['shellBuildBypasses']}"
     )
 

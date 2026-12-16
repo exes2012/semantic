@@ -7,10 +7,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::process::Command;
 
-use crate::build_log::store_build_log;
-use crate::process_exec::{
-    resolve_build_timeout, resolve_pipe_grace, run_bounded_command, BoundedOutput,
+use crate::bg_build::{
+    format_partial_running_log, resolve_soft_build_timeout, run_soft_bounded_command,
+    spawn_bg_build_continuation, SoftBoundedOutcome,
 };
+use crate::build_log::store_build_log;
+use crate::process_exec::{resolve_build_timeout, resolve_pipe_grace, BoundedOutput};
 use crate::uri::{enumerate_workspace_files, normalize_path, relative_path};
 use crate::AgentResult;
 
@@ -244,7 +246,12 @@ pub struct CargoRunOptions<'a> {
     pub deny_warnings: bool,
     pub strict_lints: bool,
     pub lib_only: bool,
+    pub release: bool,
+    pub tests_only: bool,
+    pub workspace_all: bool,
+    pub jobs: Option<u32>,
     pub timeout_secs: Option<u64>,
+    pub soft_timeout_override: Option<Duration>,
 }
 
 /// Builds the exact `cargo` CLI arguments for `opts` (extracted for deterministic unit tests).
@@ -288,9 +295,16 @@ pub fn build_cargo_args(opts: &CargoRunOptions<'_>) -> Vec<String> {
     let has_packages = opts.crate_info.is_some()
         || opts.packages.iter().any(|p| !p.trim().is_empty());
     let has_excludes = opts.exclude.iter().any(|ex| !ex.trim().is_empty());
-    if has_excludes && !has_packages {
+    if (has_excludes || opts.workspace_all) && !has_packages {
         // Cargo rejects `--exclude` unless `--workspace` is explicitly passed.
         args.push("--workspace".to_string());
+    }
+    if opts.release {
+        args.push("--release".to_string());
+    }
+    if let Some(j) = opts.jobs.filter(|&j| j >= 1) {
+        args.push("-j".to_string());
+        args.push(j.to_string());
     }
     for ex in opts.exclude {
         let trimmed = ex.trim();
@@ -345,6 +359,15 @@ pub fn build_cargo_args(opts: &CargoRunOptions<'_>) -> Vec<String> {
             args.push("--bin".to_string());
             args.push(b.to_string());
         }
+        if opts.tests_only
+            && !opts.lib_only
+            && !opts.doc_tests
+            && opts.test_target.is_none()
+            && opts.bin_target.is_none()
+            && !opts.all_targets
+        {
+            args.push("--tests".to_string());
+        }
         if opts.all_targets
             && !opts.lib_only
             && !opts.doc_tests
@@ -383,8 +406,12 @@ pub fn build_cargo_args(opts: &CargoRunOptions<'_>) -> Vec<String> {
             args.extend(extra_test_args);
         }
     }
-    if matches!(opts.action, "check" | "build" | "clippy") && opts.all_targets {
-        args.push("--all-targets".to_string());
+    if matches!(opts.action, "check" | "build" | "clippy") {
+        if opts.all_targets {
+            args.push("--all-targets".to_string());
+        } else if opts.tests_only {
+            args.push("--tests".to_string());
+        }
     }
     if matches!(opts.action, "check" | "build" | "clippy") {
         args.push("--message-format=json".to_string());
@@ -436,7 +463,12 @@ pub async fn run_cargo(workspace_root: &Path, opts: CargoRunOptions<'_>) -> Agen
         deny_warnings: _,
         strict_lints,
         lib_only: _,
+        release,
+        tests_only: _,
+        workspace_all: _,
+        jobs: _,
         timeout_secs,
+        soft_timeout_override,
     } = opts;
     let active_filter = if action == "test" {
         test_filter.map(str::trim).filter(|s| !s.is_empty())
@@ -445,6 +477,7 @@ pub async fn run_cargo(workspace_root: &Path, opts: CargoRunOptions<'_>) -> Agen
     };
 
     let timeout = resolve_build_timeout(timeout_secs);
+    let soft_timeout = soft_timeout_override.unwrap_or_else(resolve_soft_build_timeout);
     let pipe_grace = resolve_pipe_grace();
     let mut cmd = Command::new(cargo_binary());
     cmd.current_dir(workspace_root).args(&args);
@@ -452,29 +485,12 @@ pub async fn run_cargo(workspace_root: &Path, opts: CargoRunOptions<'_>) -> Agen
         cmd.env(k, v);
     }
 
-    let output = match run_bounded_command(cmd, timeout, pipe_grace).await {
-        Ok(out) => out,
-        Err(e) => {
-            let missing = e.kind() == std::io::ErrorKind::NotFound;
-            let mut res = AgentResult::error(format!("Failed to execute cargo {action}: {e}"));
-            if missing {
-                res.degraded = true;
-                res.data = Some(json!({
-                    "degradedReasons": [format!("Required tool '{}' not found on PATH", cargo_binary())],
-                    "checksSkipped": [format!("cargo {action}")],
-                }));
-            }
-            return res;
-        }
-    };
-
-    let duration_seconds = output.duration_seconds;
-    let exit_code = output.exit_code;
-    let stdout = &output.stdout;
-    let stderr = &output.stderr;
     let mut scope_label = crate_info
         .map(|c| format!(" -p {}", c.name))
         .unwrap_or_default();
+    if release {
+        scope_label.push_str(" --release");
+    }
     for ex in exclude {
         let trimmed = ex.trim();
         if !trimmed.is_empty() {
@@ -503,6 +519,37 @@ pub async fn run_cargo(workspace_root: &Path, opts: CargoRunOptions<'_>) -> Agen
         scope_label.push_str(" -- ");
         scope_label.push_str(&extra_filters.join(" "));
     }
+
+    let output = match run_soft_bounded_command(cmd, soft_timeout, timeout, pipe_grace).await {
+        Ok(SoftBoundedOutcome::Finished(out)) => out,
+        Ok(SoftBoundedOutcome::ContinuedInBackground { partial, bg }) => {
+            return handoff_cargo_to_background(
+                workspace_root,
+                action,
+                &scope_label,
+                partial,
+                *bg,
+                timeout,
+            );
+        }
+        Err(e) => {
+            let missing = e.kind() == std::io::ErrorKind::NotFound;
+            let mut res = AgentResult::error(format!("Failed to execute cargo {action}: {e}"));
+            if missing {
+                res.degraded = true;
+                res.data = Some(json!({
+                    "degradedReasons": [format!("Required tool '{}' not found on PATH", cargo_binary())],
+                    "checksSkipped": [format!("cargo {action}")],
+                }));
+            }
+            return res;
+        }
+    };
+
+    let duration_seconds = output.duration_seconds;
+    let exit_code = output.exit_code;
+    let stdout = &output.stdout;
+    let stderr = &output.stderr;
 
     if matches!(action, "fmt" | "fmt_check") {
         let combined = if stdout.trim().is_empty() {
@@ -692,6 +739,166 @@ pub async fn run_cargo(workspace_root: &Path, opts: CargoRunOptions<'_>) -> Agen
         next: None,
         degraded,
     }
+}
+
+fn handoff_cargo_to_background(
+    workspace_root: &Path,
+    action: &str,
+    scope_label: &str,
+    partial: BoundedOutput,
+    bg: crate::bg_build::BackgroundProcess,
+    hard_timeout: Duration,
+) -> AgentResult {
+    let label = format!("cargo {action}{scope_label}");
+    let partial_body = if action == "test" {
+        combine_test_streams(&partial.stdout, &partial.stderr)
+    } else {
+        build_cargo_raw_log(&partial.stdout, &partial.stderr)
+    };
+    let partial_log = format_partial_running_log(
+        &partial_body,
+        &label,
+        partial.duration_seconds,
+        hard_timeout.as_secs(),
+    );
+    let stored = store_build_log(&partial_log);
+    let (artifact_id, artifact_handle, total_lines, toc) = match stored {
+        Some(s) => (Some(s.id), Some(s.handle), Some(s.total_lines), s.toc),
+        None => (None, None, None, Vec::new()),
+    };
+
+    let partial_detail = if action == "test" {
+        let (p, f, _) = count_test_totals(&partial.stdout);
+        format!("partial: {p} passed, {f} failed so far")
+    } else {
+        let diags = parse_cargo_json_diagnostics(&partial.stdout);
+        let errs = diags
+            .iter()
+            .filter(|d| {
+                d.get("severity")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+            })
+            .count();
+        format!("partial: {errs} error(s) so far")
+    };
+
+    let tail: String = partial_body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(25)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let handle_str = artifact_handle
+        .clone()
+        .unwrap_or_else(|| "artifact://build/unavailable".to_string());
+    let summary = format!(
+        "{label} still running after {:.1}s ({partial_detail}); continuing in background (hard limit {}s). Read {handle_str} or wait for next tool call for final result.",
+        partial.duration_seconds,
+        hard_timeout.as_secs()
+    );
+
+    if let (Some(id), Some(handle)) = (artifact_id, artifact_handle.clone()) {
+        let action_owned = action.to_string();
+        let label_owned = label.clone();
+        let hard_secs = hard_timeout.as_secs();
+        spawn_bg_build_continuation(
+            workspace_root.to_path_buf(),
+            id,
+            handle,
+            label,
+            bg,
+            move |final_out| {
+                let raw = if action_owned == "test" {
+                    combine_test_streams(&final_out.stdout, &final_out.stderr)
+                } else {
+                    build_cargo_raw_log(&final_out.stdout, &final_out.stderr)
+                };
+                let final_summary = if final_out.timed_out {
+                    format!(
+                        "{label_owned} TIMED OUT after {hard_secs}s (hard limit reached)."
+                    )
+                } else if action_owned == "test" {
+                    let (p, f, ig) = count_test_totals(&final_out.stdout);
+                    format!(
+                        "{label_owned} exited {} in {:.1}s: {p} passed, {f} failed, {ig} ignored.",
+                        final_out.exit_code, final_out.duration_seconds
+                    )
+                } else {
+                    let diags = parse_cargo_json_diagnostics(&final_out.stdout);
+                    let errs = diags
+                        .iter()
+                        .filter(|d| {
+                            d.get("severity")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+                        })
+                        .count();
+                    let warns = diags.len().saturating_sub(errs);
+                    format!(
+                        "{label_owned} finished in {:.1}s (exit {}): {errs} error(s), {warns} warning(s).",
+                        final_out.duration_seconds, final_out.exit_code
+                    )
+                };
+                (final_summary, raw)
+            },
+        );
+    }
+
+    let mut data = json!({
+        "stillRunning": true,
+        "partial": true,
+        "durationSeconds": partial.duration_seconds,
+        "hardTimeoutSeconds": hard_timeout.as_secs(),
+        "output": tail,
+    });
+    if let Some(n) = total_lines {
+        data["totalLines"] = json!(n);
+    }
+    if !toc.is_empty() {
+        data["logToc"] = json!(toc);
+    }
+    AgentResult {
+        status: "ok".to_string(),
+        summary,
+        data: Some(data),
+        version: None,
+        artifact: artifact_handle.clone(),
+        next: artifact_handle.map(|h| vec![format!("read(\"{h}\")")]),
+        degraded: false,
+    }
+}
+
+fn combine_test_streams(stdout: &str, stderr: &str) -> String {
+    if stderr.trim().is_empty() {
+        stdout.to_string()
+    } else if stdout.trim().is_empty() {
+        stderr.to_string()
+    } else {
+        format!("{stdout}\n--- stderr ---\n{stderr}")
+    }
+}
+
+fn count_test_totals(stdout: &str) -> (usize, usize, usize) {
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut ignored = 0usize;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("test result:") {
+            if let Some((p, f, ig)) = parse_test_result_counts(trimmed) {
+                passed += p;
+                failed += f;
+                ignored += ig;
+            }
+        }
+    }
+    (passed, failed, ignored)
 }
 
 fn build_cargo_raw_log(stdout: &str, stderr: &str) -> String {
@@ -1170,7 +1377,12 @@ mod tests {
             deny_warnings: false,
             strict_lints: false,
             lib_only: false,
+            release: false,
+            tests_only: false,
+            workspace_all: false,
+            jobs: None,
             timeout_secs: None,
+            soft_timeout_override: None,
         }
     }
 
@@ -1324,6 +1536,41 @@ mod tests {
             "error: the component 'clippy' is not installed for the toolchain 'stable'"
         ));
         assert!(!looks_like_missing_clippy("error[E0308]: mismatched types"));
+    }
+
+    #[test]
+    fn build_cargo_args_supports_release_tests_workspace_and_jobs_and_ignores_release_on_fmt() {
+        let mut rel = base_opts("build");
+        rel.release = true;
+        rel.workspace_all = true;
+        rel.tests_only = true;
+        rel.jobs = Some(4);
+        assert_eq!(
+            build_cargo_args(&rel),
+            vec![
+                "build",
+                "--workspace",
+                "--release",
+                "-j",
+                "4",
+                "--tests",
+                "--message-format=json",
+            ]
+        );
+
+        let mut test_only = base_opts("test");
+        test_only.release = true;
+        test_only.tests_only = true;
+        test_only.workspace_all = true;
+        assert_eq!(
+            build_cargo_args(&test_only),
+            vec!["test", "--workspace", "--release", "--tests"]
+        );
+
+        let mut fmt = base_opts("fmt_check");
+        fmt.release = true;
+        fmt.jobs = Some(4);
+        assert_eq!(build_cargo_args(&fmt), vec!["fmt", "--all", "--", "--check"]);
     }
 
     #[test]

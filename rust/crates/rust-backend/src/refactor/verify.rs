@@ -85,7 +85,12 @@ impl RustWorkspaceBackend {
                     deny_warnings: false,
                     strict_lints: false,
                     lib_only: false,
+                    release: false,
+                    tests_only: false,
+                    workspace_all: false,
+                    jobs: None,
                     timeout_secs: parse_build_u64(params, "timeoutSec"),
+                    soft_timeout_override: None,
                 },
             )
             .await;

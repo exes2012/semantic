@@ -409,7 +409,15 @@ impl RustWorkspaceBackend {
             return Some(by_name.clone());
         }
 
+        let lower = trimmed.to_ascii_lowercase();
+        let looks_like_path = trimmed.contains('/')
+            || trimmed.contains('\\')
+            || lower.ends_with(".rs")
+            || lower.ends_with("cargo.toml");
         let candidate = resolve_candidate_path(&self.inner.workspace_root, trimmed)?;
+        if !looks_like_path && !candidate.exists() {
+            return None;
+        }
         crates
             .into_iter()
             .filter(|c| is_inside_workspace(&c.root_dir, &candidate))

@@ -25,6 +25,7 @@ public sealed partial class WorkspaceHost
         IReadOnlyDictionary<string, string?> After,
         DateTimeOffset Created);
 
+    private static readonly string[] _degradedEditSkipped = ["semantic-auto-import", "roslyn-compile-verify"];
     private readonly ConcurrentDictionary<string, PendingChange> _pending = new();
     private readonly ConcurrentDictionary<string, CommittedChange> _undo = new();
     private readonly ConcurrentQueue<string> _undoOrder = new();
@@ -370,7 +371,7 @@ public sealed partial class WorkspaceHost
             ? " (degraded syntax-only workspace; semantic auto-import and verification skipped)"
             : string.Empty;
         string message = $"Applied {pending.Operation} across {pending.PreparedWrites.Count} document(s){CommitFileNote(pending.Preimages, pending.PreparedDeletes)}." +
-            importNote + degradedNote + CompileNote(diagnostics);
+            importNote + degradedNote + (Degraded ? string.Empty : CompileNote(diagnostics));
 
         return new AgentResult("applied", message, new
         {
@@ -379,6 +380,7 @@ public sealed partial class WorkspaceHost
             newName = pending.NewName,
             addedImports = pending.AddedImports,
             ambiguousImports = pending.AmbiguousImports,
+            checksSkipped = Degraded ? _degradedEditSkipped : null,
             diff,
             hints = hints.Count > 0 ? hints : null,
             receipt = new

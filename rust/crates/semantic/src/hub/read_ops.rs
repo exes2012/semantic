@@ -19,6 +19,9 @@ use crate::syntax::{
 };
 use crate::types::{is_path_within, AgentResult, AgentResultExt, WorkspaceUnit};
 
+use super::read_fallback::{
+    annotate_resolved_fallback, resolve_rust_module_fallback, RustModuleFallback,
+};
 use super::{str_param, WorkspaceContext};
 
 impl WorkspaceContext {
@@ -63,6 +66,26 @@ impl WorkspaceContext {
             }
         }
 
+        let mut fallback_info: Option<RustModuleFallback> = None;
+        let resolved_path = match resolved_path {
+            Some(p) if !p.is_file() => {
+                if let Some(fb) = resolve_rust_module_fallback(&p, &self.anchor.root, raw_target) {
+                    let resolved = fb.path.clone();
+                    fallback_info = Some(fb);
+                    Some(resolved)
+                } else {
+                    Some(p)
+                }
+            }
+            other => other,
+        };
+        let finish = |mut res: AgentResult| {
+            if let Some(ref fb) = fallback_info {
+                annotate_resolved_fallback(&mut res, fb);
+            }
+            res
+        };
+
         if let Some((start, end)) = explicit_range {
             let path = match resolved_path {
                 Some(p) => p,
@@ -71,14 +94,14 @@ impl WorkspaceContext {
             if !path.is_file() {
                 return Some(missing_file_error(&path, &self.anchor.root, raw_target));
             }
-            return Some(read_file_range_opts(
+            return Some(finish(read_file_range_opts(
                 &path,
                 &self.anchor.root,
                 start,
                 end,
                 budget,
                 exclude_tests,
-            ));
+            )));
         }
 
         if matches!(raw_view.as_str(), "content" | "raw") {
@@ -89,20 +112,20 @@ impl WorkspaceContext {
             if !path.is_file() {
                 return Some(missing_file_error(&path, &self.anchor.root, raw_target));
             }
-            return Some(read_file_content_opts(
+            return Some(finish(read_file_content_opts(
                 &path,
                 &self.anchor.root,
                 offset,
                 limit,
                 budget,
                 exclude_tests,
-            ));
+            )));
         }
 
         if raw_view == "skeleton" {
             if let Some(ref path) = resolved_path {
                 if path.is_file() {
-                    return Some(syntax_skeleton(path, &self.anchor.root, budget));
+                    return Some(finish(syntax_skeleton(path, &self.anchor.root, budget)));
                 }
                 if looks_like_file_path(unaliased) {
                     return Some(missing_file_error(path, &self.anchor.root, raw_target));
@@ -121,10 +144,14 @@ impl WorkspaceContext {
                         .extension()
                         .map(|e| e.to_string_lossy().to_ascii_lowercase())
                         .unwrap_or_default();
+                    let route_target = fallback_info
+                        .as_ref()
+                        .map(|fb| fb.resolved_rel.as_str())
+                        .unwrap_or(raw_target);
                     let route = route_unit(
                         &self.units,
                         &self.anchor.root,
-                        Some(raw_target),
+                        Some(route_target),
                         self.active_alias().as_deref(),
                     );
                     if let RouteDecision::Unit(unit) = route {
@@ -134,13 +161,13 @@ impl WorkspaceContext {
                             return None;
                         }
                     }
-                    return Some(syntax_outline_opts(
+                    return Some(finish(syntax_outline_opts(
                         path,
                         &self.anchor.root,
                         offset,
                         limit,
                         exclude_tests,
-                    ));
+                    )));
                 }
             }
         }
@@ -338,6 +365,26 @@ impl WorkspaceContext {
             }
         }
 
+        let mut fallback_info: Option<RustModuleFallback> = None;
+        let resolved_path = match resolved_path {
+            Some(p) if !p.is_file() => {
+                if let Some(fb) = resolve_rust_module_fallback(&p, &self.anchor.root, &raw_target) {
+                    let resolved = fb.path.clone();
+                    fallback_info = Some(fb);
+                    Some(resolved)
+                } else {
+                    Some(p)
+                }
+            }
+            other => other,
+        };
+        let finish = |mut res: AgentResult| {
+            if let Some(ref fb) = fallback_info {
+                annotate_resolved_fallback(&mut res, fb);
+            }
+            res
+        };
+
         if let Some((start, end)) = explicit_range {
             let Some(path) = resolved_path else {
                 return AgentResult::error(format!("File not found: '{raw_target}'."));
@@ -345,7 +392,14 @@ impl WorkspaceContext {
             if !path.is_file() {
                 return missing_file_error(&path, &self.anchor.root, &raw_target);
             }
-            return read_file_range_opts(&path, &self.anchor.root, start, end, budget, exclude_tests);
+            return finish(read_file_range_opts(
+                &path,
+                &self.anchor.root,
+                start,
+                end,
+                budget,
+                exclude_tests,
+            ));
         }
 
         if matches!(raw_view.as_str(), "content" | "raw") {
@@ -355,27 +409,27 @@ impl WorkspaceContext {
             if !path.is_file() {
                 return missing_file_error(&path, &self.anchor.root, &raw_target);
             }
-            return read_file_content_opts(
+            return finish(read_file_content_opts(
                 &path,
                 &self.anchor.root,
                 offset,
                 limit,
                 budget,
                 exclude_tests,
-            );
+            ));
         }
 
         if raw_view == "body" && target_line_spec.is_none() {
             if let Some(ref path) = resolved_path {
                 if path.is_file() {
-                    return read_file_content_opts(
+                    return finish(read_file_content_opts(
                         path,
                         &self.anchor.root,
                         offset,
                         limit,
                         budget,
                         exclude_tests,
-                    );
+                    ));
                 }
                 if looks_like_file_path(&unaliased_target) {
                     return missing_file_error(path, &self.anchor.root, &raw_target);
@@ -386,7 +440,7 @@ impl WorkspaceContext {
         if raw_view == "skeleton" {
             if let Some(ref path) = resolved_path {
                 if path.is_file() {
-                    return syntax_skeleton(path, &self.anchor.root, budget);
+                    return finish(syntax_skeleton(path, &self.anchor.root, budget));
                 }
                 if looks_like_file_path(&unaliased_target) {
                     return missing_file_error(path, &self.anchor.root, &raw_target);
@@ -408,14 +462,14 @@ impl WorkspaceContext {
                             if meta.len() <= 4_096 {
                                 if let Ok(txt) = read_cached_text_file(path, &self.anchor.root) {
                                     if txt.lines().count() <= 90 {
-                                        return read_file_content_opts(
+                                        return finish(read_file_content_opts(
                                             path,
                                             &self.anchor.root,
                                             offset,
                                             limit,
                                             budget,
                                             exclude_tests,
-                                        );
+                                        ));
                                     }
                                 }
                             }
@@ -425,10 +479,14 @@ impl WorkspaceContext {
                         .extension()
                         .map(|e| e.to_string_lossy().to_ascii_lowercase())
                         .unwrap_or_default();
+                    let route_target = fallback_info
+                        .as_ref()
+                        .map(|fb| fb.resolved_rel.as_str())
+                        .unwrap_or(raw_target.as_str());
                     let route = route_unit(
                         &self.units,
                         &self.anchor.root,
-                        Some(&raw_target),
+                        Some(route_target),
                         self.active_alias().as_deref(),
                     );
                     if let RouteDecision::Unit(unit) = route {
@@ -443,14 +501,23 @@ impl WorkspaceContext {
                             let mut fwd = params.clone();
                             if let Value::Object(ref mut m) = fwd {
                                 m.insert("view".to_string(), json!("outline"));
+                                if let Some(ref fb) = fallback_info {
+                                    m.insert("target".to_string(), json!(fb.resolved_rel));
+                                }
                             }
                             let res = self.call_unit(unit, "read", fwd).await;
                             if !res.is_error() {
-                                return res;
+                                return finish(res);
                             }
                         }
                     }
-                    return syntax_outline_opts(path, &self.anchor.root, offset, limit, exclude_tests);
+                    return finish(syntax_outline_opts(
+                        path,
+                        &self.anchor.root,
+                        offset,
+                        limit,
+                        exclude_tests,
+                    ));
                 }
             }
         }
@@ -461,8 +528,19 @@ impl WorkspaceContext {
             }
         }
 
-        self.forward_with_bare_symbol_fallback("read", params, Some(&raw_target))
-            .await
+        let mut fwd_params = params;
+        let forward_target = if let Some(ref fb) = fallback_info {
+            if let Value::Object(ref mut m) = fwd_params {
+                m.insert("target".to_string(), json!(fb.resolved_rel));
+            }
+            fb.resolved_rel.as_str()
+        } else {
+            raw_target.as_str()
+        };
+        finish(
+            self.forward_with_bare_symbol_fallback("read", fwd_params, Some(forward_target))
+                .await,
+        )
     }
 
     pub(crate) async fn read_single_for_slice(&self, params: Value) -> AgentResult {

@@ -89,6 +89,8 @@ pub struct DotnetDaemonClient {
     req_seq: AtomicU64,
     warm_hint: AtomicBool,
     degraded_hint: AtomicBool,
+    has_active_bg_build: AtomicBool,
+    auto_restore_info: std::sync::Mutex<Option<Value>>,
 }
 
 impl DotnetDaemonClient {
@@ -109,6 +111,8 @@ impl DotnetDaemonClient {
             req_seq: AtomicU64::new(1),
             warm_hint: AtomicBool::new(false),
             degraded_hint: AtomicBool::new(false),
+            has_active_bg_build: AtomicBool::new(false),
+            auto_restore_info: std::sync::Mutex::new(None),
         }
     }
 
@@ -122,6 +126,69 @@ impl DotnetDaemonClient {
 
     pub fn is_degraded_fast(&self) -> bool {
         self.degraded_hint.load(Ordering::Relaxed)
+    }
+
+    pub fn auto_restore_info(&self) -> Option<Value> {
+        self.auto_restore_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn capture_daemon_metadata(&self, res: &AgentResult) {
+        if let Some(data) = res.data.as_ref() {
+            if data.get("stillRunning").and_then(Value::as_bool) == Some(true) {
+                self.has_active_bg_build.store(true, Ordering::Release);
+            }
+            if let Some(ar) = data.get("autoRestore") {
+                if !ar.is_null() {
+                    *self
+                        .auto_restore_info
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(ar.clone());
+                }
+            }
+            if let Some(deg) = data.get("degraded").and_then(Value::as_bool) {
+                self.degraded_hint.store(deg || res.degraded, Ordering::Relaxed);
+                return;
+            }
+        }
+        if res.degraded {
+            self.degraded_hint.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Polls C# daemon `health` ONLY when a prior `build` handed off to background.
+    pub async fn poll_bg_builds_if_active(&self) -> Vec<Value> {
+        if !self.has_active_bg_build.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        match tokio::time::timeout(
+            Duration::from_millis(500),
+            self.send_rpc_once("health", json!({})),
+        )
+        .await
+        {
+            Ok(Ok(res)) if !res.is_error() => {
+                self.capture_daemon_metadata(&res);
+                let active = res
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("activeBgBuilds"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if active == 0 {
+                    self.has_active_bg_build.store(false, Ordering::Release);
+                }
+                res.data
+                    .as_ref()
+                    .and_then(|d| d.get("bgBuilds"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Fast non-blocking warm probe (<0.2ms). Never spawns a daemon or blocks on MSBuild!
@@ -162,6 +229,7 @@ impl DotnetDaemonClient {
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                 self.degraded_hint.store(degraded, Ordering::Relaxed);
+                self.capture_daemon_metadata(&res);
                 self.warm_hint.store(ready, Ordering::Relaxed);
                 ready
             }
@@ -181,7 +249,7 @@ impl DotnetDaemonClient {
         {
             return;
         }
-        match self.spawn_daemon_detached() {
+        match self.spawn_daemon_detached(true) {
             Ok(child) => {
                 *self.spawned_pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(child.pid());
                 // Drop handle cleanly; PID stays tracked in `spawned_pid` to prevent single-session double-spawn.
@@ -200,19 +268,21 @@ impl DotnetDaemonClient {
         // Fast path: if pipe is already listening, call immediately without taking launch_lock.
         if let Ok(res) = self.send_rpc_once(method, params.clone()).await {
             self.warm_hint.store(true, Ordering::Relaxed);
-            self.degraded_hint.store(res.degraded, Ordering::Relaxed);
+            self.capture_daemon_metadata(&res);
             return res;
         }
 
         // Slow path: serialize daemon launch and wait for pipe to become ready.
-        if let Err(e) = self.ensure_ready().await {
+        // Preview calls MUST NEVER trigger auto `dotnet restore` (strict Preview Isolation).
+        let allow_auto_restore = !is_preview_call(method, &params);
+        if let Err(e) = self.ensure_ready(allow_auto_restore).await {
             return AgentResult::error(e);
         }
 
         match self.send_rpc_once(method, params).await {
             Ok(res) => {
                 self.warm_hint.store(true, Ordering::Relaxed);
-                self.degraded_hint.store(res.degraded, Ordering::Relaxed);
+                self.capture_daemon_metadata(&res);
                 res
             }
             Err(e) => {
@@ -225,7 +295,7 @@ impl DotnetDaemonClient {
         }
     }
 
-    async fn ensure_ready(&self) -> Result<(), String> {
+    async fn ensure_ready(&self, allow_auto_restore: bool) -> Result<(), String> {
         let _guard = self.launch_lock.lock().await;
         if self.probe_pipe_exists() && !self.is_loading_marker_live() {
             return Ok(());
@@ -236,7 +306,7 @@ impl DotnetDaemonClient {
             && !self.is_loading_marker_live()
             && !self.is_own_spawned_pid_alive()
         {
-            let child = self.spawn_daemon_detached()?;
+            let child = self.spawn_daemon_detached(allow_auto_restore)?;
             *self.spawned_pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(child.pid());
             spawned_child = Some(child);
         }
@@ -254,6 +324,7 @@ impl DotnetDaemonClient {
                     if !res.is_error() {
                         self.warm_hint.store(true, Ordering::Relaxed);
                         self.degraded_hint.store(res.degraded, Ordering::Relaxed);
+                        self.capture_daemon_metadata(&res);
                         return Ok(());
                     }
                 }
@@ -311,7 +382,7 @@ impl DotnetDaemonClient {
         }
     }
 
-    fn spawn_daemon_detached(&self) -> Result<DetachedChild, String> {
+    fn spawn_daemon_detached(&self, allow_auto_restore: bool) -> Result<DetachedChild, String> {
         let launch = locate_daemon_executable(&self.sln_path).ok_or_else(|| {
             "Could not locate Semantic.Daemon.exe (set SEMANTIC_DAEMON_EXE or run tools/install.ps1).".to_string()
         })?;
@@ -325,6 +396,9 @@ impl DotnetDaemonClient {
                         args.push(cfg.trim().to_string());
                     }
                 }
+                if !allow_auto_restore {
+                    args.push("--no-auto-restore".to_string());
+                }
                 (Some(exe), args)
             }
             DaemonLaunch::DotnetDll(dll) => {
@@ -334,6 +408,9 @@ impl DotnetDaemonClient {
                     if !cfg.trim().is_empty() {
                         args.push(cfg.trim().to_string());
                     }
+                }
+                if !allow_auto_restore {
+                    args.push("--no-auto-restore".to_string());
                 }
                 (None, args)
             }
@@ -455,6 +532,29 @@ impl DotnetDaemonClient {
     async fn send_rpc_once(&self, _method: &str, _params: Value) -> Result<AgentResult, String> {
         Err("Windows Named Pipes are only supported on Windows.".to_string())
     }
+}
+
+fn is_preview_call(method: &str, params: &Value) -> bool {
+    if !matches!(method.to_ascii_lowercase().as_str(), "refactor" | "cleanup") {
+        return false;
+    }
+    let op = params
+        .get("operation")
+        .or_else(|| params.get("action"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(op.as_str(), "commit" | "undo") {
+        return false;
+    }
+    let mode = params
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("preview")
+        .trim()
+        .to_ascii_lowercase();
+    !matches!(mode.as_str(), "apply" | "commit")
 }
 
 // ---------------- Win32 Detached Spawn (bInheritHandles = FALSE) ----------------

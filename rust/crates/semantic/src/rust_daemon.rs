@@ -346,7 +346,7 @@ async fn handle_pipe_connection(
     let method_lower = req.method.trim().to_ascii_lowercase();
     let mut trigger_shutdown = false;
 
-    let result = match method_lower.as_str() {
+    let mut result = match method_lower.as_str() {
         "health" => {
             let warm = state.backend.is_warm();
             let detail = state.backend.status_detail();
@@ -358,6 +358,7 @@ async fn handle_pipe_connection(
                     "detail": detail,
                     "pid": std::process::id(),
                     "lspPid": state.backend.lsp_pid(),
+                    "activeBgBuilds": rust_backend::bg_build::active_bg_build_count(),
                 }),
             )
         }
@@ -367,6 +368,11 @@ async fn handle_pipe_connection(
         }
         _ => state.backend.handle_tool(&req.method, req.params).await,
     };
+
+    if !trigger_shutdown {
+        let completed_bg = rust_backend::bg_build::take_any_completed_bg_builds();
+        crate::bg_verify_hook::attach_bg_builds(&mut result, completed_bg);
+    }
 
     let resp = RpcResponse {
         id: Some(req.id),
@@ -423,6 +429,7 @@ pub struct RustDaemonClient {
     spawned_pid: std::sync::Mutex<Option<u32>>,
     req_seq: AtomicU64,
     warm_hint: AtomicBool,
+    has_active_bg_build: AtomicBool,
 }
 
 impl RustDaemonClient {
@@ -439,6 +446,40 @@ impl RustDaemonClient {
             spawned_pid: std::sync::Mutex::new(None),
             req_seq: AtomicU64::new(1),
             warm_hint: AtomicBool::new(false),
+            has_active_bg_build: AtomicBool::new(false),
+        }
+    }
+
+    /// Polls the daemon's `health` endpoint ONLY when a prior `build` handed off to background.
+    /// Zero overhead (1 atomic load) when no background build is active.
+    pub async fn poll_bg_builds_if_active(&self) -> Vec<Value> {
+        if !self.has_active_bg_build.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        match tokio::time::timeout(
+            Duration::from_millis(500),
+            self.send_rpc_once("health", json!({})),
+        )
+        .await
+        {
+            Ok(Ok(res)) if !res.is_error() => {
+                let active = res
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("activeBgBuilds"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if active == 0 {
+                    self.has_active_bg_build.store(false, Ordering::Release);
+                }
+                res.data
+                    .as_ref()
+                    .and_then(|d| d.get("bgBuilds"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -504,10 +545,29 @@ impl RustDaemonClient {
     }
 
     /// Sends a tool request to the shared Rust daemon, spawning it automatically if not running.
-    pub async fn call_tool(&self, method: &str, params: Value) -> AgentResult {
+    pub async fn call_tool(&self, method: &str, mut params: Value) -> AgentResult {
+        if method.eq_ignore_ascii_case("build") {
+            if let Ok(raw) = std::env::var("SEMANTIC_MCP_SOFT_TIMEOUT_SEC") {
+                if let Ok(secs) = raw.trim().parse::<u64>() {
+                    if let Value::Object(ref mut map) = params {
+                        map.entry("softTimeoutSec".to_string())
+                            .or_insert_with(|| json!(secs.clamp(1, 600)));
+                    }
+                }
+            }
+        }
         if let Ok(res) = self.send_rpc_once(method, params.clone()).await {
             if !res.degraded && !res.is_error() {
                 self.warm_hint.store(true, Ordering::Relaxed);
+            }
+            if res
+                .data
+                .as_ref()
+                .and_then(|d| d.get("stillRunning"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                self.has_active_bg_build.store(true, Ordering::Release);
             }
             return res;
         }
@@ -521,6 +581,15 @@ impl RustDaemonClient {
                 if !res.degraded && !res.is_error() {
                     self.warm_hint.store(true, Ordering::Relaxed);
                 }
+                if res
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("stillRunning"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    self.has_active_bg_build.store(true, Ordering::Release);
+                }
                 res
             }
             Err(first_err) => {
@@ -528,6 +597,15 @@ impl RustDaemonClient {
                 self.warm_hint.store(false, Ordering::Relaxed);
                 if self.ensure_ready().await.is_ok() {
                     if let Ok(res) = self.send_rpc_once(method, params).await {
+                        if res
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.get("stillRunning"))
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                        {
+                            self.has_active_bg_build.store(true, Ordering::Release);
+                        }
                         return res;
                     }
                 }

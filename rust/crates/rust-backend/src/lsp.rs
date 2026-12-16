@@ -90,18 +90,18 @@ struct ProcessState {
     tasks: Vec<JoinHandle<()>>,
 }
 
-struct LspShared {
+pub(crate) struct LspShared {
     workspace_root: PathBuf,
     writer_tx: Mutex<Option<mpsc::UnboundedSender<Value>>>,
-    next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, LspError>>>>,
+    pub(crate) next_id: AtomicU64,
+    pub(crate) pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, LspError>>>>,
     initialized: AtomicBool,
     warm: AtomicBool,
     closed: AtomicBool,
     warm_notify: Notify,
     progress: Mutex<ProgressState>,
-    published_diagnostics: Mutex<HashMap<String, Vec<RustDiagnostic>>>,
-    published_raw_diagnostics: Mutex<HashMap<String, Vec<Value>>>,
+    pub(crate) published_diagnostics: Mutex<HashMap<String, Vec<RustDiagnostic>>>,
+    pub(crate) published_raw_diagnostics: Mutex<HashMap<String, Vec<Value>>>,
     open_docs: tokio::sync::Mutex<HashMap<String, OpenDocState>>,
 }
 
@@ -312,7 +312,7 @@ impl RustLspClient {
         Ok(client)
     }
 
-    fn shared(&self) -> &Arc<LspShared> {
+    pub(crate) fn shared(&self) -> &Arc<LspShared> {
         &self.owner.shared
     }
 
@@ -397,43 +397,12 @@ impl RustLspClient {
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, LspError> {
-        if self.is_closed() {
-            return Err(LspError::Closed);
-        }
-
-        let id = self.shared().next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut pending = self.shared().pending.lock().map_err(|_| LspError::Closed)?;
-            pending.insert(id, tx);
-        }
-
-        let mut payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-        });
-        if let Some(p) = params {
-            payload["params"] = p;
-        }
-
-        if let Err(err) = self.enqueue_message(payload) {
-            if let Ok(mut pending) = self.shared().pending.lock() {
-                pending.remove(&id);
-            }
-            return Err(err);
-        }
-
-        match tokio::time::timeout(Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS), rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(LspError::Closed),
-            Err(_) => {
-                if let Ok(mut pending) = self.shared().pending.lock() {
-                    pending.remove(&id);
-                }
-                Err(LspError::Timeout(method.to_string()))
-            }
-        }
+        self.send_request_once_timeout(
+            method,
+            params,
+            Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
+        )
+        .await
     }
 
     /// Sends an LSP notification (no response expected).
@@ -451,7 +420,7 @@ impl RustLspClient {
         self.enqueue_message(payload)
     }
 
-    fn enqueue_message(&self, msg: Value) -> Result<(), LspError> {
+    pub(crate) fn enqueue_message(&self, msg: Value) -> Result<(), LspError> {
         let guard = self
             .shared()
             .writer_tx

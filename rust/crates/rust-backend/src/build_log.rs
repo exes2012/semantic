@@ -144,6 +144,34 @@ pub fn store_build_log(content: &str) -> Option<StoredBuildLog> {
     })
 }
 
+/// Atomically replaces the contents of an existing build log `id` (used when a background build
+/// finishes after a soft-timeout handoff so `read("artifact://build/<id>")` returns the full output).
+pub fn update_build_log(id: &str, content: &str) -> Option<StoredBuildLog> {
+    let path = resolve_build_log_path(id)?;
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("log.tmp.{}", std::process::id()));
+    let wrote = if fs::write(&tmp, content.as_bytes()).is_ok() && fs::rename(&tmp, &path).is_ok() {
+        true
+    } else {
+        let _ = fs::remove_file(&tmp);
+        fs::write(&path, content.as_bytes()).is_ok()
+    };
+    if !wrote {
+        eprintln!("[build-log] failed to update log '{}'", path.display());
+        return None;
+    }
+    let (total_lines, toc) = extract_log_toc(content);
+    Some(StoredBuildLog {
+        handle: format!("artifact://build/{id}"),
+        id: id.to_string(),
+        path,
+        total_lines,
+        toc,
+    })
+}
+
 /// Loads an existing persisted log (for example one created by C# `DotnetRunner`) and computes its TOC.
 pub fn inspect_existing_log(handle: &str) -> Option<(usize, Vec<LogTocEntry>)> {
     let parsed = parse_build_log_target(handle)?;

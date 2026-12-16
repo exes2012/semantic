@@ -54,6 +54,13 @@ impl RustBackendHandle {
         }
     }
 
+    pub async fn poll_bg_builds_if_active(&self) -> Vec<Value> {
+        match self {
+            Self::InProcess(_) => Vec::new(),
+            Self::Daemon(d) => d.poll_bg_builds_if_active().await,
+        }
+    }
+
     pub async fn handle_tool(&self, tool: &str, params: Value) -> AgentResult {
         match self {
             Self::InProcess(b) => b.handle_tool(tool, params).await,
