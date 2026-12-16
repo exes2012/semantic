@@ -462,7 +462,7 @@ fn main() {
     if !marker.exists() {
         let _ = std::fs::create_dir_all(marker.parent().unwrap());
         let _ = std::fs::write(&marker, "1");
-        std::thread::sleep(std::time::Duration::from_secs(8));
+        std::thread::sleep(std::time::Duration::from_secs(2));
     }
 }
 "#,
@@ -471,8 +471,9 @@ fn main() {
         std::fs::write(root.join("src/lib.rs"), "pub fn ok() -> i32 {\n    1\n}\n").unwrap();
 
         let hub = crate::hub::Hub::discover(Some(root), None).unwrap();
-        let edit_res = hub
-            .dispatch(
+        let edit_res = rust_backend::scope_test_verify_timeout_ms(
+            Some(900),
+            hub.dispatch(
                 "refactor",
                 json!({
                     "operation": "edit",
@@ -486,8 +487,9 @@ fn main() {
                         "newText": "    \"type_mismatch\""
                     }
                 }),
-            )
-            .await;
+            ),
+        )
+        .await;
         assert_eq!(edit_res.status, "ok", "edit failed: {}", edit_res.summary);
         assert!(
             edit_res.summary.contains(

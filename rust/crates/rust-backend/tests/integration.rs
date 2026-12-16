@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -908,9 +908,8 @@ mod tests {
 
     // 8. Shutdown must cleanly terminate rust-analyzer (no orphan!)
     backend.shutdown().await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
-        !is_process_alive(pid),
+        poll_process_dead(pid, Duration::from_secs(3)).await,
         "rust-analyzer PID {pid} should be dead after shutdown!"
     );
 }
@@ -931,34 +930,25 @@ async fn dropping_backend_without_shutdown_terminates_rust_analyzer() {
     std::fs::write(dir.path().join("src/lib.rs"), "pub fn ping() -> u32 { 1 }\n").unwrap();
 
     let pid = {
-        let backend = RustWorkspaceBackend::new(cargo_toml);
+        let backend = RustWorkspaceBackend::new_with_test_lsp_binary(cargo_toml, mock_ra_binary());
         backend.start_warmup();
-        // Wait briefly until rust-analyzer has spawned and completed initialize.
+        // Wait briefly until mock rust-analyzer has spawned and completed initialize.
         let mut found_pid = None;
         for _ in 0..100 {
             if let Some(p) = backend.lsp_pid() {
                 found_pid = Some(p);
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let pid = found_pid.expect("rust-analyzer should have started");
-        assert!(is_process_alive(pid), "rust-analyzer should be alive before drop");
+        let pid = found_pid.expect("mock rust-analyzer should have started");
+        assert!(is_process_alive(pid), "mock rust-analyzer should be alive before drop");
         pid
         // `backend` drops here WITHOUT calling `shutdown()`!
     };
 
-    // Give Windows Job Object / start_kill a short moment to reap the child.
-    let mut dead = false;
-    for _ in 0..30 {
-        if !is_process_alive(pid) {
-            dead = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
     assert!(
-        dead,
+        poll_process_dead(pid, Duration::from_secs(3)).await,
         "rust-analyzer PID {pid} must be terminated when RustWorkspaceBackend is dropped!"
     );
 }
@@ -1298,14 +1288,33 @@ pub fn test_prefix_case() -> i32 { 2 }
         "semantic outline must not leak local consts inside fn bodies: {outline_names:?}"
     );
 
-    // 5. P1-4: Kill rust-analyzer mid-session -> search(symbol) triggers automatic respawn!
-    let pid1 = backend.lsp_pid().expect("initial rust-analyzer PID");
+    let real_pid = backend.lsp_pid().expect("initial live rust-analyzer PID");
+    backend.shutdown().await;
+    assert!(
+        poll_process_dead(real_pid, Duration::from_secs(3)).await,
+        "real rust-analyzer PID {real_pid} should be dead after shutdown"
+    );
+
+    // 5. P1-4: Kill LSP mid-session -> search(symbol) triggers automatic respawn!
+    // Uses a real OS child mock LSP process so Job Object kill & process respawn run in <0.5s.
+    let crash_backend =
+        RustWorkspaceBackend::new_with_test_lsp_binary(root.join("Cargo.toml"), mock_ra_binary());
+    crash_backend.start_warmup();
+    assert!(
+        crash_backend.wait_until_warm(Duration::from_secs(10)).await,
+        "mock rust-analyzer did not become warm: {}",
+        crash_backend.status_detail()
+    );
+    let pid1 = crash_backend.lsp_pid().expect("initial mock rust-analyzer PID");
     kill_pid_force(pid1);
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    assert!(!is_process_alive(pid1), "killed PID should be dead");
+    assert!(
+        poll_backend_stopped(&crash_backend, pid1, Duration::from_secs(3)).await,
+        "killed PID {pid1} should be dead and marked stopped (status={})",
+        crash_backend.status_detail()
+    );
 
     // Calling search(symbol) after crash must trigger non-blocking background respawn!
-    let after_crash_search = backend
+    let after_crash_search = crash_backend
         .handle_tool("search", json!({ "query": "AlphaWidget", "kind": "symbol" }))
         .await;
     assert_eq!(after_crash_search.status, "ok");
@@ -1313,37 +1322,211 @@ pub fn test_prefix_case() -> i32 { 2 }
     // Wait for the background respawn triggered by search(symbol) to become warm!
     let mut respawned = false;
     for _ in 0..120 {
-        if backend.is_warm() {
+        if crash_backend.is_warm() {
             respawned = true;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(
         respawned,
-        "search(symbol) after crash must trigger background respawn to warm state!"
+        "search(symbol) after crash must trigger background respawn to warm state! status={}",
+        crash_backend.status_detail()
     );
-    let pid2 = backend.lsp_pid().expect("respawned rust-analyzer PID");
+    let pid2 = crash_backend.lsp_pid().expect("respawned rust-analyzer PID");
     assert_ne!(pid1, pid2, "respawned PID must differ from killed PID");
 
     // Kill AGAIN and fire 3 concurrent verify calls -> must recover cleanly with single PID!
     kill_pid_force(pid2);
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        poll_backend_stopped(&crash_backend, pid2, Duration::from_secs(3)).await,
+        "killed PID {pid2} should be dead and marked stopped"
+    );
     let (v1, v2, v3) = tokio::join!(
-        backend.handle_tool("verify", json!({ "target": "crates/core_lib/src/lib.rs" })),
-        backend.handle_tool("verify", json!({ "target": "crates/core_lib/src/lib.rs" })),
-        backend.handle_tool("verify", json!({ "target": "crates/app_lib/src/lib.rs" })),
+        crash_backend.handle_tool("verify", json!({ "target": "crates/core_lib/src/lib.rs" })),
+        crash_backend.handle_tool("verify", json!({ "target": "crates/core_lib/src/lib.rs" })),
+        crash_backend.handle_tool("verify", json!({ "target": "crates/app_lib/src/lib.rs" })),
     );
     assert_eq!(v1.status, "ok");
     assert_eq!(v2.status, "ok");
     assert_eq!(v3.status, "ok");
-    let pid3 = backend.lsp_pid().expect("concurrent respawn PID");
+    let pid3 = crash_backend.lsp_pid().expect("concurrent respawn PID");
     assert_ne!(pid2, pid3);
 
-    backend.shutdown().await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!is_process_alive(pid3), "rust-analyzer PID {pid3} must be dead after shutdown");
+    crash_backend.shutdown().await;
+    assert!(
+        poll_process_dead(pid3, Duration::from_secs(3)).await,
+        "rust-analyzer PID {pid3} must be dead after shutdown"
+    );
 }
+
+async fn poll_process_dead(pid: u32, max_wait: Duration) -> bool {
+    let deadline = std::time::Instant::now() + max_wait;
+    while std::time::Instant::now() < deadline {
+        if !is_process_alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    !is_process_alive(pid)
+}
+
+async fn poll_backend_stopped(
+    backend: &RustWorkspaceBackend,
+    pid: u32,
+    max_wait: Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + max_wait;
+    while std::time::Instant::now() < deadline {
+        if !is_process_alive(pid) && backend.status_detail().contains("stopped") {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    !is_process_alive(pid) && backend.status_detail().contains("stopped")
+}
+
+fn mock_ra_binary() -> String {
+    static BIN: OnceLock<String> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let base_dir = option_env!("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let _ = std::fs::create_dir_all(&base_dir);
+        let exe = base_dir.join(format!("semantic-test-mock-ra-v1{}", std::env::consts::EXE_SUFFIX));
+        if exe.is_file() {
+            return exe.to_string_lossy().into_owned();
+        }
+        let pid = std::process::id();
+        let src = base_dir.join(format!("semantic-test-mock-ra-{pid}.rs"));
+        let tmp_exe = base_dir.join(format!(
+            "semantic-test-mock-ra-{pid}{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        std::fs::write(&src, MOCK_RA_SOURCE).expect("write mock_ra.rs");
+        let status = std::process::Command::new("rustc")
+            .args([
+                "--edition",
+                "2021",
+                src.to_str().unwrap(),
+                "-o",
+                tmp_exe.to_str().unwrap(),
+            ])
+            .status()
+            .expect("compile mock_ra.rs with rustc");
+        let _ = std::fs::remove_file(&src);
+        assert!(status.success(), "rustc failed building mock_ra: {status}");
+        if !exe.is_file() {
+            let _ = std::fs::rename(&tmp_exe, &exe);
+        } else {
+            let _ = std::fs::remove_file(&tmp_exe);
+        }
+        let chosen = if exe.is_file() { exe } else { tmp_exe };
+        chosen.to_string_lossy().into_owned()
+    })
+    .clone()
+}
+
+const MOCK_RA_SOURCE: &str = r###"use std::io::{self, BufRead, BufReader, Read, Write};
+
+fn write_msg(out: &mut impl Write, body: &str) {
+    let header = format!("Content-Length: {}\r\n\r\n", body.len());
+    let _ = out.write_all(header.as_bytes());
+    let _ = out.write_all(body.as_bytes());
+    let _ = out.flush();
+}
+
+fn extract_str_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{key}\":\"");
+    let start = json.find(&pat)? + pat.len();
+    let end = json[start..].find('"')?;
+    Some(&json[start..start + end])
+}
+
+fn extract_id_token(json: &str) -> Option<&str> {
+    let head = match json.find("\"params\":") {
+        Some(idx) => &json[..idx],
+        None => json,
+    };
+    let pat = "\"id\":";
+    let start = head.find(pat)? + pat.len();
+    let rest = head[start..].trim_start();
+    if let Some(after_q) = rest.strip_prefix('"') {
+        let end = after_q.find('"')?;
+        Some(&rest[..end + 2])
+    } else {
+        let end = rest.find([',', '}']).unwrap_or(rest.len());
+        Some(rest[..end].trim())
+    }
+}
+
+fn main() {
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+
+    loop {
+        let mut content_len: Option<usize> = None;
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse::<usize>().ok();
+                }
+            }
+        }
+        let Some(len) = content_len else { continue; };
+        let mut buf = vec![0u8; len];
+        if reader.read_exact(&mut buf).is_err() {
+            return;
+        }
+        let msg = String::from_utf8_lossy(&buf);
+        let method = extract_str_field(&msg, "method").unwrap_or("");
+        let id = extract_id_token(&msg);
+        match method {
+            "initialize" => {
+                if let Some(id) = id {
+                    write_msg(&mut out, &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"capabilities":{{}}}}}}"#));
+                }
+            }
+            "initialized" => {
+                write_msg(&mut out, r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":"rustAnalyzer/cachePriming","value":{"kind":"begin","title":"Indexing"}}}"#);
+                write_msg(&mut out, r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":"rustAnalyzer/cachePriming","value":{"kind":"end"}}}"#);
+            }
+            "workspace/symbol" => {
+                if let Some(id) = id {
+                    write_msg(&mut out, &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":[]}}"#));
+                }
+            }
+            "textDocument/diagnostic" => {
+                if let Some(id) = id {
+                    write_msg(&mut out, &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"kind":"full","items":[]}}}}"#));
+                }
+            }
+            "shutdown" => {
+                if let Some(id) = id {
+                    write_msg(&mut out, &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":null}}"#));
+                }
+            }
+            "exit" => return,
+            _ => {
+                if let Some(id) = id {
+                    write_msg(&mut out, &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":null}}"#));
+                }
+            }
+        }
+    }
+}
+"###;
 
 #[cfg(windows)]
 fn kill_pid_force(pid: u32) {

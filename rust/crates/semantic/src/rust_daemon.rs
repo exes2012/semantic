@@ -508,13 +508,18 @@ async fn handle_pipe_connection(
         _ => {
             let started_ms =
                 rust_backend::bg_build::extract_request_started_unix_ms(&req.params);
+            #[cfg(any(test, debug_assertions))]
+            let test_min_soft_ms =
+                rust_backend::bg_build::extract_test_min_soft_timeout_ms(&req.params);
             let mut forwarded_params = req.params;
             rust_backend::bg_build::strip_internal_request_meta(&mut forwarded_params);
-            rust_backend::bg_build::scope_request_started_unix_ms(
+            let fut = rust_backend::bg_build::scope_request_started_unix_ms(
                 started_ms,
                 state.backend.handle_tool(&req.method, forwarded_params),
-            )
-            .await
+            );
+            #[cfg(any(test, debug_assertions))]
+            let fut = rust_backend::scope_test_min_soft_timeout_ms(test_min_soft_ms, fut);
+            fut.await
         }
     };
 
@@ -1416,11 +1421,11 @@ mod tests {
         std::fs::write(root.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
         std::fs::write(
             root.join("tests/slow_test.rs"),
-            "#[test]\nfn sleep_long() {\n    std::thread::sleep(std::time::Duration::from_secs(20));\n}\n",
+            "#[test]\nfn sleep_long() {\n    std::thread::sleep(std::time::Duration::from_secs(5));\n}\n",
         )
         .unwrap();
 
-        let backend = Arc::new(RustWorkspaceBackend::new(root.join("Cargo.toml")));
+        let backend = Arc::new(RustWorkspaceBackend::new_without_ra_for_test(root.join("Cargo.toml")));
         let pre = backend
             .handle_tool("build", json!({ "action": "test", "arguments": { "noRun": true } }))
             .await;
@@ -1452,14 +1457,15 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        let started_3s_ago = rust_backend::bg_build::current_unix_ms().saturating_sub(3_000);
+        let started_ago = rust_backend::bg_build::current_unix_ms().saturating_sub(7_400);
         let t0 = Instant::now();
         let res = client
             .call_tool(
                 "build",
                 json!({
                     "action": "test",
-                    "_requestStartedUnixMs": started_3s_ago,
+                    "_requestStartedUnixMs": started_ago,
+                    "_testMinSoftTimeoutMs": 400,
                     "arguments": {
                         "softTimeoutSec": 8,
                         "timeoutSec": 30
@@ -1477,10 +1483,10 @@ mod tests {
                 .and_then(Value::as_bool),
             Some(true)
         );
-        // DERIVATION: 8s soft - 3s pre-spawn = 5s floor (must finish well before 8s).
+        // DERIVATION: 8s soft - 7.4s pre-spawn = 600ms (with 400ms test floor; well under 8s).
         assert!(
-            elapsed < Duration::from_millis(7_000),
-            "daemon build handoff took {elapsed:?}, expected ~5s"
+            elapsed < Duration::from_millis(3_000),
+            "daemon build handoff took {elapsed:?}, expected ~600ms"
         );
         let json_str = serde_json::to_string(&res).unwrap();
         assert!(

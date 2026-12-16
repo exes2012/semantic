@@ -14,6 +14,34 @@ use crate::protocol::{apply_lsp_edits, parse_lsp_text_edit, LspTextEdit};
 
 pub(super) const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 22;
 
+#[cfg(any(test, debug_assertions))]
+tokio::task_local! {
+    static TEST_VERIFY_TIMEOUT_MS: Option<u64>;
+}
+
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub async fn scope_test_verify_timeout_ms<F: std::future::Future>(
+    ms: Option<u64>,
+    fut: F,
+) -> F::Output {
+    TEST_VERIFY_TIMEOUT_MS.scope(ms, fut).await
+}
+
+#[cfg(any(test, debug_assertions))]
+fn resolve_test_verify_timeout_override() -> Option<Duration> {
+    let ms = TEST_VERIFY_TIMEOUT_MS
+        .try_with(|v| *v)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            std::env::var("SEMANTIC_TEST_VERIFY_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })?;
+    Some(Duration::from_millis(ms.clamp(50, 120_000)))
+}
+
 pub(super) fn parse_verify_timeout_secs(params: &Value) -> u64 {
     params
         .get("verifyTimeoutSec")
@@ -83,9 +111,15 @@ impl RustWorkspaceBackend {
         let mut cmd = Command::new(cargo_binary());
         cmd.current_dir(&self.inner.workspace_root).args(&args);
 
+        #[cfg(any(test, debug_assertions))]
+        let wait_timeout =
+            resolve_test_verify_timeout_override().unwrap_or_else(|| Duration::from_secs(timeout_secs));
+        #[cfg(not(any(test, debug_assertions)))]
+        let wait_timeout = Duration::from_secs(timeout_secs);
+
         let output = match run_bounded_command(
             cmd,
-            Duration::from_secs(timeout_secs),
+            wait_timeout,
             resolve_pipe_grace(),
         )
         .await

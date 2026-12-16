@@ -3,10 +3,11 @@ use std::time::{Duration, Instant};
 
 use rust_backend::bg_build::{
     current_unix_ms, resolve_remaining_soft_timeout, run_soft_bounded_command,
-    run_soft_bounded_command_from, scope_request_started_unix_ms,
+    run_soft_bounded_command_from, scope_request_started_unix_ms, scope_test_min_soft_timeout_ms,
     spawn_bg_build_continuation_with_initial, wait_bg_builds, SoftBoundedOutcome,
     DEFAULT_MCP_SOFT_TIMEOUT_SECS, MIN_EFFECTIVE_SOFT_TIMEOUT_SECS,
 };
+use rust_backend::scope_test_verify_timeout_ms;
 use rust_backend::build_log::{next_log_id, read_build_log};
 use rust_backend::cargo::{build_cargo_args, CargoRunOptions};
 use rust_backend::RustWorkspaceBackend;
@@ -64,64 +65,67 @@ fn remaining_soft_timeout_uses_165s_from_request_start_and_5s_floor() {
 
 #[tokio::test]
 async fn handoff_deadline_fires_at_soft_budget_measured_from_request_start() {
-    let req_start = Instant::now();
-    let req_started_ms = current_unix_ms();
+    scope_test_min_soft_timeout_ms(Some(400), async {
+        let req_start = Instant::now();
+        let req_started_ms = current_unix_ms();
 
-    // Fake slow pre-spawn delay (e.g. daemon startup + cargo metadata).
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
+        // Fake slow pre-spawn delay (e.g. daemon startup + cargo metadata).
+        tokio::time::sleep(Duration::from_millis(250)).await;
 
-    // 8s soft budget from request start - 2.5s pre-spawn delay = ~5.5s after spawn (> 5s floor).
-    let outcome = run_soft_bounded_command_from(
-        slow_sleep_command("PING_HANDOFF_REQ_START"),
-        Some(req_started_ms),
-        Duration::from_secs(8),
-        Duration::from_secs(30),
-        Duration::from_millis(200),
-    )
-    .await
-    .expect("spawn failed");
-
-    let total_elapsed = req_start.elapsed();
-    let (partial, bg) = match outcome {
-        SoftBoundedOutcome::ContinuedInBackground { partial, bg } => (partial, bg),
-        SoftBoundedOutcome::Finished(out) => {
-            panic!("expected ContinuedInBackground, got Finished: {out:?}")
-        }
-    };
-    assert!(partial.stdout.contains("PING_HANDOFF_REQ_START"));
-    // DERIVATION: 2.5s pre-spawn + (8s - 2.5s) = 8.0s total from request start (NOT 10.5s).
-    assert!(
-        total_elapsed >= Duration::from_millis(7_200)
-            && total_elapsed < Duration::from_millis(9_800),
-        "expected handoff at ~8s from request start (not 10.5s), got {total_elapsed:?}"
-    );
-    drop(bg);
-
-    // Also verify task-local scope used by `verify(level="cargo")` / `run_cargo_tracked`.
-    let scoped_start = Instant::now();
-    let scoped_ms = current_unix_ms().saturating_sub(2_000);
-    let scoped_outcome = scope_request_started_unix_ms(
-        Some(scoped_ms),
-        run_soft_bounded_command(
-            slow_sleep_command("SCOPED_VERIFY_HANDOFF"),
-            Duration::from_secs(7),
+        // 800ms soft budget from request start - 250ms pre-spawn delay = ~550ms after spawn (> 400ms test floor).
+        let outcome = run_soft_bounded_command_from(
+            slow_sleep_command("PING_HANDOFF_REQ_START"),
+            Some(req_started_ms),
+            Duration::from_millis(800),
             Duration::from_secs(30),
             Duration::from_millis(200),
-        ),
-    )
-    .await
-    .expect("scoped spawn failed");
-    let scoped_after_spawn = scoped_start.elapsed();
-    match scoped_outcome {
-        SoftBoundedOutcome::ContinuedInBackground { bg, .. } => drop(bg),
-        SoftBoundedOutcome::Finished(out) => panic!("expected background handoff, got {out:?}"),
-    }
-    // DERIVATION: 7s soft budget - 2s pre-spawn = ~5s after spawn (clamped at 5s floor).
-    assert!(
-        scoped_after_spawn >= Duration::from_millis(4_500)
-            && scoped_after_spawn < Duration::from_millis(6_600),
-        "expected ~5s after spawn via task-local scope, got {scoped_after_spawn:?}"
-    );
+        )
+        .await
+        .expect("spawn failed");
+
+        let total_elapsed = req_start.elapsed();
+        let (partial, bg) = match outcome {
+            SoftBoundedOutcome::ContinuedInBackground { partial, bg } => (partial, bg),
+            SoftBoundedOutcome::Finished(out) => {
+                panic!("expected ContinuedInBackground, got Finished: {out:?}")
+            }
+        };
+        assert!(partial.stdout.contains("PING_HANDOFF_REQ_START"));
+        // DERIVATION: 250ms pre-spawn + (800ms - 250ms) = 800ms total from request start (NOT 1050ms).
+        assert!(
+            total_elapsed >= Duration::from_millis(650)
+                && total_elapsed < Duration::from_millis(2_500),
+            "expected handoff at ~800ms from request start (not 1050ms+), got {total_elapsed:?}"
+        );
+        drop(bg);
+
+        // Also verify task-local scope used by `verify(level="cargo")` / `run_cargo_tracked`.
+        let scoped_start = Instant::now();
+        let scoped_ms = current_unix_ms().saturating_sub(400);
+        let scoped_outcome = scope_request_started_unix_ms(
+            Some(scoped_ms),
+            run_soft_bounded_command(
+                slow_sleep_command("SCOPED_VERIFY_HANDOFF"),
+                Duration::from_millis(700),
+                Duration::from_secs(30),
+                Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect("scoped spawn failed");
+        let scoped_after_spawn = scoped_start.elapsed();
+        match scoped_outcome {
+            SoftBoundedOutcome::ContinuedInBackground { bg, .. } => drop(bg),
+            SoftBoundedOutcome::Finished(out) => panic!("expected background handoff, got {out:?}"),
+        }
+        // DERIVATION: 700ms soft budget - 400ms pre-spawn = 300ms -> clamped at 400ms test floor.
+        assert!(
+            scoped_after_spawn >= Duration::from_millis(300)
+                && scoped_after_spawn < Duration::from_millis(2_000),
+            "expected ~400ms after spawn via task-local scope, got {scoped_after_spawn:?}"
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -132,11 +136,11 @@ async fn backend_build_subtracts_request_start_delay_and_non_blocking_log_comple
     std::fs::create_dir_all(root.join("tests")).unwrap();
     std::fs::write(
         root.join("tests/slow_test.rs"),
-        "#[test]\nfn sleep_long() {\n    std::thread::sleep(std::time::Duration::from_secs(20));\n}\n",
+        "#[test]\nfn sleep_long() {\n    std::thread::sleep(std::time::Duration::from_secs(5));\n}\n",
     )
     .unwrap();
 
-    let backend = RustWorkspaceBackend::new(root.join("Cargo.toml"));
+    let backend = RustWorkspaceBackend::new_without_ra_for_test(root.join("Cargo.toml"));
 
     // Pre-compile the test binary once so handoff timing isn't skewed by cold compilation.
     let pre = backend
@@ -151,19 +155,21 @@ async fn backend_build_subtracts_request_start_delay_and_non_blocking_log_comple
     assert_eq!(pre.status, "ok", "prebuild failed: {}", pre.summary);
 
     let t0 = Instant::now();
-    let res = backend
-        .handle_tool(
+    let res = scope_test_min_soft_timeout_ms(
+        Some(400),
+        backend.handle_tool(
             "build",
             json!({
                 "action": "test",
-                "_requestStartedUnixMs": current_unix_ms().saturating_sub(3_000),
+                "_requestStartedUnixMs": current_unix_ms().saturating_sub(7_400),
                 "arguments": {
                     "softTimeoutSec": 8,
                     "timeoutSec": 30
                 }
             }),
-        )
-        .await;
+        ),
+    )
+    .await;
     let elapsed = t0.elapsed();
 
     assert_eq!(res.status, "ok", "unexpected handoff failure: {}", res.summary);
@@ -179,10 +185,10 @@ async fn backend_build_subtracts_request_start_delay_and_non_blocking_log_comple
         res.artifact.as_deref().is_some_and(|a| a.starts_with("artifact://build/")),
         "expected build artifact handle: {res:?}"
     );
-    // DERIVATION: 8s soft - 3s pre-spawn = 5s floor (must finish well before 8s).
+    // DERIVATION: 8s soft - 7.4s pre-spawn = 600ms (with 400ms test floor; well before 8s).
     assert!(
-        elapsed < Duration::from_millis(7_000),
-        "build handoff took {elapsed:?}, expected ~5s instead of full 8s"
+        elapsed < Duration::from_millis(3_000),
+        "build handoff took {elapsed:?}, expected ~600ms instead of full 8s"
     );
 
     backend.shutdown().await;
@@ -266,16 +272,17 @@ fn main() {
     if !marker.exists() {
         let _ = std::fs::create_dir_all(marker.parent().unwrap());
         let _ = std::fs::write(&marker, "1");
-        std::thread::sleep(std::time::Duration::from_secs(8));
+        std::thread::sleep(std::time::Duration::from_secs(2));
     }
 }
 "#,
     )
     .unwrap();
 
-    let backend = RustWorkspaceBackend::new(root.join("Cargo.toml"));
-    let res = backend
-        .handle_tool(
+    let backend = RustWorkspaceBackend::new_without_ra_for_test(root.join("Cargo.toml"));
+    let res = scope_test_verify_timeout_ms(
+        Some(900),
+        backend.handle_tool(
             "refactor",
             json!({
                 "operation": "edit",
@@ -289,8 +296,9 @@ fn main() {
                     "newText": "    \"type_mismatch\""
                 }
             }),
-        )
-        .await;
+        ),
+    )
+    .await;
 
     assert_eq!(res.status, "ok", "edit failed: {}", res.summary);
     let disk = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
@@ -343,7 +351,7 @@ async fn module_ops_find_parent_mod_file_supports_rust_2018_parent_on_delete_and
     )
     .unwrap();
 
-    let backend = RustWorkspaceBackend::new(root.join("Cargo.toml"));
+    let backend = RustWorkspaceBackend::new_without_ra_for_test(root.join("Cargo.toml"));
 
     // 1. delete_file on `src/model/expression.rs` strips `pub mod expression;` from `src/model.rs`.
     let del_expr = backend

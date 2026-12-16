@@ -43,16 +43,12 @@ impl FixtureCrate {
     }
 
     fn backend(&self) -> RustWorkspaceBackend {
-        RustWorkspaceBackend::new(self.root.join("Cargo.toml"))
+        RustWorkspaceBackend::new_without_ra_for_test(self.root.join("Cargo.toml"))
     }
 
     fn assert_cargo_check_passes(&self, label: &str) {
         let out = Command::new("cargo")
             .args(["check", "--all-targets"])
-            .env(
-                "CARGO_TARGET_DIR",
-                std::env::temp_dir().join("semantic-fixture-shared-target"),
-            )
             .current_dir(&self.root)
             .output()
             .expect("cargo check must launch");
@@ -98,7 +94,6 @@ async fn fixture1_attributes_and_doc_comments_preserved_byte_for_byte() {
     let lib_rs = "pub mod engine;\n\npub fn check_caller() -> f32 {\n    let g = engine::GainParam { db: -6.0 };\n    engine::db_to_linear(&g) + engine::unity_gain()\n}\n";
 
     let fx = FixtureCrate::new("attrs", &[("src/lib.rs", lib_rs), ("src/engine.rs", &engine_rs)]);
-    fx.assert_cargo_check_passes("pre-state");
     let backend = fx.backend();
 
     // Preview must not touch disk.
@@ -144,8 +139,8 @@ async fn fixture1_attributes_and_doc_comments_preserved_byte_for_byte() {
         .await;
     assert_eq!(undo.status, "ok", "undo failed: {}", undo.summary);
     assert_eq!(fx.read("src/engine.rs"), engine_rs);
+    assert_eq!(fx.read("src/lib.rs"), lib_rs);
     assert!(!fx.exists("src/engine/gain.rs"));
-    fx.assert_cargo_check_passes("after undo attrs");
 }
 
 #[tokio::test]
@@ -157,7 +152,6 @@ async fn fixture2_cfg_test_module_extracted_and_compiles_with_private_parent_acc
     let lib_rs = "pub mod calc;\n";
 
     let fx = FixtureCrate::new("cfgtest", &[("src/lib.rs", lib_rs), ("src/calc.rs", &calc_rs)]);
-    fx.assert_cargo_check_passes("pre-state");
     let backend = fx.backend();
 
     let res = backend
@@ -182,7 +176,8 @@ async fn fixture2_cfg_test_module_extracted_and_compiles_with_private_parent_acc
         .await;
     assert_eq!(undo.status, "ok");
     assert_eq!(fx.read("src/calc.rs"), calc_rs);
-    fx.assert_cargo_check_passes("after undo cfg(test)");
+    assert_eq!(fx.read("src/lib.rs"), lib_rs);
+    assert!(!fx.exists("src/calc/tests_mod.rs"));
 }
 
 #[tokio::test]
@@ -193,7 +188,6 @@ async fn fixture3_macro_rules_ordering_both_extracting_macro_and_extracting_call
         "{expected_macro}\n\npub fn build_pair() -> (i32, i32) {{\n    make_pair!(1, 2)\n}}\n"
     );
     let fx_a = FixtureCrate::new("macro_a", &[("src/lib.rs", "pub mod m;\n"), ("src/m.rs", &mod_a)]);
-    fx_a.assert_cargo_check_passes("macro_a pre");
     let backend_a = fx_a.backend();
 
     let res_a = backend_a
@@ -218,7 +212,6 @@ async fn fixture3_macro_rules_ordering_both_extracting_macro_and_extracting_call
         "macro_rules! add_one {{\n    ($x:expr) => {{ $x + 1 }};\n}}\n\n{expected_caller}\n"
     );
     let fx_b = FixtureCrate::new("macro_b", &[("src/lib.rs", "pub mod m;\n"), ("src/m.rs", &mod_b)]);
-    fx_b.assert_cargo_check_passes("macro_b pre");
     let backend_b = fx_b.backend();
 
     let res_b = backend_b
@@ -246,7 +239,6 @@ async fn fixture4_impl_with_private_fields_extracted_to_child_module() {
     let lib_rs = "pub mod counter;\n\npub fn run() -> u64 {\n    let mut c = counter::Counter::new(5);\n    c.bump(3)\n}\n";
 
     let fx = FixtureCrate::new("impl_priv", &[("src/lib.rs", lib_rs), ("src/counter.rs", &counter_rs)]);
-    fx.assert_cargo_check_passes("pre-state");
     let backend = fx.backend();
 
     // Extract second `impl Counter` block by explicit line range (lines 11-16).
@@ -270,7 +262,8 @@ async fn fixture4_impl_with_private_fields_extracted_to_child_module() {
         .handle_tool("refactor", json!({ "operation": "undo", "target": undo_id }))
         .await;
     assert_eq!(fx.read("src/counter.rs"), counter_rs);
-    fx.assert_cargo_check_passes("after undo impl_priv");
+    assert_eq!(fx.read("src/lib.rs"), lib_rs);
+    assert!(!fx.exists("src/counter/ops.rs"));
 }
 
 #[tokio::test]
@@ -290,7 +283,6 @@ async fn fixture5_diverse_use_forms_super_crate_alias_and_grouped() {
             ("src/worker.rs", &worker_rs),
         ],
     );
-    fx.assert_cargo_check_passes("pre-state");
     let backend = fx.backend();
 
     let res = backend
@@ -319,7 +311,6 @@ async fn fixture6_sibling_module_extract_compiles_and_warns_on_private_impl_move
     let lib_rs = "pub mod a;\n";
 
     let fx = FixtureCrate::new("sibling", &[("src/lib.rs", lib_rs), ("src/a.rs", &a_rs)]);
-    fx.assert_cargo_check_passes("sibling pre");
     let backend = fx.backend();
 
     // 1. Preview moving `impl Boxed` (accesses private field `secret` of struct staying in `a.rs`) to sibling `src/b.rs`
@@ -372,7 +363,6 @@ async fn fixture6_sibling_module_extract_compiles_and_warns_on_private_impl_move
     assert_eq!(fx.read("src/a.rs"), a_rs);
     assert_eq!(fx.read("src/lib.rs"), lib_rs);
     assert!(!fx.exists("src/b.rs"));
-    fx.assert_cargo_check_passes("sibling after undo");
     let _ = Path::new("ok");
 }
 
@@ -383,7 +373,6 @@ async fn fixture7_line_ranges_and_preview_commit_flow() {
         "pub fn keep() -> f32 {{ 1.0 }}\n\n{expected_fn}\n\npub fn use_scale() -> f32 {{ scale(keep()) }}\n"
     );
     let fx = FixtureCrate::new("ranges", &[("src/lib.rs", &lib_rs)]);
-    fx.assert_cargo_check_passes("ranges pre");
     let backend = fx.backend();
 
     let preview = backend

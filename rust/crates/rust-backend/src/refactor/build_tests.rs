@@ -12,7 +12,7 @@ async fn build_configuration_release_on_temp_crate_emits_release_flag() {
     .unwrap();
     std::fs::write(root.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
 
-    let backend = RustWorkspaceBackend::new(root.join("Cargo.toml"));
+    let backend = RustWorkspaceBackend::new_without_ra_for_test(root.join("Cargo.toml"));
 
     let top_release = backend
         .preview_build_cargo_args(&json!({
@@ -63,7 +63,7 @@ async fn test_args_drops_leading_double_dash_with_and_without_filter() {
     .unwrap();
     std::fs::write(root.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
 
-    let backend = RustWorkspaceBackend::new(root.join("Cargo.toml"));
+    let backend = RustWorkspaceBackend::new_without_ra_for_test(root.join("Cargo.toml"));
 
     for input in [
         json!(["--", "--nocapture"]),
@@ -126,7 +126,7 @@ async fn fmt_pre_step_reformats_and_stops_on_fmt_error() {
     )
     .unwrap();
 
-    let backend = RustWorkspaceBackend::new(root.join("Cargo.toml"));
+    let backend = RustWorkspaceBackend::new_without_ra_for_test(root.join("Cargo.toml"));
     let first = backend
         .handle_tool(
             "build",
@@ -212,7 +212,7 @@ async fn target_dir_and_scoped_fmt_and_standalone_test_compile_failure_summaries
     std::fs::write(root.join("a/src/lib.rs"), "pub fn   a( ) -> i32 { 1 }\n").unwrap();
     std::fs::write(root.join("b/src/lib.rs"), "pub fn   b( ) -> i32 { 2 }\n").unwrap();
 
-    let backend = RustWorkspaceBackend::new(root.join("Cargo.toml"));
+    let backend = RustWorkspaceBackend::new_without_ra_for_test(root.join("Cargo.toml"));
 
     let scoped = backend
         .handle_tool(

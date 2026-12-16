@@ -19,6 +19,7 @@ fn create_rust_fixture(root: &Path, pkg_name: &str) {
 
 #[tokio::test]
 async fn auto_search_routes_text_regex_keywords_and_wholeword_symbol_fallback() {
+    rust_backend::scope_test_disable_ra(true, async {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     create_rust_fixture(root, "f1_auto_search");
@@ -170,10 +171,13 @@ pub fn beta_only() -> i32 { 2 }
     assert!(sync_text.summary.contains("auto: text (query has spaces)"));
 
     hub.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn batch_search_mixed_kinds_auto_routing_and_schema() {
+    rust_backend::scope_test_disable_ra(true, async {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     create_rust_fixture(root, "f1_batch_mixed");
@@ -252,10 +256,13 @@ pub fn foo_beta() {}
         .any(|it| it["text"].is_string()));
 
     hub.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn rust_module_lookup_finds_mod_decls_and_module_files_as_module_kind() {
+    rust_backend::scope_test_disable_ra(true, async {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     create_rust_fixture(root, "f1_modules");
@@ -333,10 +340,13 @@ async fn rust_module_lookup_finds_mod_decls_and_module_files_as_module_kind() {
     );
 
     hub.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn batch_read_partial_error_status_per_item_degraded_and_degraded_wording() {
+    rust_backend::scope_test_disable_ra(true, async {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     create_rust_fixture(root, "f1_batch_read");
@@ -436,10 +446,13 @@ async fn batch_read_partial_error_status_per_item_degraded_and_degraded_wording(
     );
 
     hub.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn hub_read_file_symbol_miss_resolves_single_and_lists_multiple_candidates() {
+    rust_backend::scope_test_disable_ra(true, async {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     create_rust_fixture(root, "f1_file_sym_miss");
@@ -491,4 +504,6 @@ async fn hub_read_file_symbol_miss_resolves_single_and_lists_multiple_candidates
     );
 
     hub.shutdown().await;
+    })
+    .await;
 }

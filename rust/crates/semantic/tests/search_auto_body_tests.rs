@@ -78,6 +78,7 @@ fn items_array(res: &semantic::types::AgentResult) -> &[Value] {
 
 #[tokio::test]
 async fn search_attaches_bodies_for_short_fns_omits_long_and_caps_at_3_or_9000_bytes() {
+    rust_backend::scope_test_disable_ra(true, async {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     write_rust_fixture(root);
@@ -186,10 +187,13 @@ async fn search_attaches_bodies_for_short_fns_omits_long_and_caps_at_3_or_9000_b
     assert_eq!(file_res.status, "ok");
 
     hub.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn search_auto_body_respects_env_opt_out_and_works_for_typescript() {
+    rust_backend::scope_test_disable_ra(true, async {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     fs::create_dir_all(root.join("src")).unwrap();
@@ -260,4 +264,6 @@ async fn search_auto_body_respects_env_opt_out_and_works_for_typescript() {
     }
 
     hub.shutdown().await;
+    })
+    .await;
 }

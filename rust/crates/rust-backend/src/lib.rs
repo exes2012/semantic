@@ -31,6 +31,15 @@ pub mod uri;
 
 pub use backend::RustWorkspaceBackend;
 pub use params::parse_str_list;
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub use backend::scope_test_disable_ra;
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub use bg_build::scope_test_min_soft_timeout_ms;
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub use semantic_edit::scope_test_verify_timeout_ms;
 
 /// Unified response envelope shared across Rust and .NET MCP/CLI backends.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

@@ -642,10 +642,6 @@ mod tests {
         )
         .unwrap();
 
-        let shared_target = std::env::temp_dir()
-            .join("semantic-fixture-shared-target")
-            .to_string_lossy()
-            .to_string();
         let mgr = BgVerifyManager::new();
         let g1 = mgr
             .schedule_with_opts(
@@ -653,7 +649,7 @@ mod tests {
                 vec!["bg_fx".to_string()],
                 "edit 'src/lib.rs'".to_string(),
                 10,
-                Some(shared_target.clone()),
+                None,
                 None,
             )
             .expect("schedule g1");
@@ -683,7 +679,7 @@ mod tests {
                 vec!["bg_fx".to_string()],
                 "fixed".to_string(),
                 10,
-                Some(shared_target),
+                None,
                 None,
             )
             .expect("schedule g3");
@@ -714,7 +710,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             root.join("build.rs"),
-            "fn main() {\n    if std::env::var_os(\"HOLD_CARGO_LOCK\").is_some() {\n        std::thread::sleep(std::time::Duration::from_secs(20));\n    }\n}\n",
+            "fn main() {\n    if std::env::var_os(\"HOLD_CARGO_LOCK\").is_some() {\n        std::thread::sleep(std::time::Duration::from_secs(5));\n    }\n}\n",
         )
         .unwrap();
         std::fs::write(root.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
@@ -744,7 +740,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         // Small settle so build.rs has entered sleep while holding the lock.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
 
         let started = Instant::now();
         let mgr = BgVerifyManager::new();
@@ -754,7 +750,7 @@ mod tests {
             "edit 'src/lib.rs'".to_string(),
             10,
             None,
-            Some(400),
+            Some(150),
         )
         .expect("schedule bg verify under external lock");
         assert!(

@@ -26,6 +26,25 @@ const MAX_SEARCH_LIMIT: usize = 500;
 const DEFAULT_CONTEXT_BUDGET: usize = 4000;
 const DEFAULT_LSP_READY_TIMEOUT_SECS: u64 = 35;
 
+#[cfg(any(test, debug_assertions))]
+tokio::task_local! {
+    static TEST_DISABLE_RA: bool;
+}
+
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub async fn scope_test_disable_ra<F: std::future::Future>(disable: bool, fut: F) -> F::Output {
+    TEST_DISABLE_RA.scope(disable, fut).await
+}
+
+#[cfg(any(test, debug_assertions))]
+fn is_test_ra_disabled() -> bool {
+    TEST_DISABLE_RA.try_with(|v| *v).ok().unwrap_or(false)
+        || std::env::var("SEMANTIC_TEST_DISABLE_RA")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
 /// Configurable timeout for waiting on cold `rust-analyzer` warm-up before failing a semantic request.
 pub(crate) fn lsp_ready_timeout() -> Duration {
     let secs = std::env::var("SEMANTIC_LSP_TIMEOUT_SECS")
@@ -76,6 +95,10 @@ pub(crate) struct BackendInner {
     pub undo_transactions: Mutex<HashMap<String, UndoTransaction>>,
     pub last_undo_id: Mutex<Option<String>>,
     pub mutation_lock: tokio::sync::Mutex<()>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_lsp_binary: Option<String>,
+    #[cfg(any(test, debug_assertions))]
+    pub test_disable_ra: bool,
 }
 
 /// Async Rust semantic backend embedding a long-lived `rust-analyzer` LSP client
@@ -109,6 +132,26 @@ impl RustWorkspaceBackend {
     /// Creates a new backend for `cargo_toml` (either path to `Cargo.toml` or workspace root).
     /// Strictly non-blocking: does NOT spawn `rust-analyzer` or `cargo` synchronously.
     pub fn new(cargo_toml: PathBuf) -> Self {
+        Self::new_inner(cargo_toml, None, false)
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn new_with_test_lsp_binary(cargo_toml: PathBuf, binary: impl Into<String>) -> Self {
+        Self::new_inner(cargo_toml, Some(binary.into()), false)
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn new_without_ra_for_test(cargo_toml: PathBuf) -> Self {
+        Self::new_inner(cargo_toml, None, true)
+    }
+
+    fn new_inner(
+        cargo_toml: PathBuf,
+        _test_lsp_binary: Option<String>,
+        _test_disable_ra: bool,
+    ) -> Self {
         let norm = normalize_path(&cargo_toml);
         let (entry_point, workspace_root) = if norm.is_dir() {
             (norm.join("Cargo.toml"), norm)
@@ -138,6 +181,10 @@ impl RustWorkspaceBackend {
                 undo_transactions: Mutex::new(HashMap::new()),
                 last_undo_id: Mutex::new(None),
                 mutation_lock: tokio::sync::Mutex::new(()),
+                #[cfg(any(test, debug_assertions))]
+                test_lsp_binary: _test_lsp_binary,
+                #[cfg(any(test, debug_assertions))]
+                test_disable_ra: _test_disable_ra,
             }),
         }
     }
@@ -169,6 +216,10 @@ impl RustWorkspaceBackend {
     }
 
     fn start_warmup_inner(&self, force_retry_failed: bool) {
+        #[cfg(any(test, debug_assertions))]
+        if self.inner.test_disable_ra || is_test_ra_disabled() {
+            return;
+        }
         if self.inner.dropped.load(Ordering::Acquire) {
             return;
         }
@@ -198,7 +249,15 @@ impl RustWorkspaceBackend {
         let inner = Arc::clone(&self.inner);
         handle.spawn(async move {
             let root = inner.workspace_root.clone();
-            match RustLspClient::start(root).await {
+            #[cfg(any(test, debug_assertions))]
+            let start_res = if let Some(ref bin) = inner.test_lsp_binary {
+                RustLspClient::start_with_binary_for_test(root, bin.clone()).await
+            } else {
+                RustLspClient::start(root).await
+            };
+            #[cfg(not(any(test, debug_assertions)))]
+            let start_res = RustLspClient::start(root).await;
+            match start_res {
                 Ok(client) => {
                     if inner.dropped.load(Ordering::Acquire)
                         || inner.lsp_generation.load(Ordering::Acquire) != spawn_gen

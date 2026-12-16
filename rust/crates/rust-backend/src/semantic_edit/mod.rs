@@ -25,6 +25,9 @@ use crate::uri::path_key;
 use crate::AgentResult;
 
 pub(crate) use self::post_edit::CargoCheckOutcome;
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub use self::post_edit::scope_test_verify_timeout_ms;
 pub(crate) use self::spec::insert_rust_mod_declaration;
 use self::lsp_budget::{resolve_edit_lsp_budget, LspEditBudget};
 use self::patch::{append_to_file, apply_line_range_edit, apply_rust_node_edit};

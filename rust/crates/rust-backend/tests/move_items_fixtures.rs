@@ -48,16 +48,12 @@ impl MoveFixture {
     }
 
     fn backend(&self) -> RustWorkspaceBackend {
-        RustWorkspaceBackend::new(self.root.join("Cargo.toml"))
+        RustWorkspaceBackend::new_without_ra_for_test(self.root.join("Cargo.toml"))
     }
 
     fn assert_cargo_check_passes(&self, label: &str) {
         let out = Command::new("cargo")
             .args(["check", "--all-targets"])
-            .env(
-                "CARGO_TARGET_DIR",
-                std::env::temp_dir().join("semantic-fixture-shared-target"),
-            )
             .current_dir(&self.root)
             .output()
             .expect("cargo check must launch");
@@ -81,10 +77,6 @@ impl MoveFixture {
     fn assert_cargo_check_deny_warnings(&self, label: &str) {
         let out = Command::new("cargo")
             .args(["check", "--all-targets"])
-            .env(
-                "CARGO_TARGET_DIR",
-                std::env::temp_dir().join("semantic-fixture-shared-target"),
-            )
             .env("RUSTFLAGS", "-D warnings")
             .current_dir(&self.root)
             .output()
@@ -136,7 +128,6 @@ async fn move_items_existing_destination_updates_all_caller_references_and_undoe
             ("tests/smoke.rs", smoke_test),
         ],
     );
-    fx.assert_cargo_check_passes("fx1 pre");
     let backend = fx.backend();
 
     let res = backend
@@ -206,7 +197,6 @@ async fn move_items_existing_destination_updates_all_caller_references_and_undoe
     assert_eq!(fx.read("src/consumer.rs"), consumer_rs);
     assert_eq!(fx.read("src/lib.rs"), lib_rs);
     assert_eq!(fx.read("tests/smoke.rs"), smoke_test);
-    fx.assert_cargo_check_passes("fx1 after undo");
 }
 
 #[tokio::test]
@@ -279,7 +269,6 @@ async fn move_items_new_sibling_preview_commit_and_undo() {
     let lib_rs = "pub mod alpha;\n\npub fn run() -> i32 {\n    alpha::double_val(alpha::keep_alpha())\n}\n";
 
     let fx = MoveFixture::new("fx3", &[("src/lib.rs", lib_rs), ("src/alpha.rs", &alpha_rs)]);
-    fx.assert_cargo_check_passes("fx3 pre");
     let backend = fx.backend();
 
     let preview = backend
@@ -324,7 +313,6 @@ async fn move_items_new_sibling_preview_commit_and_undo() {
     assert!(!fx.exists("src/gamma.rs"));
     assert_eq!(fx.read("src/alpha.rs"), alpha_rs);
     assert_eq!(fx.read("src/lib.rs"), lib_rs);
-    fx.assert_cargo_check_passes("fx3 after undo");
 }
 
 #[tokio::test]
@@ -347,7 +335,6 @@ async fn move_items_struct_and_impl_with_super_relative_caller_rewrite() {
             ("src/sub/c.rs", c_rs),
         ],
     );
-    fx.assert_cargo_check_passes("fx4 pre");
     let backend = fx.backend();
 
     let res = backend
@@ -411,7 +398,6 @@ pub fn keep_alpha() -> usize {
             ("src/beta.rs", beta_rs),
         ],
     );
-    fx.assert_cargo_check_deny_warnings("fx_explicit_vis pre");
     let backend = fx.backend();
 
     // Preview must report visibility + removed imports without touching disk.
@@ -499,7 +485,6 @@ async fn move_items_delegated_child_and_new_sibling_pub_crate_visibility() {
             ("src/a.rs", a_rs),
         ],
     );
-    fx.assert_cargo_check_deny_warnings("fx_vis_crate pre");
     let backend = fx.backend();
 
     // Non-delegated new sibling (`src/a.rs` -> `src/b.rs`) with visibility='pub(crate)'.

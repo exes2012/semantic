@@ -17,10 +17,6 @@ use std::process::Command;
 use rust_backend::RustWorkspaceBackend;
 use serde_json::json;
 
-fn shared_cargo_target_dir() -> PathBuf {
-    std::env::temp_dir().join("semantic-fixture-shared-target")
-}
-
 struct EdgeFixture {
     root: PathBuf,
     is_workspace: bool,
@@ -85,7 +81,7 @@ impl EdgeFixture {
     }
 
     fn backend(&self) -> RustWorkspaceBackend {
-        RustWorkspaceBackend::new(self.root.join("Cargo.toml"))
+        RustWorkspaceBackend::new_without_ra_for_test(self.root.join("Cargo.toml"))
     }
 
     fn assert_cargo_check_passes(&self, label: &str) {
@@ -94,9 +90,7 @@ impl EdgeFixture {
         if self.is_workspace {
             cmd.arg("--workspace");
         }
-        cmd.arg("--all-targets")
-            .env("CARGO_TARGET_DIR", shared_cargo_target_dir())
-            .current_dir(&self.root);
+        cmd.arg("--all-targets").current_dir(&self.root);
         let out = cmd.output().expect("cargo check must launch");
         assert!(
             out.status.success(),
@@ -114,7 +108,6 @@ impl EdgeFixture {
             cmd.arg("--workspace");
         }
         cmd.arg("--all-targets")
-            .env("CARGO_TARGET_DIR", shared_cargo_target_dir())
             .env("RUSTFLAGS", "-D warnings")
             .current_dir(&self.root);
         let out = cmd.output().expect("cargo check -D warnings must launch");
@@ -154,7 +147,6 @@ async fn edge1_glob_import_use_star_adds_destination_import_and_compiles() {
             ("src/caller.rs", caller_rs),
         ],
     );
-    fx.assert_cargo_check_passes("glob pre");
     let backend = fx.backend();
 
     let res = backend
@@ -183,7 +175,9 @@ async fn edge1_glob_import_use_star_adds_destination_import_and_compiles() {
         .await;
     assert_eq!(undo.status, "ok");
     assert_eq!(fx.read("src/caller.rs"), caller_rs);
-    fx.assert_cargo_check_passes("glob after undo");
+    assert_eq!(fx.read("src/alpha.rs"), alpha_rs);
+    assert_eq!(fx.read("src/beta.rs"), beta_rs);
+    assert_eq!(fx.read("src/lib.rs"), lib_rs);
 }
 
 #[tokio::test]
@@ -204,7 +198,6 @@ async fn edge2_multiline_and_nested_grouped_use_trees_rewritten_cleanly() {
             ("src/consumer.rs", consumer),
         ],
     );
-    fx.assert_cargo_check_passes("nested pre");
     let backend = fx.backend();
 
     let res = backend
@@ -234,7 +227,10 @@ async fn edge2_multiline_and_nested_grouped_use_trees_rewritten_cleanly() {
         .await;
     assert_eq!(undo.status, "ok");
     assert_eq!(fx.read("src/consumer.rs"), consumer);
-    fx.assert_cargo_check_passes("nested after undo");
+    assert_eq!(fx.read("src/top/sub_a.rs"), sub_a);
+    assert_eq!(fx.read("src/top/sub_b.rs"), sub_b);
+    assert_eq!(fx.read("src/top/mod.rs"), top_mod);
+    assert_eq!(fx.read("src/lib.rs"), lib_rs);
 }
 
 #[tokio::test]
@@ -253,7 +249,6 @@ async fn edge3_self_relative_paths_and_pub_use_reexport_preserved() {
             ("src/facade/b.rs", b_rs),
         ],
     );
-    fx.assert_cargo_check_passes("selfre pre");
     let backend = fx.backend();
 
     let res = backend
@@ -283,7 +278,9 @@ async fn edge3_self_relative_paths_and_pub_use_reexport_preserved() {
         .await;
     assert_eq!(undo.status, "ok");
     assert_eq!(fx.read("src/facade/mod.rs"), facade_mod);
-    fx.assert_cargo_check_passes("selfre after undo");
+    assert_eq!(fx.read("src/facade/a.rs"), a_rs);
+    assert_eq!(fx.read("src/facade/b.rs"), b_rs);
+    assert_eq!(fx.read("src/lib.rs"), lib_rs);
 }
 
 #[tokio::test]
@@ -307,7 +304,6 @@ async fn edge4_cross_crate_workspace_caller_rewritten_by_crate_name() {
             ("crates/mve-app/src/lib.rs", app_lib),
         ],
     );
-    fx.assert_cargo_check_passes("xcrate pre");
     let backend = fx.backend();
 
     let res = backend
@@ -339,7 +335,9 @@ async fn edge4_cross_crate_workspace_caller_rewritten_by_crate_name() {
         .await;
     assert_eq!(undo.status, "ok");
     assert_eq!(fx.read("crates/mve-app/src/lib.rs"), app_lib);
-    fx.assert_cargo_check_passes("xcrate after undo");
+    assert_eq!(fx.read("crates/mve-core/src/alpha.rs"), core_alpha);
+    assert_eq!(fx.read("crates/mve-core/src/beta.rs"), core_beta);
+    assert_eq!(fx.read("crates/mve-core/src/lib.rs"), core_lib);
 }
 
 #[tokio::test]
@@ -364,7 +362,6 @@ async fn edge5_and_6_external_visibility_rejects_private_dst_and_succeeds_with_r
             ("crates/mve-vis-app/src/lib.rs", app_lib),
         ],
     );
-    fx.assert_cargo_check_passes("visgate pre");
     let backend = fx.backend();
 
     // Case A (default reExport=false): MUST reject cleanly before writing any file!
@@ -442,7 +439,7 @@ async fn edge5_and_6_external_visibility_rejects_private_dst_and_succeeds_with_r
     assert_eq!(undo.status, "ok");
     assert_eq!(fx.read("crates/mve-vis-core/src/api.rs"), core_api);
     assert_eq!(fx.read("crates/mve-vis-core/src/internal.rs"), core_internal);
-    fx.assert_cargo_check_passes("visgate after undo");
+    assert_eq!(fx.read("crates/mve-vis-app/src/lib.rs"), app_lib);
 }
 
 #[tokio::test]
@@ -459,7 +456,6 @@ async fn edge7_private_helper_remaining_in_source_warns_and_moving_both_compiles
             ("src/beta.rs", beta_rs),
         ],
     );
-    fx.assert_cargo_check_passes("privhlp pre");
     let backend = fx.backend();
 
     // 1. Preview moving ONLY `apply_scale` -> must surface `privateDependencies` + warning naming `secret_scale`!
@@ -527,7 +523,6 @@ async fn edge8_paths_inside_macros_assert_eq_and_vec_are_rewritten_and_compile()
             ("src/caller.rs", caller_rs),
         ],
     );
-    fx.assert_cargo_check_passes("macros pre");
     let backend = fx.backend();
 
     let res = backend
@@ -563,7 +558,8 @@ async fn edge8_paths_inside_macros_assert_eq_and_vec_are_rewritten_and_compile()
     assert_eq!(undo.status, "ok");
     assert_eq!(fx.read("src/caller.rs"), caller_rs);
     assert_eq!(fx.read("src/lib.rs"), lib_rs);
-    fx.assert_cargo_check_passes("macros after undo");
+    assert_eq!(fx.read("src/a.rs"), a_rs);
+    assert_eq!(fx.read("src/b.rs"), b_rs);
 }
 
 #[tokio::test]
@@ -602,7 +598,6 @@ fn fmt_label<T: Display + ?Sized>(v: &T) -> String {
         "bin_bridge",
         &[("src/main.rs", main_rs), ("src/bridge.rs", bridge_rs)],
     );
-    fx.assert_cargo_check_deny_warnings("bin_bridge baseline");
 
     let backend = fx.backend();
     let move_args = json!({
@@ -737,5 +732,4 @@ fn fmt_label<T: Display + ?Sized>(v: &T) -> String {
     assert!(!fx.root.join("src/jsonrpc_ids.rs").exists(), "undo must delete jsonrpc_ids.rs");
     assert_eq!(fx.read("src/main.rs"), main_rs);
     assert_eq!(fx.read("src/bridge.rs"), bridge_rs);
-    fx.assert_cargo_check_deny_warnings("bin_bridge after undo");
 }

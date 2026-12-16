@@ -282,6 +282,7 @@ async fn wave10_dropped_payload_errors_for_refactor_and_read() {
 
 #[tokio::test]
 async fn wave10_rename_hint_emitted_on_repeated_ident_sub_and_suppressed_otherwise() {
+    rust_backend::scope_test_disable_ra(true, async {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     create_minimal_rust_crate(root, "w10_rename_hint");
@@ -381,10 +382,13 @@ async fn wave10_rename_hint_emitted_on_repeated_ident_sub_and_suppressed_otherwi
     );
 
     hub.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn wave10_backend_parity_ts_selectors_csharp_unsupported_arg_and_capabilities() {
+    rust_backend::scope_test_disable_ra(true, async {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
 
@@ -590,6 +594,8 @@ async fn wave10_backend_parity_ts_selectors_csharp_unsupported_arg_and_capabilit
     }
 
     hub.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]

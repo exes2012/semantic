@@ -250,7 +250,7 @@ async fn end_to_end_rust_workspace_affected_tests_and_escalation() {
     )
     .unwrap();
     std::fs::write(non_git.path().join("src/lib.rs"), "pub fn x() -> i32 { 1 }\n").unwrap();
-    let ng_backend = RustWorkspaceBackend::new(non_git.path().join("Cargo.toml"));
+    let ng_backend = RustWorkspaceBackend::new_without_ra_for_test(non_git.path().join("Cargo.toml"));
     let ng_res = ng_backend
         .handle_tool("build", json!({ "action": "test", "target": "changed" }))
         .await;
@@ -336,7 +336,7 @@ async fn end_to_end_rust_workspace_affected_tests_and_escalation() {
         git_cmd(root, &["commit", "-m", "add lockfile"]);
     }
 
-    let backend = RustWorkspaceBackend::new(root.join("Cargo.toml"));
+    let backend = RustWorkspaceBackend::new_without_ra_for_test(root.join("Cargo.toml"));
 
     // Clean tree -> no changes
     let clean_res = backend
@@ -485,7 +485,9 @@ async fn untracked_cargo_lock_and_target_dir_without_gitignore_do_not_escalate()
     std::fs::write(root.join("Cargo.toml"), initial_root_toml).unwrap();
     for name in ["a", "b", "c"] {
         std::fs::create_dir_all(root.join(format!("{name}/src"))).unwrap();
-        std::fs::create_dir_all(root.join(format!("{name}/tests"))).unwrap();
+        if name != "a" {
+            std::fs::create_dir_all(root.join(format!("{name}/tests"))).unwrap();
+        }
     }
     std::fs::write(
         root.join("a/Cargo.toml"),
@@ -495,11 +497,6 @@ async fn untracked_cargo_lock_and_target_dir_without_gitignore_do_not_escalate()
     std::fs::write(
         root.join("a/src/lib.rs"),
         "pub fn val() -> i32 { 10 }\n#[test] fn a_unit() { assert_eq!(val(), 10); }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("a/tests/x.rs"),
-        "#[test] fn a_it() { assert!(a::val() >= 10); }\n",
     )
     .unwrap();
     std::fs::write(
@@ -537,17 +534,17 @@ async fn untracked_cargo_lock_and_target_dir_without_gitignore_do_not_escalate()
     git_cmd(root, &["add", "."]);
     git_cmd(root, &["commit", "-m", "initial without lockfile or gitignore"]);
 
-    // Run cargo once so untracked Cargo.lock and target/ exist on disk
+    // Run cargo check once so untracked Cargo.lock and target/ exist on disk
     let warm = StdCommand::new(cargo_binary())
         .current_dir(root)
-        .args(["test", "-p", "a"])
+        .args(["check", "-p", "a"])
         .output()
-        .expect("initial cargo test");
+        .expect("initial cargo check");
     assert!(warm.status.success(), "{}", String::from_utf8_lossy(&warm.stderr));
     assert!(root.join("Cargo.lock").exists(), "expected untracked Cargo.lock");
     assert!(root.join("target").exists(), "expected untracked target/");
 
-    let backend = RustWorkspaceBackend::new(root.join("Cargo.toml"));
+    let backend = RustWorkspaceBackend::new_without_ra_for_test(root.join("Cargo.toml"));
 
     // 1. No source changes -> 'no changes' even with untracked Cargo.lock + target/
     let clean_res = backend

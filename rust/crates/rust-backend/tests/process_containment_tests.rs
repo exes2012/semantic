@@ -62,7 +62,7 @@ async fn rust_backend_shutdown_cancels_handed_off_background_build() {
     )
     .unwrap();
 
-    let backend = RustWorkspaceBackend::new(root.join("Cargo.toml"));
+    let backend = RustWorkspaceBackend::new_without_ra_for_test(root.join("Cargo.toml"));
     let res = backend
         .handle_tool(
             "build",

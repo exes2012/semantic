@@ -39,6 +39,55 @@ tokio::task_local! {
     static REQUEST_STARTED_UNIX_MS: Option<u64>;
 }
 
+#[cfg(any(test, debug_assertions))]
+tokio::task_local! {
+    static TEST_MIN_SOFT_TIMEOUT_MS: Option<u64>;
+}
+
+#[cfg(any(test, debug_assertions))]
+const TEST_MIN_SOFT_TIMEOUT_MS_PARAM: &str = "_testMinSoftTimeoutMs";
+
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub fn extract_test_min_soft_timeout_ms(params: &Value) -> Option<u64> {
+    let raw = params
+        .get(TEST_MIN_SOFT_TIMEOUT_MS_PARAM)
+        .or_else(|| {
+            params
+                .get("arguments")
+                .and_then(|a| a.get(TEST_MIN_SOFT_TIMEOUT_MS_PARAM))
+        });
+    match raw {
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub async fn scope_test_min_soft_timeout_ms<F: Future>(
+    min_ms: Option<u64>,
+    fut: F,
+) -> F::Output {
+    TEST_MIN_SOFT_TIMEOUT_MS.scope(min_ms, fut).await
+}
+
+#[cfg(any(test, debug_assertions))]
+fn resolve_test_min_soft_timeout(base_soft: Duration) -> Option<Duration> {
+    let ms = TEST_MIN_SOFT_TIMEOUT_MS
+        .try_with(|v| *v)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            std::env::var("SEMANTIC_TEST_MIN_SOFT_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })?;
+    let clamped = ms.clamp(50, 60_000);
+    Some(Duration::from_millis(clamped).min(base_soft))
+}
+
 /// Returns the current wall-clock timestamp in Unix epoch milliseconds.
 pub fn current_unix_ms() -> u64 {
     SystemTime::now()
@@ -63,8 +112,12 @@ pub fn extract_request_started_unix_ms(params: &Value) -> Option<u64> {
 pub fn strip_internal_request_meta(params: &mut Value) {
     if let Some(map) = params.as_object_mut() {
         map.remove(REQUEST_STARTED_UNIX_MS_PARAM);
+        #[cfg(any(test, debug_assertions))]
+        map.remove(TEST_MIN_SOFT_TIMEOUT_MS_PARAM);
         if let Some(Value::Object(args)) = map.get_mut("arguments") {
             args.remove(REQUEST_STARTED_UNIX_MS_PARAM);
+            #[cfg(any(test, debug_assertions))]
+            args.remove(TEST_MIN_SOFT_TIMEOUT_MS_PARAM);
         }
     }
 }
@@ -92,6 +145,10 @@ pub fn resolve_remaining_soft_timeout(
         return base_soft;
     };
     let elapsed = Duration::from_millis(current_unix_ms().saturating_sub(started_ms));
+    #[cfg(any(test, debug_assertions))]
+    if let Some(test_floor) = resolve_test_min_soft_timeout(base_soft) {
+        return base_soft.saturating_sub(elapsed).max(test_floor);
+    }
     let min_floor = if base_soft >= Duration::from_secs(MIN_EFFECTIVE_SOFT_TIMEOUT_SECS) {
         Duration::from_secs(MIN_EFFECTIVE_SOFT_TIMEOUT_SECS)
     } else {

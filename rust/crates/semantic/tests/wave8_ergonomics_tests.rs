@@ -243,6 +243,7 @@ async fn wave8_compact_read_exclude_tests_compact_line_numbers_and_one_line_outl
 
 #[tokio::test]
 async fn wave9_bg_cargo_check_attaches_errors_and_ok_to_next_tool_call() {
+    rust_backend::scope_test_disable_ra(true, async {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(
@@ -365,10 +366,13 @@ async fn wave9_bg_cargo_check_attaches_errors_and_ok_to_next_tool_call() {
     );
 
     hub.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn wave9_unread_symbol_map_large_content_and_honest_macro_zero() {
+    rust_backend::scope_test_disable_ra(true, async {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(
@@ -499,6 +503,8 @@ async fn wave9_unread_symbol_map_large_content_and_honest_macro_zero() {
     );
 
     hub.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]

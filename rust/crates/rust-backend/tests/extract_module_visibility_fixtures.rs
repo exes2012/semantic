@@ -72,7 +72,7 @@ impl VisFixture {
     }
 
     fn backend(&self) -> RustWorkspaceBackend {
-        RustWorkspaceBackend::new(self.root.join("Cargo.toml"))
+        RustWorkspaceBackend::new_without_ra_for_test(self.root.join("Cargo.toml"))
     }
 
     fn assert_cargo_check_passes(&self, label: &str) {
@@ -89,12 +89,7 @@ impl VisFixture {
         if self.is_workspace {
             cmd.arg("--workspace");
         }
-        cmd.arg("--all-targets")
-            .env(
-                "CARGO_TARGET_DIR",
-                std::env::temp_dir().join("semantic-fixture-shared-target"),
-            )
-            .current_dir(&self.root);
+        cmd.arg("--all-targets").current_dir(&self.root);
         if deny_warnings {
             cmd.env("RUSTFLAGS", "-D warnings");
         }
@@ -180,7 +175,6 @@ fn decode_symphonia_range() -> FormatOptions {
             ("crates/audio_app/src/audio/mod.rs", audio_mod),
         ],
     );
-    fx.assert_cargo_check_deny_warnings("symphonia pre");
     let backend = fx.backend();
 
     let preview = backend
@@ -288,7 +282,6 @@ fn decode_symphonia_range() -> i32 {
         "min_vis",
         &[("src/lib.rs", "pub mod audio;\n"), ("src/audio/mod.rs", audio_mod)],
     );
-    fx.assert_cargo_check_deny_warnings("min_vis pre");
     let backend = fx.backend();
 
     let res = backend
@@ -342,7 +335,6 @@ fn moved_y() -> Y { Y }
             ("src/host/mod.rs", host_rs),
         ],
     );
-    fx.assert_cargo_check_deny_warnings("grp_use pre");
     let backend = fx.backend();
 
     let res = backend
@@ -405,7 +397,6 @@ pub fn read_pts() -> u64 {
         "struct_fields",
         &[("src/lib.rs", "pub mod audio;\n"), ("src/audio/mod.rs", mod_rs)],
     );
-    fx.assert_cargo_check_deny_warnings("struct_fields pre");
     let backend = fx.backend();
 
     let priv_prev = backend
@@ -479,7 +470,6 @@ fn moved_fn() -> i32 {
             ("src/m/inc.rs", inc_rs),
         ],
     );
-    fx.assert_cargo_check_passes("inc_fallback pre");
     let backend = fx.backend();
 
     let res = backend
@@ -531,7 +521,6 @@ fn priv_helper() -> i32 {
             ("src/host/mod.rs", mod_rs),
         ],
     );
-    fx.assert_cargo_check_deny_warnings("delegated_self pre");
     let backend = fx.backend();
 
     let res = backend

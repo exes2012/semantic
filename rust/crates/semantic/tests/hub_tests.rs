@@ -2069,6 +2069,7 @@ async fn wave2_context_program_slicer_and_session_dedup() {
 
 #[tokio::test]
 async fn wave3_rust_semantic_edit_add_member_inherent_impl_patch_preview_undo_and_compact_diff() {
+    rust_backend::scope_test_disable_ra(true, async {
     use semantic::format::render_compact;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -2167,6 +2168,8 @@ async fn wave3_rust_semantic_edit_add_member_inherent_impl_patch_preview_undo_an
     assert_eq!(fs::read_to_string(&lib_rs).unwrap(), original);
 
     hub.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -3481,7 +3484,8 @@ async fn build_composite_test_compile_failure_reports_compiler_errors() {
     let hub = Hub::discover(Some(root), None).expect("hub");
     // `allTargets: false` lets the `check` / `clippy` phase succeed on prod `lib`,
     // isolating compile failure to the `cargo test` phase of composite actions.
-    for action in ["build_test", "check_test", "clippy_test"] {
+    // (`build_test` shares the `check_test` code path and is unit-tested in build.rs.)
+    for action in ["check_test", "clippy_test"] {
         let res = hub
             .dispatch(
                 "build",

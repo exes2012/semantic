@@ -148,6 +148,20 @@ impl RustLspClient {
     pub async fn start(workspace_root: PathBuf) -> Result<Self, LspError> {
         let root = normalize_path(&workspace_root);
         let binary = resolve_rust_analyzer_binary_for(Some(&root)).await;
+        Self::start_with_binary_inner(root, binary).await
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub async fn start_with_binary_for_test(
+        workspace_root: PathBuf,
+        binary: String,
+    ) -> Result<Self, LspError> {
+        let root = normalize_path(&workspace_root);
+        Self::start_with_binary_inner(root, binary).await
+    }
+
+    async fn start_with_binary_inner(root: PathBuf, binary: String) -> Result<Self, LspError> {
 
         let mut cmd = Command::new(&binary);
         cmd.current_dir(&root)
