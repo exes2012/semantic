@@ -619,6 +619,7 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-c-sharp",
  "tree-sitter-rust",
+ "tree-sitter-typescript",
  "ts-backend",
  "windows-sys 0.59.0",
 ]

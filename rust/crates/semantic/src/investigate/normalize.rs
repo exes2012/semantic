@@ -133,6 +133,10 @@ pub(super) fn is_trivial_call(callee_display: &str, tail_name: &str) -> bool {
             | "flatten"
             | "to_owned"
             | "to_string"
+            | "toString"
+            | "forEach"
+            | "then"
+            | "catch"
             | "format!"
             | "Some"
             | "None"
@@ -141,7 +145,15 @@ pub(super) fn is_trivial_call(callee_display: &str, tail_name: &str) -> bool {
     ) {
         return true;
     }
-    matches!(callee_display, "PathBuf::from" | "std::path::PathBuf::from")
+    matches!(
+        callee_display,
+        "PathBuf::from"
+            | "std::path::PathBuf::from"
+            | "console.log"
+            | "JSON.stringify"
+            | "String"
+            | "Number"
+    )
 }
 
 /// Shortens a receiver expression to `<= 28` chars by keeping its trailing `.member` when long.

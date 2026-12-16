@@ -2,6 +2,7 @@ pub mod artifact;
 mod compare;
 mod compare_csharp;
 mod compare_rust;
+mod compare_ts;
 mod config_keys;
 mod connect;
 mod connect_summary;
@@ -10,11 +11,14 @@ mod extract_csharp;
 mod extract_csharp_body;
 mod extract_rust;
 mod extract_rust_body;
+mod extract_ts;
+mod extract_ts_body;
 mod graph;
 mod graph_edges;
 pub mod model;
 mod normalize;
 mod resolve;
+mod resolve_ast;
 mod shape;
 mod shape_consts;
 mod shape_render;
@@ -22,6 +26,7 @@ mod steiner;
 mod timeline;
 mod timeline_csharp;
 mod timeline_rust;
+mod timeline_ts;
 pub mod views;
 mod walker;
 
@@ -216,6 +221,7 @@ impl FactIndex {
 
         let mut rust_files = 0usize;
         let mut csharp_files = 0usize;
+        let mut ts_files = 0usize;
         let mut config_files = 0usize;
         let mut parse_errors = walk.walk_errors;
 
@@ -223,6 +229,7 @@ impl FactIndex {
             match indexed.lang {
                 FileLang::Rust => rust_files += 1,
                 FileLang::CSharp => csharp_files += 1,
+                FileLang::Ts | FileLang::Tsx => ts_files += 1,
                 FileLang::Json | FileLang::Yaml | FileLang::Toml => config_files += 1,
             }
             if indexed.had_error {
@@ -234,8 +241,9 @@ impl FactIndex {
         let stats = IndexStats {
             rust_files,
             csharp_files,
+            ts_files,
             config_files,
-            total_files: rust_files + csharp_files + config_files,
+            total_files: rust_files + csharp_files + ts_files + config_files,
             defs: self.defs.len(),
             occs: occs_count,
             config_tokens: self.config_toks.len(),
@@ -558,6 +566,15 @@ fn parse_single_file(wf: &WalkedFile) -> IndexedFile {
         }
         FileLang::CSharp => {
             let (d, o, t, err) = extract_csharp::extract_csharp_file_full(&wf.rel_path, &source);
+            defs = d;
+            occs = o;
+            impl_traits = t;
+            had_error = err;
+        }
+        FileLang::Ts | FileLang::Tsx => {
+            let is_tsx = wf.lang == FileLang::Tsx;
+            let (d, o, t, err) =
+                extract_ts::extract_ts_file_full(&wf.rel_path, &source, is_tsx);
             defs = d;
             occs = o;
             impl_traits = t;

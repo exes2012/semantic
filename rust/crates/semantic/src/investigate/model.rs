@@ -126,6 +126,7 @@ pub struct ImplTrait {
 pub struct IndexStats {
     pub rust_files: usize,
     pub csharp_files: usize,
+    pub ts_files: usize,
     pub config_files: usize,
     pub total_files: usize,
     pub defs: usize,
@@ -143,6 +144,8 @@ pub struct IndexStats {
 pub(super) enum FileLang {
     Rust,
     CSharp,
+    Ts,
+    Tsx,
     Json,
     Yaml,
     Toml,

@@ -474,11 +474,13 @@ public class Beta {
     let s1 = idx.refresh(root);
     assert_eq!(s1.rust_files, 1);
     assert_eq!(s1.csharp_files, 1);
+    assert_eq!(s1.ts_files, 1);
     assert_eq!(s1.config_files, 1);
-    assert_eq!(s1.total_files, 3);
-    assert_eq!(s1.reparsed_files, 3);
+    assert_eq!(s1.total_files, 4);
+    assert_eq!(s1.reparsed_files, 4);
     assert_eq!(s1.removed_files, 0);
-    assert_eq!(s1.skipped_by_language.get("ts").copied(), Some(1));
+    assert!(s1.skipped_by_language.is_empty());
+    assert_eq!(idx.defs_by_name("x").len(), 1);
     assert!(idx.defs_by_name("never_indexed").is_empty());
     assert!(idx.defs_by_name("target_skip").is_empty());
 

@@ -177,7 +177,7 @@ async fn connect_chain_ambiguity_stop_list_heuristic_unresolved_budget_and_artif
             && text1.contains("[E1]")
             && text1.contains("[E2]")
             && text1.contains("[E3]")
-            && text1.contains("index: 3 rust, 0 csharp, 2 config files; skipped: ts (0);"),
+            && text1.contains("index: 3 rust, 0 csharp, 0 ts/js, 2 config files;"),
         "unexpected connect chain output:\n{text1}"
     );
 

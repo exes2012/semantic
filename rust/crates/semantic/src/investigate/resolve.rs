@@ -1,14 +1,13 @@
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::Path;
+use std::collections::HashSet;
 
 use serde_json::Value;
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 use crate::routing::split_file_symbol;
 
 use super::model::{Def, DefKind, IndexStats};
 use super::normalize::compact_ws;
+pub(super) use super::resolve_ast::with_parsed_def_node;
 use super::{normalize_ident, FactIndex};
 
 pub(super) const DEFAULT_BUDGET: usize = 2_000;
@@ -386,10 +385,9 @@ pub(super) fn format_index_footer(
     artifact_handle: Option<&str>,
     artifact_err: Option<&str>,
 ) -> Vec<String> {
-    let ts_skipped = stats.skipped_by_language.get("ts").copied().unwrap_or(0);
     let mut lines = vec![format!(
-        "index: {} rust, {} csharp, {} config files; skipped: ts ({}); {} ms",
-        stats.rust_files, stats.csharp_files, stats.config_files, ts_skipped, elapsed_ms
+        "index: {} rust, {} csharp, {} ts/js, {} config files; {} ms",
+        stats.rust_files, stats.csharp_files, stats.ts_files, stats.config_files, elapsed_ms
     )];
     if let Some(handle) = artifact_handle {
         lines.push(format!("artifact: {handle}"));
@@ -512,101 +510,25 @@ pub(super) fn extract_cs_simple_ident(node: Node<'_>, bytes: &[u8]) -> String {
     compact_ws(node_text(node, bytes))
 }
 
-/// Reads and parses `def.file` on demand with tree-sitter, locates the AST node for `def`,
-/// and runs `f(&source, def_node, is_csharp)`.
-pub(super) fn with_parsed_def_node<T>(
-    root: &Path,
-    def: &Def,
-    file_text_cache: &mut HashMap<String, String>,
-    f: impl FnOnce(&str, Node<'_>, bool) -> T,
-) -> Result<T, String> {
-    let rel_norm = def.file.replace('\\', "/");
-    if !file_text_cache.contains_key(&rel_norm) {
-        let abs = root.join(&rel_norm);
-        let text = fs::read_to_string(&abs)
-            .map_err(|e| format!("Failed to read '{}' for AST parse: {e}", def.file))?;
-        file_text_cache.insert(rel_norm.clone(), text);
-    }
-    let source = &file_text_cache[&rel_norm];
-    let is_csharp = rel_norm.to_ascii_lowercase().ends_with(".cs");
-
-    let mut parser = Parser::new();
-    if is_csharp {
-        parser
-            .set_language(&tree_sitter_c_sharp::LANGUAGE.into())
-            .map_err(|e| format!("Failed to init tree-sitter-c-sharp: {e}"))?;
-    } else {
-        parser
-            .set_language(&tree_sitter_rust::LANGUAGE.into())
-            .map_err(|e| format!("Failed to init tree-sitter-rust: {e}"))?;
-    }
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| format!("Tree-sitter parse returned None for '{}'", def.file))?;
-
-    let root_node = tree.root_node();
-    let fn_node = find_def_ast_node(root_node, def, is_csharp).ok_or_else(|| {
-        format!(
-            "Could not locate AST body for '{}' at {}:{}",
-            def.qualified, def.file, def.line
-        )
-    })?;
-    Ok(f(source, fn_node, is_csharp))
-}
-
-fn find_def_ast_node<'a>(root: Node<'a>, def: &Def, is_csharp: bool) -> Option<Node<'a>> {
-    let mut best_exact: Option<Node<'a>> = None;
-    let mut best_enclosing: Option<(usize, Node<'a>)> = None;
-    let mut stack = vec![root];
-
-    while let Some(node) = stack.pop() {
-        let is_target_kind = if is_csharp {
-            matches!(
-                node.kind(),
-                "method_declaration"
-                    | "constructor_declaration"
-                    | "destructor_declaration"
-                    | "operator_declaration"
-                    | "property_declaration"
-            )
-        } else {
-            matches!(node.kind(), "function_item" | "function_signature_item")
-        };
-
-        if is_target_kind {
-            let start = node.start_position().row + 1;
-            let end = node.end_position().row + 1;
-            if start == def.line && end == def.end_line {
-                best_exact = Some(node);
-                break;
-            }
-            if start == def.line {
-                best_exact = Some(node);
-            } else if start <= def.line && def.line <= end {
-                let span = end.saturating_sub(start);
-                if best_enclosing.is_none_or(|(best_span, _)| span < best_span) {
-                    best_enclosing = Some((span, node));
-                }
-            }
-        }
-
-        let mut cursor = node.walk();
-        for ch in node.children(&mut cursor) {
-            let cs = ch.start_position().row + 1;
-            let ce = ch.end_position().row + 1;
-            if cs <= def.end_line && ce >= def.line {
-                stack.push(ch);
-            }
-        }
-    }
-
-    best_exact.or_else(|| best_enclosing.map(|(_, n)| n))
-}
-
-/// Extracts a nominal type name from a Rust or C# type annotation string, unwrapping
+/// Extracts a nominal type name from a Rust, C#, or TypeScript type annotation string, unwrapping
 /// references, pointers, lifetimes, Deref/smart-pointer wrappers, and C# nullability.
 pub(super) fn extract_syntactic_type_name(raw: &str, impl_type: Option<&str>) -> Option<String> {
     let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("readonly").filter(|r| r.starts_with(char::is_whitespace)) {
+        s = rest.trim();
+    }
+    if s.contains('|') {
+        let non_null: Vec<&str> = s
+            .split('|')
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && !matches!(*p, "null" | "undefined" | "void"))
+            .collect();
+        if non_null.len() == 1 {
+            s = non_null[0];
+        } else {
+            return None;
+        }
+    }
     if s.is_empty() {
         return None;
     }
@@ -719,6 +641,15 @@ pub(super) fn extract_syntactic_type_name(raw: &str, impl_type: Option<&str>) ->
                 | "double"
                 | "decimal"
                 | "void"
+                | "number"
+                | "boolean"
+                | "any"
+                | "unknown"
+                | "never"
+                | "undefined"
+                | "null"
+                | "symbol"
+                | "bigint"
         )
     {
         return None;

@@ -12,7 +12,7 @@ pub(super) fn extract_config_tokens(
         FileLang::Yaml => (scan_yaml(file, source), false),
         FileLang::Toml => (scan_toml(file, source), false),
         FileLang::Json => scan_json(file, source),
-        FileLang::Rust | FileLang::CSharp => (Vec::new(), false),
+        FileLang::Rust | FileLang::CSharp | FileLang::Ts | FileLang::Tsx => (Vec::new(), false),
     }
 }
 

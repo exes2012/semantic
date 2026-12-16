@@ -1145,8 +1145,8 @@ async fn questions_batch_normalization_limits_partial_artifacts_cache_and_capabi
             "missing required params for {entry}"
         );
     }
-    assert_eq!(inv["languages"]["indexed"], json!(["rust", "csharp", "config"]));
-    assert_eq!(inv["languages"]["skipped"], json!(["ts"]));
+    assert_eq!(inv["languages"]["indexed"], json!(["rust", "csharp", "ts/js", "config"]));
+    assert_eq!(inv["languages"]["skipped"], json!([]));
     assert_eq!(
         inv["confidence"],
         json!(["PROVEN", "SYNTACTIC", "AMBIGUOUS(k)", "HEURISTIC", "WEAK", "UNKNOWN"])

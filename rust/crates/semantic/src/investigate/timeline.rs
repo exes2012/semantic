@@ -11,7 +11,7 @@ use super::artifact::{
     extract_source_window, store_investigation_artifact, CandidateRecord, EvidenceRecord,
     ResolvedTargetRecord,
 };
-use super::model::{Def, IndexStats};
+use super::model::{Def, FileLang, IndexStats};
 use super::normalize::compact_ws;
 use super::resolve::{
     clip_chars, def_kind_label, format_index_footer, is_callable_def_kind, param_bool, param_str,
@@ -20,6 +20,7 @@ use super::resolve::{
 };
 use super::timeline_csharp::visit_csharp;
 use super::timeline_rust::visit_rust;
+use super::timeline_ts::visit_ts;
 use super::FactIndex;
 
 pub(super) const MAX_TIMELINE_TEXT_CHARS: usize = 80;
@@ -179,15 +180,18 @@ pub(super) async fn run_timeline(params: &Value, ctx: &WorkspaceContext) -> Agen
     let def_clone = def.clone();
     let events_all = match tokio::task::spawn_blocking(move || {
         let mut file_cache = HashMap::new();
-        with_parsed_def_node(&root, &def_clone, &mut file_cache, |src, fn_node, is_cs| {
+        with_parsed_def_node(&root, &def_clone, &mut file_cache, |src, fn_node, lang| {
             let bytes = src.as_bytes();
             let mut collector = EventCollector::default();
             if let Some(body) = fn_node.child_by_field_name("body") {
                 let root_stmt = collector.alloc_stmt();
-                if is_cs {
-                    visit_csharp(&mut collector, body, bytes, 0, root_stmt, None);
-                } else {
-                    visit_rust(&mut collector, body, bytes, 0, root_stmt, None);
+                match lang {
+                    FileLang::CSharp => visit_csharp(&mut collector, body, bytes, 0, root_stmt, None),
+                    FileLang::Rust => visit_rust(&mut collector, body, bytes, 0, root_stmt, None),
+                    FileLang::Ts | FileLang::Tsx => {
+                        visit_ts(&mut collector, body, bytes, 0, root_stmt, None);
+                    }
+                    FileLang::Json | FileLang::Yaml | FileLang::Toml => {}
                 }
             }
             collector.events

@@ -13,7 +13,8 @@ use super::artifact::{
 };
 use super::compare_csharp::extract_csharp_fn_profile;
 use super::compare_rust::extract_rust_fn_profile;
-use super::model::{Def, DefId, IndexStats, OccKind};
+use super::compare_ts::extract_ts_fn_profile;
+use super::model::{Def, DefId, FileLang, IndexStats, OccKind};
 use super::normalize::is_trivial_call;
 use super::resolve::{
     def_kind_label, extract_targets_param, format_index_footer, is_callable_def_kind, param_bool,
@@ -355,12 +356,19 @@ fn build_profiles(
         let mut keys = BTreeMap::new();
         let mut early_exits = 0usize;
 
-        match with_parsed_def_node(root, def, &mut file_cache, |src, fn_node, is_cs| {
+        match with_parsed_def_node(root, def, &mut file_cache, |src, fn_node, lang| {
             let bytes = src.as_bytes();
-            if is_cs {
-                extract_csharp_fn_profile(fn_node, bytes, &mut params, &mut keys, &mut early_exits);
-            } else {
-                extract_rust_fn_profile(fn_node, bytes, &mut params, &mut keys, &mut early_exits);
+            match lang {
+                FileLang::CSharp => {
+                    extract_csharp_fn_profile(fn_node, bytes, &mut params, &mut keys, &mut early_exits);
+                }
+                FileLang::Rust => {
+                    extract_rust_fn_profile(fn_node, bytes, &mut params, &mut keys, &mut early_exits);
+                }
+                FileLang::Ts | FileLang::Tsx => {
+                    extract_ts_fn_profile(fn_node, bytes, &mut params, &mut keys, &mut early_exits);
+                }
+                FileLang::Json | FileLang::Yaml | FileLang::Toml => {}
             }
         }) {
             Ok(()) => {}

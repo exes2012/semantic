@@ -681,8 +681,8 @@ impl WorkspaceContext {
                         "fields": ["id", "view", "target", "targets", "depth", "events", "include", "verify", "excludeTests"]
                     },
                     "languages": {
-                        "indexed": ["rust", "csharp", "config"],
-                        "skipped": ["ts"]
+                        "indexed": ["rust", "csharp", "ts/js", "config"],
+                        "skipped": []
                     },
                     "confidence": ["PROVEN", "SYNTACTIC", "AMBIGUOUS(k)", "HEURISTIC", "WEAK", "UNKNOWN"]
                 },

@@ -174,6 +174,12 @@ pub(super) fn build_evidence_and_lines(
             ),
             role: ShapeLineRole::Header,
         });
+        if !include_consts && td.attrs.iter().any(|a| a.starts_with('@')) {
+            lines.push(ShapeLine {
+                text: format!("  attrs: {}", clip_chars(&td.attrs.join(" "), 160)),
+                role: ShapeLineRole::Meta,
+            });
+        }
 
         for c in &t.consts {
             lines.push(render_const_line(

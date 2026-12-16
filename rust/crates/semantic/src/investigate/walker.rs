@@ -11,7 +11,7 @@ use crate::types::relative_forward;
 
 use super::model::{FileLang, FileStamp};
 
-pub(super) const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub(super) const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub(super) struct WalkedFile {
@@ -31,13 +31,16 @@ pub(super) struct WalkSummary {
 #[derive(Default)]
 struct WorkerAcc {
     files: Vec<WalkedFile>,
-    skipped_ts: usize,
     walk_errors: usize,
 }
 
+fn is_investigate_ignored_dir(name: &str) -> bool {
+    is_ignored_dir(name) || matches!(name.to_ascii_lowercase().as_str(), "build" | "out")
+}
+
 /// Walks `root` using the gitignore-aware `ignore::WalkBuilder` (matching `fast_search`),
-/// skipping `target/`, `node_modules/`, `.git/`, `.worktrees/`, `bin/`, `obj/`, lock files,
-/// and files > 2 MB. TypeScript files are counted as skipped (`"ts"`).
+/// skipping `target/`, `node_modules/`, `.git/`, `.worktrees/`, `bin/`, `obj/`, `dist/`,
+/// `build/`, `out/`, `.angular/`, `coverage/`, lock files, `*.min.js`, `*.d.ts`, and files > 1 MB.
 pub(super) fn walk_workspace(root: &Path) -> WalkSummary {
     if !root.exists() {
         return WalkSummary::default();
@@ -60,7 +63,7 @@ pub(super) fn walk_workspace(root: &Path) -> WalkSummary {
             }
             if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
                 let name = entry.file_name().to_string_lossy();
-                return !is_ignored_dir(&name);
+                return !is_investigate_ignored_dir(&name);
             }
             true
         });
@@ -74,15 +77,11 @@ pub(super) fn walk_workspace(root: &Path) -> WalkSummary {
     }
     impl Drop for Guard {
         fn drop(&mut self) {
-            if self.local.files.is_empty()
-                && self.local.skipped_ts == 0
-                && self.local.walk_errors == 0
-            {
+            if self.local.files.is_empty() && self.local.walk_errors == 0 {
                 return;
             }
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             g.files.append(&mut self.local.files);
-            g.skipped_ts += self.local.skipped_ts;
             g.walk_errors += self.local.walk_errors;
         }
     }
@@ -106,7 +105,7 @@ pub(super) fn walk_workspace(root: &Path) -> WalkSummary {
                 return ignore::WalkState::Continue;
             }
             let path = entry.path();
-            if is_lock_file(path) {
+            if is_lock_file(path) || is_skipped_ts_file(path) {
                 return ignore::WalkState::Continue;
             }
             let ext = path
@@ -117,13 +116,11 @@ pub(super) fn walk_workspace(root: &Path) -> WalkSummary {
             let lang = match ext.as_str() {
                 "rs" => FileLang::Rust,
                 "cs" => FileLang::CSharp,
+                "ts" | "mts" | "cts" => FileLang::Ts,
+                "tsx" | "js" | "jsx" | "mjs" | "cjs" => FileLang::Tsx,
                 "json" => FileLang::Json,
                 "yaml" | "yml" => FileLang::Yaml,
                 "toml" => FileLang::Toml,
-                "ts" | "tsx" | "mts" | "cts" => {
-                    acc.local.skipped_ts += 1;
-                    return ignore::WalkState::Continue;
-                }
                 _ => return ignore::WalkState::Continue,
             };
 
@@ -166,15 +163,24 @@ pub(super) fn walk_workspace(root: &Path) -> WalkSummary {
     };
     acc.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-    let mut skipped_by_language = BTreeMap::new();
-    if acc.skipped_ts > 0 {
-        skipped_by_language.insert("ts".to_string(), acc.skipped_ts);
-    }
     WalkSummary {
         files: acc.files,
-        skipped_by_language,
+        skipped_by_language: BTreeMap::new(),
         walk_errors: acc.walk_errors,
     }
+}
+
+fn is_skipped_ts_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".min.js")
+        || lower.ends_with(".min.mjs")
+        || lower.ends_with(".min.cjs")
+        || lower.ends_with(".d.ts")
+        || lower.ends_with(".d.mts")
+        || lower.ends_with(".d.cts")
 }
 
 pub(super) fn is_lock_file(path: &Path) -> bool {
