@@ -9,7 +9,7 @@ public sealed class BuildChangedTests
     [Fact]
     public async Task SelectChangedBuildPlanHandlesNonGitCleanTransitiveAndEscalation()
     {
-        string nonGitRoot = await CreateThreeProjectSolutionAsync(initGit: false, breakOtherTests: false);
+        string nonGitRoot = await BuildChangedTestSolutions.CreateThreeProjectSolutionAsync(initGit: false, breakOtherTests: false);
         try
         {
             using WorkspaceHost nonGitHost = await WorkspaceHost.LoadAsync(
@@ -26,10 +26,10 @@ public sealed class BuildChangedTests
         }
         finally
         {
-            TryDelete(nonGitRoot);
+            TestSolutionHelpers.TryDeleteDirectory(nonGitRoot);
         }
 
-        string root = await CreateThreeProjectSolutionAsync(initGit: true, breakOtherTests: false);
+        string root = await BuildChangedTestSolutions.CreateThreeProjectSolutionAsync(initGit: true, breakOtherTests: false);
         try
         {
             using WorkspaceHost host = await WorkspaceHost.LoadAsync(
@@ -70,8 +70,8 @@ public sealed class BuildChangedTests
             Assert.Equal(2, libPlan.TotalTestProjects);
 
             // Commit Lib edit, then edit Lib.Tests only -> affects Lib.Tests only
-            RunGit(root, "add .");
-            RunGit(root, "commit -m \"lib update\"");
+            BuildChangedTestSolutions.RunGit(root, "add .");
+            BuildChangedTestSolutions.RunGit(root, "commit -m \"lib update\"");
             await File.WriteAllTextAsync(
                 Path.Combine(root, "Lib.Tests", "CalcTests.cs"),
                 "namespace Lib.Tests;\npublic static class CalcTests { public static int Check() => Lib.Calculator.Add(2, 3); }\n");
@@ -81,8 +81,8 @@ public sealed class BuildChangedTests
             Assert.Equal(["Lib.Tests"], testOnlyPlan.AffectedTestProjects.Select(p => p.Name).ToArray());
 
             // Commit Lib.Tests edit, then modify Sample.sln -> escalated full solution
-            RunGit(root, "add .");
-            RunGit(root, "commit -m \"test update\"");
+            BuildChangedTestSolutions.RunGit(root, "add .");
+            BuildChangedTestSolutions.RunGit(root, "commit -m \"test update\"");
             string slnPath = Path.Combine(root, "Sample.sln");
             await File.AppendAllTextAsync(slnPath, "\r\n");
             ChangedBuildPlan slnPlan = await host.SelectChangedBuildPlanAsync(CancellationToken.None);
@@ -91,8 +91,8 @@ public sealed class BuildChangedTests
             Assert.Contains("Sample.sln", slnPlan.Reason, StringComparison.OrdinalIgnoreCase);
 
             // Commit sln edit, then modify Directory.Build.props -> escalated full solution
-            RunGit(root, "add .");
-            RunGit(root, "commit -m \"sln update\"");
+            BuildChangedTestSolutions.RunGit(root, "add .");
+            BuildChangedTestSolutions.RunGit(root, "commit -m \"sln update\"");
             await File.WriteAllTextAsync(
                 Path.Combine(root, "Directory.Build.props"),
                 "<Project><PropertyGroup><Deterministic>true</Deterministic></PropertyGroup></Project>\n");
@@ -103,15 +103,18 @@ public sealed class BuildChangedTests
         }
         finally
         {
-            TryDelete(root);
+            TestSolutionHelpers.TryDeleteDirectory(root);
         }
     }
+}
 
+public sealed class BuildChangedOfflineExecutionTests
+{
     [Fact]
     public async Task BuildAsyncChangedOfflineScopesBuildToAffectedProjectsAndEscalatesOnProps()
     {
         // Offline two-project solution (Lib + Other) without NuGet: verifies build_test skips broken Other unless escalated.
-        string root = await CreateTwoNonTestProjectsSolutionAsync();
+        string root = await BuildChangedTestSolutions.CreateTwoNonTestProjectsSolutionAsync();
         try
         {
             using WorkspaceHost host = await WorkspaceHost.LoadAsync(
@@ -151,11 +154,14 @@ public sealed class BuildChangedTests
         }
         finally
         {
-            TryDelete(root);
+            TestSolutionHelpers.TryDeleteDirectory(root);
         }
     }
+}
 
-    private static async Task<string> CreateThreeProjectSolutionAsync(bool initGit, bool breakOtherTests)
+internal static class BuildChangedTestSolutions
+{
+    internal static async Task<string> CreateThreeProjectSolutionAsync(bool initGit, bool breakOtherTests)
     {
         string root = Path.Combine(Path.GetTempPath(), "semantic-b2b-cs", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Path.Combine(root, "Lib"));
@@ -214,7 +220,7 @@ public sealed class BuildChangedTests
         return root;
     }
 
-    private static async Task<string> CreateTwoNonTestProjectsSolutionAsync()
+    internal static async Task<string> CreateTwoNonTestProjectsSolutionAsync()
     {
         string root = Path.Combine(Path.GetTempPath(), "semantic-b2b-cs-2p", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Path.Combine(root, "Lib"));
@@ -255,7 +261,7 @@ public sealed class BuildChangedTests
         return root;
     }
 
-    private static void RunGit(string dir, string args)
+    internal static void RunGit(string dir, string args)
     {
         var psi = new System.Diagnostics.ProcessStartInfo("git", args)
         {
@@ -274,13 +280,6 @@ public sealed class BuildChangedTests
         {
             throw new InvalidOperationException($"git {args} failed ({proc.ExitCode}): {stdout}\n{stderr}");
         }
-    }
-
-    private static void TryDelete(string path)
-    {
-        try { Directory.Delete(path, recursive: true); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
     }
 }
 #pragma warning restore CS1591

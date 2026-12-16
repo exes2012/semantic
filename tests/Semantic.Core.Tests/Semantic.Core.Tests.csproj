@@ -13,6 +13,9 @@
     </PackageReference>
   </ItemGroup>
   <ItemGroup>
+    <None Update="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\..\src\Semantic.Core\Semantic.Core.csproj" />
     <ProjectReference Include="..\..\src\Semantic.Daemon\Semantic.Daemon.csproj" />
   </ItemGroup>

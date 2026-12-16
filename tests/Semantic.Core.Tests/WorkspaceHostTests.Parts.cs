@@ -6,26 +6,6 @@ namespace Semantic.Core.Tests;
 public sealed partial class WorkspaceHostTests
 {
     [Fact]
-    public async Task SearchListsEveryFileOfAPartialType()
-    {
-        string first = Path.Combine(_root, "Split.Core.cs");
-        string second = Path.Combine(_root, "Split.Extras.cs");
-        await File.WriteAllTextAsync(first, "namespace Fixture; public partial class Split { public int A() => 1; }");
-        await File.WriteAllTextAsync(second, "namespace Fixture; public partial class Split { public int B() => 2; }");
-        _host.ReloadFromDisk(first);
-        _host.ReloadFromDisk(second);
-
-        SymbolHit split = await FindSymbol("Split", hit => hit.Kind == "NamedType" && hit.Name == "Fixture.Split");
-        SymbolHit calculator = await FindSymbol("Calculator", hit => hit.Kind == "NamedType" && hit.Name == "Fixture.Calculator");
-
-        Assert.NotNull(split.Parts);
-        Assert.Equal(2, split.Parts!.Count);
-        Assert.Contains(split.Parts, part => part.EndsWith("Split.Core.cs", StringComparison.Ordinal));
-        Assert.Contains(split.Parts, part => part.EndsWith("Split.Extras.cs", StringComparison.Ordinal));
-        Assert.Null(calculator.Parts);
-    }
-
-    [Fact]
     public async Task ExactTypeHitCarriesTheOtherFilesOfItsFolder()
     {
         var result = await _host.SearchAsync(new AgentRequest(Query: "Calculator", Kind: "symbol",
@@ -49,7 +29,33 @@ public sealed partial class WorkspaceHostTests
         Assert.Contains(hits, hit => hit.Name == "Fixture.Calculator");
         Assert.All(hits, hit => Assert.Null(hit.Area));
     }
+}
 
+public sealed class WorkspaceHostPartialTypeSearchTests : WorkspaceHostIsolatedBase
+{
+    [Fact]
+    public async Task SearchListsEveryFileOfAPartialType()
+    {
+        string first = Path.Combine(_root, "Split.Core.cs");
+        string second = Path.Combine(_root, "Split.Extras.cs");
+        await File.WriteAllTextAsync(first, "namespace Fixture; public partial class Split { public int A() => 1; }");
+        await File.WriteAllTextAsync(second, "namespace Fixture; public partial class Split { public int B() => 2; }");
+        _host.ReloadFromDisk(first);
+        _host.ReloadFromDisk(second);
+
+        SymbolHit split = await FindSymbol("Split", hit => hit.Kind == "NamedType" && hit.Name == "Fixture.Split");
+        SymbolHit calculator = await FindSymbol("Calculator", hit => hit.Kind == "NamedType" && hit.Name == "Fixture.Calculator");
+
+        Assert.NotNull(split.Parts);
+        Assert.Equal(2, split.Parts!.Count);
+        Assert.Contains(split.Parts, part => part.EndsWith("Split.Core.cs", StringComparison.Ordinal));
+        Assert.Contains(split.Parts, part => part.EndsWith("Split.Extras.cs", StringComparison.Ordinal));
+        Assert.Null(calculator.Parts);
+    }
+}
+
+public sealed class WorkspaceHostAreaDelegateTests : WorkspaceHostIsolatedBase
+{
     [Fact]
     public async Task AreaDescribesDelegatesWithoutAMemberCount()
     {
@@ -68,3 +74,5 @@ public sealed partial class WorkspaceHostTests
         Assert.Contains("Handler (delegate)", handlerFile.Types);
     }
 }
+
+#pragma warning restore CS1591

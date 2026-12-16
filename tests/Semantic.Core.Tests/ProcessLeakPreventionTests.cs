@@ -6,9 +6,9 @@ using Xunit;
 
 namespace Semantic.Core.Tests;
 
-public sealed class ProcessLeakPreventionTests
+internal static class ProcessLeakTestHarness
 {
-    private static ProcessStartInfo CreateTrackedSleepTreeStartInfo(string pidFilePath)
+    internal static ProcessStartInfo CreateTrackedSleepTreeStartInfo(string pidFilePath)
     {
         if (OperatingSystem.IsWindows())
         {
@@ -45,7 +45,7 @@ public sealed class ProcessLeakPreventionTests
         return unixPsi;
     }
 
-    private static async Task<int[]> WaitForPublishedPidsAsync(string pidFilePath, int timeoutSeconds = 12)
+    internal static async Task<int[]> WaitForPublishedPidsAsync(string pidFilePath, int timeoutSeconds = 12)
     {
         var deadline = Stopwatch.StartNew();
         while (deadline.Elapsed < TimeSpan.FromSeconds(timeoutSeconds))
@@ -74,7 +74,7 @@ public sealed class ProcessLeakPreventionTests
         throw new TimeoutException($"Child process did not publish PIDs to '{pidFilePath}' within {timeoutSeconds}s.");
     }
 
-    private static async Task WaitUntilAllDeadAsync(int[] pids, string context)
+    internal static async Task WaitUntilAllDeadAsync(int[] pids, string context)
     {
         var deadline = Stopwatch.StartNew();
         while (deadline.Elapsed < TimeSpan.FromSeconds(5))
@@ -87,7 +87,7 @@ public sealed class ProcessLeakPreventionTests
         Assert.Fail($"{context}: expected process tree to be killed, surviving PIDs: {string.Join(", ", survivors)}");
     }
 
-    private static void CleanupTestArtifacts(int[]? pids, string pidFilePath)
+    internal static void CleanupTestArtifacts(int[]? pids, string pidFilePath)
     {
         if (pids is not null)
         {
@@ -99,14 +99,18 @@ public sealed class ProcessLeakPreventionTests
                     if (!proc.HasExited)
                         proc.Kill(entireProcessTree: true);
                 }
-                catch (ArgumentException) { }
-                catch (InvalidOperationException) { }
+                catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+                {
+                    Trace.TraceWarning($"Ignoring already-exited PID {pid}: {ex.Message}");
+                }
             }
         }
-        try { if (File.Exists(pidFilePath)) File.Delete(pidFilePath); }
-        catch (IOException) { }
+        TestSolutionHelpers.TryDeleteFile(pidFilePath);
     }
+}
 
+public sealed class ProcessLeakPreventionTests
+{
     [Fact]
     public async Task BoundedProcessRunnerRunAsyncExternalCancelKillsChildProcessTree()
     {
@@ -115,22 +119,25 @@ public sealed class ProcessLeakPreventionTests
         try
         {
             using var cts = new CancellationTokenSource();
-            ProcessStartInfo psi = CreateTrackedSleepTreeStartInfo(pidFile);
+            ProcessStartInfo psi = ProcessLeakTestHarness.CreateTrackedSleepTreeStartInfo(pidFile);
             Task<BoundedProcessResult> runTask = BoundedProcessRunner.RunAsync(
                 psi, TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(150), cts.Token);
 
-            pids = await WaitForPublishedPidsAsync(pidFile);
+            pids = await ProcessLeakTestHarness.WaitForPublishedPidsAsync(pidFile);
             await cts.CancelAsync();
 
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runTask);
-            await WaitUntilAllDeadAsync(pids, "RunAsync external cancel");
+            await ProcessLeakTestHarness.WaitUntilAllDeadAsync(pids, "RunAsync external cancel");
         }
         finally
         {
-            CleanupTestArtifacts(pids, pidFile);
+            ProcessLeakTestHarness.CleanupTestArtifacts(pids, pidFile);
         }
     }
+}
 
+public sealed class ProcessLeakSoftBoundedCancelTests
+{
     [Fact]
     public async Task BoundedProcessRunnerRunSoftBoundedAsyncExternalCancelKillsChildProcessTree()
     {
@@ -139,7 +146,7 @@ public sealed class ProcessLeakPreventionTests
         try
         {
             using var cts = new CancellationTokenSource();
-            ProcessStartInfo psi = CreateTrackedSleepTreeStartInfo(pidFile);
+            ProcessStartInfo psi = ProcessLeakTestHarness.CreateTrackedSleepTreeStartInfo(pidFile);
             Task<SoftBoundedProcessResult> runTask = BoundedProcessRunner.RunSoftBoundedAsync(
                 psi,
                 softTimeout: TimeSpan.FromSeconds(15),
@@ -149,18 +156,21 @@ public sealed class ProcessLeakPreventionTests
                 ownedLease2: null,
                 ct: cts.Token);
 
-            pids = await WaitForPublishedPidsAsync(pidFile);
+            pids = await ProcessLeakTestHarness.WaitForPublishedPidsAsync(pidFile);
             await cts.CancelAsync();
 
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runTask);
-            await WaitUntilAllDeadAsync(pids, "RunSoftBoundedAsync external cancel");
+            await ProcessLeakTestHarness.WaitUntilAllDeadAsync(pids, "RunSoftBoundedAsync external cancel");
         }
         finally
         {
-            CleanupTestArtifacts(pids, pidFile);
+            ProcessLeakTestHarness.CleanupTestArtifacts(pids, pidFile);
         }
     }
+}
 
+public sealed class ProcessLeakBackgroundTrackerDisposeTests
+{
     [Fact]
     public async Task BackgroundBuildTrackerDisposeKillsActiveBackgroundProcessTree()
     {
@@ -168,7 +178,7 @@ public sealed class ProcessLeakPreventionTests
         int[]? pids = null;
         try
         {
-            ProcessStartInfo psi = CreateTrackedSleepTreeStartInfo(pidFile);
+            ProcessStartInfo psi = ProcessLeakTestHarness.CreateTrackedSleepTreeStartInfo(pidFile);
             Task<SoftBoundedProcessResult> softTask = BoundedProcessRunner.RunSoftBoundedAsync(
                 psi,
                 softTimeout: TimeSpan.FromMilliseconds(600),
@@ -178,7 +188,7 @@ public sealed class ProcessLeakPreventionTests
                 ownedLease2: null,
                 ct: CancellationToken.None);
 
-            pids = await WaitForPublishedPidsAsync(pidFile);
+            pids = await ProcessLeakTestHarness.WaitForPublishedPidsAsync(pidFile);
             SoftBoundedProcessResult soft = await softTask;
             Assert.True(soft.StillRunning, "Child should hand off to background handle after soft timeout.");
             Assert.NotNull(soft.Handle);
@@ -197,16 +207,19 @@ public sealed class ProcessLeakPreventionTests
             Assert.Equal(1, tracker.InFlightCount);
             tracker.Dispose();
 
-            await WaitUntilAllDeadAsync(pids, "BackgroundBuildTracker.Dispose");
+            await ProcessLeakTestHarness.WaitUntilAllDeadAsync(pids, "BackgroundBuildTracker.Dispose");
             await bgTask.WaitAsync(TimeSpan.FromSeconds(3));
             Assert.Equal(0, tracker.InFlightCount);
         }
         finally
         {
-            CleanupTestArtifacts(pids, pidFile);
+            ProcessLeakTestHarness.CleanupTestArtifacts(pids, pidFile);
         }
     }
+}
 
+public sealed class ProcessLeakWorkspaceHostDisposeTests
+{
     [Fact]
     public async Task WorkspaceHostDisposeKillsRunningBuildStartedViaActionStart()
     {
@@ -217,6 +230,7 @@ public sealed class ProcessLeakPreventionTests
         int[]? pids = null;
         try
         {
+            await TestSolutionHelpers.WriteOfflineClearNuGetConfigAsync(root);
             if (OperatingSystem.IsWindows())
             {
                 await File.WriteAllTextAsync(scriptPath, $"""
@@ -275,20 +289,18 @@ public sealed class ProcessLeakPreventionTests
             AgentResult started = await host.BuildAsync(new AgentRequest(Action: "start"));
             Assert.Equal("ok", started.Status);
 
-            pids = await WaitForPublishedPidsAsync(pidFile, timeoutSeconds: 15);
+            pids = await ProcessLeakTestHarness.WaitForPublishedPidsAsync(pidFile, timeoutSeconds: 15);
             Assert.True(host.HasActiveBuilds);
 
             host.Dispose();
 
-            await WaitUntilAllDeadAsync(pids, "WorkspaceHost.Dispose (_builds)");
+            await ProcessLeakTestHarness.WaitUntilAllDeadAsync(pids, "WorkspaceHost.Dispose (_builds)");
             Assert.False(host.HasActiveBuilds);
         }
         finally
         {
-            CleanupTestArtifacts(pids, pidFile);
-            try { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            ProcessLeakTestHarness.CleanupTestArtifacts(pids, pidFile);
+            TestSolutionHelpers.TryDeleteDirectory(root);
         }
     }
 }

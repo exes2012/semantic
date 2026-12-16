@@ -5,14 +5,11 @@ using Xunit;
 
 namespace Semantic.Core.Tests;
 
-public sealed partial class WorkspaceHostTests
+public sealed partial class WorkspaceHostExtendedReadOnlyTests
 {
     [Fact]
     public async Task FileDependenciesAndCyclesReturnBoundedGraphPages()
     {
-        string path = Path.Combine(_root, "Cycle.cs");
-        await File.WriteAllTextAsync(path, "namespace Fixture; public static class Cycle { public static int A() => B(); public static int B() => A(); }");
-        _host.ReloadFromDisk(path);
         SymbolHit a = await FindSymbol("A", hit => hit.Name.StartsWith("Fixture.Cycle.A", StringComparison.Ordinal));
         AgentResult callers = await _host.ReadAsync(new AgentRequest(Target: a.Id, View: "callers",
             Arguments: Arguments("{\"depth\":6}")));
@@ -24,6 +21,24 @@ public sealed partial class WorkspaceHostTests
         Assert.True(item.TryGetProperty("usedBy", out _));
     }
 
+    [Fact]
+    public async Task DiagnosticsReadDoesNotSilentlyStopAtOneHundredItems()
+    {
+        AgentResult result = await _host.ReadAsync(new AgentRequest(Target: "ManyDiagnostics.cs", View: "diagnostics",
+            Arguments: Arguments("{\"severity\":\"warning\",\"code\":\"CS1030\"}")));
+        Assert.Equal("ok", result.Status);
+        JsonElement data = JsonSerializer.SerializeToElement(result.Data);
+
+        JsonElement diagnostics = data.GetProperty("diagnostics");
+        Assert.True(diagnostics.GetProperty("total").GetInt32() >= 120);
+        Assert.True(diagnostics.GetProperty("returned").GetInt32() <= 100);
+        Assert.True(diagnostics.GetProperty("truncated").GetBoolean());
+        Assert.Equal(100, diagnostics.GetProperty("nextOffset").GetInt32());
+    }
+}
+
+public sealed class WorkspaceHostEpochChangesTests : WorkspaceHostIsolatedBase
+{
     [Fact]
     public async Task ChangesReportModifiedAddedAndRemovedSymbolsByEpoch()
     {
@@ -51,7 +66,10 @@ public sealed partial class WorkspaceHostTests
         Assert.Contains("AddedLater.cs", fileChanges.GetProperty("addedFiles").EnumerateArray().Select(item => item.GetString()));
         Assert.Contains("AddedLater.cs", fileChanges.GetProperty("removedFiles").EnumerateArray().Select(item => item.GetString()));
     }
+}
 
+public sealed class WorkspaceHostEpochEvictionTests : WorkspaceHostIsolatedBase
+{
     [Fact]
     public async Task ChangesRefuseAnEvictedEpoch()
     {
@@ -69,7 +87,10 @@ public sealed partial class WorkspaceHostTests
             new AgentRequest(Action: "changes", Target: initial.ToString(CultureInfo.InvariantCulture)))).Data);
         Assert.Equal("too-old", changes.GetProperty("status").GetString());
     }
+}
 
+public sealed class WorkspaceHostDiagnosticsReloadTests : WorkspaceHostIsolatedBase
+{
     [Fact]
     public async Task TypeMembersAndFilteredDiagnosticsAreServedByReadContracts()
     {
@@ -98,28 +119,10 @@ public sealed partial class WorkspaceHostTests
         Assert.DoesNotContain("CS1030", suppressedData.GetProperty("diagnostics").ToString(), StringComparison.Ordinal);
         Assert.True(suppressedData.GetProperty("suppressed").GetInt32() >= 0);
     }
+}
 
-    [Fact]
-    public async Task DiagnosticsReadDoesNotSilentlyStopAtOneHundredItems()
-    {
-        string path = Path.Combine(_root, "ManyDiagnostics.cs");
-        string warnings = string.Join(Environment.NewLine,
-            Enumerable.Range(0, 120).Select(index => $"#warning CUSTOM{index:000}"));
-        await File.WriteAllTextAsync(path, $"namespace Fixture;{Environment.NewLine}{warnings}{Environment.NewLine}public static class ManyDiagnostics {{ }}");
-        _host.ReloadFromDisk(path);
-
-        AgentResult result = await _host.ReadAsync(new AgentRequest(Target: "ManyDiagnostics.cs", View: "diagnostics",
-            Arguments: Arguments("{\"severity\":\"warning\",\"code\":\"CS1030\"}")));
-        Assert.Equal("ok", result.Status);
-        JsonElement data = JsonSerializer.SerializeToElement(result.Data);
-
-        JsonElement diagnostics = data.GetProperty("diagnostics");
-        Assert.True(diagnostics.GetProperty("total").GetInt32() >= 120);
-        Assert.True(diagnostics.GetProperty("returned").GetInt32() <= 100);
-        Assert.True(diagnostics.GetProperty("truncated").GetBoolean());
-        Assert.Equal(100, diagnostics.GetProperty("nextOffset").GetInt32());
-    }
-
+public sealed class WorkspaceHostVerifyDeltaTests : WorkspaceHostIsolatedBase
+{
     [Fact]
     public async Task VerificationDeltaContinuationUsesOneStableSnapshot()
     {
@@ -164,3 +167,4 @@ public sealed partial class WorkspaceHostTests
     }
 }
 
+#pragma warning restore CS1591

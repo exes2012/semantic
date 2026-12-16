@@ -4,30 +4,59 @@ using Xunit;
 
 namespace Semantic.Core.Tests;
 
-public sealed partial class WorkspaceHostTests
+public sealed class ClosureWorkspaceHostFixture : IAsyncLifetime
+{
+    internal string Root { get; private set; } = null!;
+    internal WorkspaceHost Host { get; private set; } = null!;
+
+    public async Task InitializeAsync()
+    {
+        (Root, Host) = await WorkspaceHostTestFixtureFactory.CreateBaseHostAsync(async root =>
+        {
+            string manyCallers = string.Join(" ", Enumerable.Range(0, 25).Select(i => $"public void M{i}() => Shared.Log();"));
+            var files = new Dictionary<string, string>
+            {
+                ["FeatureEntry.cs"] = "namespace Fixture; public class FeatureEntry { private readonly IGreeter _g; public FeatureEntry(IGreeter g) { _g = g; } public GreetingDto Run() => _g.Hello(); }",
+                ["IGreeter.cs"] = "namespace Fixture; public interface IGreeter { GreetingDto Hello(); }",
+                ["Greeter.cs"] = "namespace Fixture; public class Greeter : IGreeter { public GreetingDto Hello() => new GreetingDto(TextFormat.Format(\"hi\")); }",
+                ["TextFormat.cs"] = "namespace Fixture; public static class TextFormat { public static string Format(string s) => s.Trim(); }",
+                ["GreetingDto.cs"] = "namespace Fixture; public sealed record GreetingDto(string Text);",
+                ["Unrelated.cs"] = "namespace Fixture; public class Unrelated { public int Nothing() => 0; }",
+                ["HubEntry.cs"] = "namespace HubFixture; public class HubEntry { public void Run() => Shared.Log(); }",
+                ["Shared.cs"] = "namespace HubFixture; public static class Shared { public static void Log() => Beyond.Go(); }",
+                ["Beyond.cs"] = "namespace HubFixture; public static class Beyond { public static void Go() { } }",
+                ["Many.cs"] = $"namespace HubFixture; public class Many {{ {manyCallers} }}",
+                ["FileViews.cs"] = "namespace Fixture; public class FileViews { public int One() => 1; }",
+                ["LineTargets.cs"] = """
+                    namespace Fixture;
+                    public class LineTargets
+                    {
+                        public int First() => 1;
+                        public int Second() => First();
+                    }
+                    """,
+            };
+            foreach (var (name, text) in files)
+                await File.WriteAllTextAsync(Path.Combine(root, name), text);
+        });
+    }
+
+    public Task DisposeAsync()
+    {
+        WorkspaceHostTestFixtureFactory.DisposeHostAndTemp(Root, Host);
+        return Task.CompletedTask;
+    }
+}
+
+public sealed class WorkspaceHostClosureReadOnlyTests(ClosureWorkspaceHostFixture fixture)
+    : IClassFixture<ClosureWorkspaceHostFixture>
 {
     private static readonly JsonSerializerOptions _webJson = new(JsonSerializerDefaults.Web);
 
     [Fact]
     public async Task ClosureFollowsCallsThroughInterfacesToImplementationsAndSignatureTypes()
     {
-        var files = new Dictionary<string, string>
-        {
-            ["FeatureEntry.cs"] = "namespace Fixture; public class FeatureEntry { private readonly IGreeter _g; public FeatureEntry(IGreeter g) { _g = g; } public GreetingDto Run() => _g.Hello(); }",
-            ["IGreeter.cs"] = "namespace Fixture; public interface IGreeter { GreetingDto Hello(); }",
-            ["Greeter.cs"] = "namespace Fixture; public class Greeter : IGreeter { public GreetingDto Hello() => new GreetingDto(TextFormat.Format(\"hi\")); }",
-            ["TextFormat.cs"] = "namespace Fixture; public static class TextFormat { public static string Format(string s) => s.Trim(); }",
-            ["GreetingDto.cs"] = "namespace Fixture; public sealed record GreetingDto(string Text);",
-            ["Unrelated.cs"] = "namespace Fixture; public class Unrelated { public int Nothing() => 0; }",
-        };
-        foreach (var (name, text) in files)
-        {
-            string path = Path.Combine(_root, name);
-            await File.WriteAllTextAsync(path, text);
-            _host.ReloadFromDisk(path);
-        }
-
-        AgentResult result = await _host.ReadAsync(new AgentRequest(Target: "T:Fixture.FeatureEntry", View: "closure"));
+        AgentResult result = await fixture.Host.ReadAsync(new AgentRequest(Target: "T:Fixture.FeatureEntry", View: "closure"));
 
         Assert.Equal("ok", result.Status);
         using JsonDocument json = JsonDocument.Parse(JsonSerializer.Serialize(result.Data, _webJson));
@@ -49,22 +78,7 @@ public sealed partial class WorkspaceHostTests
     [Fact]
     public async Task ClosureStopsAtHubMethodsSoSharedInfrastructureDoesNotGlueFeatures()
     {
-        string manyCallers = string.Join(" ", Enumerable.Range(0, 25).Select(i => $"public void M{i}() => Shared.Log();"));
-        var files = new Dictionary<string, string>
-        {
-            ["HubEntry.cs"] = "namespace HubFixture; public class HubEntry { public void Run() => Shared.Log(); }",
-            ["Shared.cs"] = "namespace HubFixture; public static class Shared { public static void Log() => Beyond.Go(); }",
-            ["Beyond.cs"] = "namespace HubFixture; public static class Beyond { public static void Go() { } }",
-            ["Many.cs"] = $"namespace HubFixture; public class Many {{ {manyCallers} }}",
-        };
-        foreach (var (name, text) in files)
-        {
-            string path = Path.Combine(_root, name);
-            await File.WriteAllTextAsync(path, text);
-            _host.ReloadFromDisk(path);
-        }
-
-        AgentResult result = await _host.ReadAsync(new AgentRequest(Target: "T:HubFixture.HubEntry", View: "closure"));
+        AgentResult result = await fixture.Host.ReadAsync(new AgentRequest(Target: "T:HubFixture.HubEntry", View: "closure"));
 
         Assert.Equal("ok", result.Status);
         using JsonDocument json = JsonDocument.Parse(JsonSerializer.Serialize(result.Data, _webJson));
@@ -78,19 +92,29 @@ public sealed partial class WorkspaceHostTests
     [Fact]
     public async Task ReadingAFileBodyReturnsItsTextAndASymbolViewOfAFileIsAnError()
     {
-        string path = Path.Combine(_root, "FileViews.cs");
-        await File.WriteAllTextAsync(path, "namespace Fixture; public class FileViews { public int One() => 1; }");
-        _host.ReloadFromDisk(path);
-
-        AgentResult body = await _host.ReadAsync(new AgentRequest(Target: "FileViews.cs", View: "body"));
+        AgentResult body = await fixture.Host.ReadAsync(new AgentRequest(Target: "FileViews.cs", View: "body"));
         Assert.Equal("File content.", body.Summary);
         Assert.Contains("public int One()", JsonSerializer.Serialize(body.Data), StringComparison.Ordinal);
 
-        AgentResult callers = await _host.ReadAsync(new AgentRequest(Target: "FileViews.cs", View: "callers"));
+        AgentResult callers = await fixture.Host.ReadAsync(new AgentRequest(Target: "FileViews.cs", View: "callers"));
         Assert.Equal("Error", callers.Status, ignoreCase: true);
         Assert.Contains("is a file", callers.Summary, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task AFileLineTargetResolvesTheMemberDeclaredOnThatLine()
+    {
+        AgentResult preview = await fixture.Host.RefactorAsync(new AgentRequest(Operation: "rename", Target: "LineTargets.cs:4",
+            Arguments: JsonSerializer.SerializeToElement(new { newName = "Primary" })));
+        RefactorPreview prepared = Assert.IsType<RefactorPreview>(preview.Data);
+        string diff = string.Join(Environment.NewLine, prepared.Diff);
+        Assert.Contains("=> Primary();", diff, StringComparison.Ordinal);
+        Assert.Single(prepared.Files);
+    }
+}
+
+public sealed class WorkspaceHostImplementsWildcardTests : WorkspaceHostIsolatedBase
+{
     [Fact]
     public async Task AWildcardQueryWithImplementsListsTheImplementingTypesOnly()
     {
@@ -114,6 +138,10 @@ public sealed partial class WorkspaceHostTests
             Assert.Contains("SecondStep", JsonSerializer.Serialize(same.Data), StringComparison.Ordinal);
         }
     }
+}
+
+public sealed class WorkspaceHostRenameTypeFileTests : WorkspaceHostIsolatedBase
+{
     [Fact]
     public async Task RenamingATypeByFileLineAlsoRenamesItsFileAndApplyCommits()
     {
@@ -128,7 +156,7 @@ public sealed partial class WorkspaceHostTests
         await File.WriteAllTextAsync(Path.Combine(_root, "GateUser.cs"),
             "namespace Fixture; public class GateUser { public int Use(OldGate gate) => gate.Check(); }");
         _host.Dispose();
-        _host = await WorkspaceHost.LoadAsync(Path.Combine(_root, "Fixture.sln"), "Debug");
+        _host = await WorkspaceHost.LoadAsync(Path.Combine(_root, "Fixture.sln"), "Debug", allowAutoRestore: false);
 
         AgentResult preview = await _host.RefactorAsync(new AgentRequest(Operation: "rename", Target: "OldGate.cs:2",
             Arguments: JsonSerializer.SerializeToElement(new { newName = "NewGate" })));
@@ -144,26 +172,6 @@ public sealed partial class WorkspaceHostTests
         Assert.Contains("class NewGate", renamed, StringComparison.Ordinal);
         Assert.Contains("Use(NewGate gate)", await File.ReadAllTextAsync(Path.Combine(_root, "GateUser.cs")), StringComparison.Ordinal);
     }
-
-    [Fact]
-    public async Task AFileLineTargetResolvesTheMemberDeclaredOnThatLine()
-    {
-        string path = Path.Combine(_root, "LineTargets.cs");
-        await File.WriteAllTextAsync(path, """
-            namespace Fixture;
-            public class LineTargets
-            {
-                public int First() => 1;
-                public int Second() => First();
-            }
-            """);
-        _host.ReloadFromDisk(path);
-
-        AgentResult preview = await _host.RefactorAsync(new AgentRequest(Operation: "rename", Target: "LineTargets.cs:4",
-            Arguments: JsonSerializer.SerializeToElement(new { newName = "Primary" })));
-        RefactorPreview prepared = Assert.IsType<RefactorPreview>(preview.Data);
-        string diff = string.Join(Environment.NewLine, prepared.Diff);
-        Assert.Contains("=> Primary();", diff, StringComparison.Ordinal);
-        Assert.Single(prepared.Files);
-    }
 }
+
+#pragma warning restore CS1591

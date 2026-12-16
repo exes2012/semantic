@@ -7,46 +7,6 @@ namespace Semantic.Core.Tests;
 public sealed partial class WorkspaceHostTests
 {
     [Fact]
-    public async Task UndoRestoresLastCommitButRejectsConcurrentChanges()
-    {
-        SymbolHit add = await FindSymbol("Add", h => h.Name.StartsWith("Fixture.Calculator.Add", StringComparison.Ordinal));
-        using JsonDocument json = JsonDocument.Parse("{\"newName\":\"Sum\"}");
-        AgentResult preview = await _host.RefactorAsync(new AgentRequest(Operation: "rename", Target: add.Handle,
-            Arguments: json.RootElement.Clone()));
-        string tx = Assert.IsType<RefactorPreview>(preview.Data).Transaction;
-        Assert.Equal("applied", (await _host.RefactorAsync(new AgentRequest(Operation: "commit", Target: tx))).Status);
-        Assert.Equal("undone", (await _host.RefactorAsync(new AgentRequest(Operation: "undo", Target: tx))).Status);
-        Assert.Contains("Add", await File.ReadAllTextAsync(Path.Combine(_root, "Calculator.cs")));
-
-        add = await FindSymbol("Add", h => h.Name.StartsWith("Fixture.Calculator.Add", StringComparison.Ordinal));
-        preview = await _host.RefactorAsync(new AgentRequest(Operation: "rename", Target: add.Handle,
-            Arguments: json.RootElement.Clone()));
-        tx = Assert.IsType<RefactorPreview>(preview.Data).Transaction;
-        Assert.Equal("applied", (await _host.RefactorAsync(new AgentRequest(Operation: "commit", Target: tx))).Status);
-        await File.AppendAllTextAsync(Path.Combine(_root, "Calculator.cs"), " // another agent");
-        AgentResult rejected = await _host.RefactorAsync(new AgentRequest(Operation: "undo", Target: tx));
-        Assert.Equal("error", rejected.Status);
-        Assert.Contains("another agent", await File.ReadAllTextAsync(Path.Combine(_root, "Calculator.cs")));
-    }
-
-    [Fact]
-    public async Task CommitRejectsExternalConcurrentEdit()
-    {
-        AgentResult search = await _host.SearchAsync(new AgentRequest(Query: "Add", Kind: "symbol"));
-        SymbolHit hit = Assert.IsAssignableFrom<IEnumerable<SymbolHit>>(search.Data)
-            .Single(h => h.Name.StartsWith("Fixture.Calculator.Add", StringComparison.Ordinal));
-        using JsonDocument json = JsonDocument.Parse("{\"newName\":\"Sum\"}");
-        AgentResult preview = await _host.RefactorAsync(new AgentRequest(Operation: "rename", Target: hit.Handle,
-            Arguments: json.RootElement.Clone()));
-        string tx = Assert.IsType<RefactorPreview>(preview.Data).Transaction;
-        await File.AppendAllTextAsync(Path.Combine(_root, "Calculator.cs"), " // external");
-
-        AgentResult commit = await _host.RefactorAsync(new AgentRequest(Operation: "commit", Target: tx));
-        Assert.Equal("error", commit.Status);
-        Assert.Contains("external", await File.ReadAllTextAsync(Path.Combine(_root, "Calculator.cs")));
-    }
-
-    [Fact]
     public async Task OutlineIncludesFieldsAndSemanticRelationsAreDistinct()
     {
         AgentResult outline = await _host.ReadAsync(new AgentRequest(Target: "Calculator.cs", View: "outline"));
@@ -84,11 +44,16 @@ public sealed partial class WorkspaceHostTests
         Assert.Contains(hits, hit => hit.ContainingSymbol?.Contains("Twice", StringComparison.Ordinal) == true &&
             hit.ContainingHandle?.StartsWith("sym:", StringComparison.Ordinal) == true);
     }
+}
+
+public sealed partial class WorkspaceHostExtendedReadOnlyTests
+{
+    private static readonly int[] _expectedPageReturns = [50, 50, 20];
 
     [Fact]
     public async Task ReferencesReportTotalAndTruncationInsteadOfSilentCap()
     {
-        SymbolHit target = await AddManyReferencesFixture();
+        SymbolHit target = await FindSymbol("Ping", h => h.Name.StartsWith("Fixture.ManyReferences.Ping", StringComparison.Ordinal));
 
         AgentResult result = await _host.ReadAsync(new AgentRequest(Target: target.Handle, View: "references", Limit: 50));
         ResultPage<ReferenceHit> page = Assert.IsType<ResultPage<ReferenceHit>>(result.Data);
@@ -102,7 +67,7 @@ public sealed partial class WorkspaceHostTests
     [Fact]
     public async Task ReferencePagesAreDisjointAndCoverTheTotal()
     {
-        SymbolHit target = await AddManyReferencesFixture();
+        SymbolHit target = await FindSymbol("Ping", h => h.Name.StartsWith("Fixture.ManyReferences.Ping", StringComparison.Ordinal));
         var pages = new List<ResultPage<ReferenceHit>>();
         for (int offset = 0; offset < 120; offset += 50)
         {
@@ -124,12 +89,6 @@ public sealed partial class WorkspaceHostTests
     [Fact]
     public async Task BudgetClippingReducesItemsAndAlwaysReturnsValidJson()
     {
-        string path = Path.Combine(_root, "BudgetCorpus.cs");
-        string source = "namespace Fixture;\n" + string.Join('\n', Enumerable.Range(0, 100)
-            .Select(index => $"public sealed class BudgetType{index} {{ public int Value => {index}; }}"));
-        await File.WriteAllTextAsync(path, source);
-        _host.ReloadFromDisk(path);
-
         AgentResult result = await _host.ReadAsync(new AgentRequest(Target: "BudgetCorpus.cs", View: "outline", Budget: 1));
         using JsonDocument data = JsonDocument.Parse(JsonSerializer.Serialize(result.Data));
 
@@ -137,6 +96,73 @@ public sealed partial class WorkspaceHostTests
         Assert.True(data.RootElement.GetProperty("returned").GetInt32() < data.RootElement.GetProperty("total").GetInt32());
     }
 
+    [Fact]
+    public async Task ReadServesXamlAndProjectFilesWithVersions()
+    {
+        AgentResult xaml = await _host.ReadAsync(new AgentRequest(Target: "View.xaml"));
+        AgentResult project = await _host.ReadAsync(new AgentRequest(Target: "Fixture.csproj"));
+
+        Assert.Equal("ok", xaml.Status);
+        Assert.Equal("ok", project.Status);
+        Assert.NotNull(xaml.Version?.Document);
+        Assert.NotNull(project.Version?.Document);
+        Assert.Contains("Window", JsonSerializer.Serialize(xaml.Data));
+        Assert.Contains("TargetFramework", JsonSerializer.Serialize(project.Data));
+
+        AgentResult unchanged = await _host.ReadAsync(new AgentRequest(Target: "View.xaml",
+            SinceVersion: xaml.Version!.Document));
+        Assert.Equal("unchanged", unchanged.Status);
+    }
+}
+
+public sealed class WorkspaceHostUndoConcurrencyTests : WorkspaceHostIsolatedBase
+{
+    [Fact]
+    public async Task UndoRestoresLastCommitButRejectsConcurrentChanges()
+    {
+        SymbolHit add = await FindSymbol("Add", h => h.Name.StartsWith("Fixture.Calculator.Add", StringComparison.Ordinal));
+        using JsonDocument json = JsonDocument.Parse("{\"newName\":\"Sum\"}");
+        AgentResult preview = await _host.RefactorAsync(new AgentRequest(Operation: "rename", Target: add.Handle,
+            Arguments: json.RootElement.Clone()));
+        string tx = Assert.IsType<RefactorPreview>(preview.Data).Transaction;
+        Assert.Equal("applied", (await _host.RefactorAsync(new AgentRequest(Operation: "commit", Target: tx))).Status);
+        Assert.Equal("undone", (await _host.RefactorAsync(new AgentRequest(Operation: "undo", Target: tx))).Status);
+        Assert.Contains("Add", await File.ReadAllTextAsync(Path.Combine(_root, "Calculator.cs")));
+
+        add = await FindSymbol("Add", h => h.Name.StartsWith("Fixture.Calculator.Add", StringComparison.Ordinal));
+        preview = await _host.RefactorAsync(new AgentRequest(Operation: "rename", Target: add.Handle,
+            Arguments: json.RootElement.Clone()));
+        tx = Assert.IsType<RefactorPreview>(preview.Data).Transaction;
+        Assert.Equal("applied", (await _host.RefactorAsync(new AgentRequest(Operation: "commit", Target: tx))).Status);
+        await File.AppendAllTextAsync(Path.Combine(_root, "Calculator.cs"), " // another agent");
+        AgentResult rejected = await _host.RefactorAsync(new AgentRequest(Operation: "undo", Target: tx));
+        Assert.Equal("error", rejected.Status);
+        Assert.Contains("another agent", await File.ReadAllTextAsync(Path.Combine(_root, "Calculator.cs")));
+    }
+}
+
+public sealed class WorkspaceHostCommitConcurrencyTests : WorkspaceHostIsolatedBase
+{
+    [Fact]
+    public async Task CommitRejectsExternalConcurrentEdit()
+    {
+        AgentResult search = await _host.SearchAsync(new AgentRequest(Query: "Add", Kind: "symbol"));
+        SymbolHit hit = Assert.IsAssignableFrom<IEnumerable<SymbolHit>>(search.Data)
+            .Single(h => h.Name.StartsWith("Fixture.Calculator.Add", StringComparison.Ordinal));
+        using JsonDocument json = JsonDocument.Parse("{\"newName\":\"Sum\"}");
+        AgentResult preview = await _host.RefactorAsync(new AgentRequest(Operation: "rename", Target: hit.Handle,
+            Arguments: json.RootElement.Clone()));
+        string tx = Assert.IsType<RefactorPreview>(preview.Data).Transaction;
+        await File.AppendAllTextAsync(Path.Combine(_root, "Calculator.cs"), " // external");
+
+        AgentResult commit = await _host.RefactorAsync(new AgentRequest(Operation: "commit", Target: tx));
+        Assert.Equal("error", commit.Status);
+        Assert.Contains("external", await File.ReadAllTextAsync(Path.Combine(_root, "Calculator.cs")));
+    }
+}
+
+public sealed class WorkspaceHostSearchTotalsTests : WorkspaceHostIsolatedBase
+{
     [Fact]
     public async Task SearchReportsTotalMatchesBeyondLimit()
     {
@@ -164,24 +190,6 @@ public sealed partial class WorkspaceHostTests
             Assert.True(data.RootElement.GetProperty("truncated").GetBoolean());
         }
     }
-
-    [Fact]
-    public async Task ReadServesXamlAndProjectFilesWithVersions()
-    {
-        await File.WriteAllTextAsync(Path.Combine(_root, "View.xaml"), "<Window />");
-
-        AgentResult xaml = await _host.ReadAsync(new AgentRequest(Target: "View.xaml"));
-        AgentResult project = await _host.ReadAsync(new AgentRequest(Target: "Fixture.csproj"));
-
-        Assert.Equal("ok", xaml.Status);
-        Assert.Equal("ok", project.Status);
-        Assert.NotNull(xaml.Version?.Document);
-        Assert.NotNull(project.Version?.Document);
-        Assert.Contains("Window", JsonSerializer.Serialize(xaml.Data));
-        Assert.Contains("TargetFramework", JsonSerializer.Serialize(project.Data));
-
-        AgentResult unchanged = await _host.ReadAsync(new AgentRequest(Target: "View.xaml",
-            SinceVersion: xaml.Version!.Document));
-        Assert.Equal("unchanged", unchanged.Status);
-    }
 }
+
+#pragma warning restore CS1591

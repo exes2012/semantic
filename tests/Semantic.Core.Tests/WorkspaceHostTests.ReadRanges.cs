@@ -4,9 +4,9 @@ using Xunit;
 
 namespace Semantic.Core.Tests;
 
-public sealed partial class WorkspaceHostTests
+internal static class ReadRangeFixtureContent
 {
-    private const string RangeFixture = """
+    internal const string RangeFixture = """
         namespace Fixture;
         public class Ranged
         {
@@ -15,6 +15,59 @@ public sealed partial class WorkspaceHostTests
             public int Third() => Second();
         }
         """;
+}
+
+public sealed class ReadRangesWorkspaceHostFixture : IAsyncLifetime
+{
+    internal string Root { get; private set; } = null!;
+    internal WorkspaceHost Host { get; private set; } = null!;
+
+    public async Task InitializeAsync()
+    {
+        (Root, Host) = await WorkspaceHostTestFixtureFactory.CreateBaseHostAsync(async root =>
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, "Ranged.cs"), ReadRangeFixtureContent.RangeFixture);
+            await File.WriteAllTextAsync(Path.Combine(root, "Sites.cs"), """
+                namespace Fixture;
+                public class Sites
+                {
+                    public int Target() => 1;
+                    public int Twice()
+                    {
+                        int a = Target();
+                        return a + Target();
+                    }
+                }
+                """);
+            await File.WriteAllTextAsync(Path.Combine(root, "Handlers.cs"),
+                "namespace Fixture; public interface IHandler { } public class OneHandler : IHandler { }");
+            await File.WriteAllTextAsync(Path.Combine(root, "Routes.cs"), """
+                namespace Fixture;
+                public sealed class RouteAttribute : System.Attribute { public RouteAttribute(string template) { } }
+                public sealed class HttpGetAttribute : System.Attribute { public HttpGetAttribute(string template) { } }
+                [Route("api/v1/[controller]")]
+                public abstract class ApiBase { }
+                public class QaController : ApiBase
+                {
+                    [HttpGet("families/{id}")]
+                    public int Detail(int id) => Service.Load(id);
+                }
+                public static class Service { public static int Load(int id) => id; }
+                """);
+        });
+    }
+
+    public Task DisposeAsync()
+    {
+        WorkspaceHostTestFixtureFactory.DisposeHostAndTemp(Root, Host);
+        return Task.CompletedTask;
+    }
+}
+
+public sealed class WorkspaceHostReadRangesReadOnlyTests(ReadRangesWorkspaceHostFixture fixture)
+    : IClassFixture<ReadRangesWorkspaceHostFixture>
+{
+    private static readonly JsonSerializerOptions _webJson = new(JsonSerializerDefaults.Web);
 
     [Theory]
     [InlineData("Ranged.cs:4-5", null, null)]
@@ -24,11 +77,7 @@ public sealed partial class WorkspaceHostTests
     [InlineData("Ranged.cs", "body", """{"startLine":4,"endLine":5}""")]
     public async Task EveryLineRangeShapeReturnsThoseLines(string target, string? view, string? arguments)
     {
-        string path = Path.Combine(_root, "Ranged.cs");
-        await File.WriteAllTextAsync(path, RangeFixture);
-        _host.ReloadFromDisk(path);
-
-        AgentResult result = await _host.ReadAsync(new AgentRequest(Target: target, View: view,
+        AgentResult result = await fixture.Host.ReadAsync(new AgentRequest(Target: target, View: view,
             Arguments: arguments is null ? null : JsonDocument.Parse(arguments).RootElement.Clone()));
 
         Assert.Equal("File range.", result.Summary);
@@ -41,11 +90,7 @@ public sealed partial class WorkspaceHostTests
     [Fact]
     public async Task ASymbolViewOfAFileLineReadsTheSymbolDeclaredThere()
     {
-        string path = Path.Combine(_root, "Ranged.cs");
-        await File.WriteAllTextAsync(path, RangeFixture);
-        _host.ReloadFromDisk(path);
-
-        AgentResult callers = await _host.ReadAsync(new AgentRequest(Target: "Ranged.cs:4", View: "callers"));
+        AgentResult callers = await fixture.Host.ReadAsync(new AgentRequest(Target: "Ranged.cs:4", View: "callers"));
 
         Assert.NotEqual("error", callers.Status, StringComparer.OrdinalIgnoreCase);
         Assert.Contains("Second", JsonSerializer.Serialize(callers.Data), StringComparison.Ordinal);
@@ -54,22 +99,7 @@ public sealed partial class WorkspaceHostTests
     [Fact]
     public async Task CallersListTheCallSiteLinesSoATwiceCallingMethodShowsTwice()
     {
-        string path = Path.Combine(_root, "Sites.cs");
-        await File.WriteAllTextAsync(path, """
-            namespace Fixture;
-            public class Sites
-            {
-                public int Target() => 1;
-                public int Twice()
-                {
-                    int a = Target();
-                    return a + Target();
-                }
-            }
-            """);
-        _host.ReloadFromDisk(path);
-
-        AgentResult callers = await _host.ReadAsync(new AgentRequest(Target: "Sites.cs:4", View: "callers"));
+        AgentResult callers = await fixture.Host.ReadAsync(new AgentRequest(Target: "Sites.cs:4", View: "callers"));
 
         string json = JsonSerializer.Serialize(callers.Data, _webJson);
         Assert.Contains("7: int a = Target();", json, StringComparison.Ordinal);
@@ -79,51 +109,17 @@ public sealed partial class WorkspaceHostTests
     [Fact]
     public async Task ANameFilterThatRepeatsTheInterfaceStillListsItsImplementers()
     {
-        string path = Path.Combine(_root, "Handlers.cs");
-        await File.WriteAllTextAsync(path, "namespace Fixture; public interface IHandler { } public class OneHandler : IHandler { }");
-        _host.ReloadFromDisk(path);
-
-        AgentResult result = await _host.SearchAsync(new AgentRequest(Query: "IHandler", Kind: "symbol",
+        AgentResult result = await fixture.Host.SearchAsync(new AgentRequest(Query: "IHandler", Kind: "symbol",
             Arguments: JsonSerializer.SerializeToElement(new { name = "IHandler", implements = "Fixture.IHandler" })));
 
         Assert.Contains("OneHandler", JsonSerializer.Serialize(result.Data), StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task ModeApplyCommitsInOneCallInsteadOfASecondPreview()
-    {
-        string path = Path.Combine(_root, "Ranged.cs");
-        await File.WriteAllTextAsync(path, RangeFixture);
-        _host.ReloadFromDisk(path);
-
-        AgentResult result = await _host.RefactorAsync(new AgentRequest(Operation: "rename", Target: "Ranged.cs:6", Mode: "apply",
-            Arguments: JsonSerializer.SerializeToElement(new { newName = "Last" })));
-
-        Assert.NotEqual("error", result.Status, StringComparer.OrdinalIgnoreCase);
-        Assert.Contains("public int Last()", await File.ReadAllTextAsync(path), StringComparison.Ordinal);
-    }
-
-    [Fact]
     public async Task CallersOfAControllerChainEndAtTheHttpRoute()
     {
-        string path = Path.Combine(_root, "Routes.cs");
-        await File.WriteAllTextAsync(path, """
-            namespace Fixture;
-            public sealed class RouteAttribute : System.Attribute { public RouteAttribute(string template) { } }
-            public sealed class HttpGetAttribute : System.Attribute { public HttpGetAttribute(string template) { } }
-            [Route("api/v1/[controller]")]
-            public abstract class ApiBase { }
-            public class QaController : ApiBase
-            {
-                [HttpGet("families/{id}")]
-                public int Detail(int id) => Service.Load(id);
-            }
-            public static class Service { public static int Load(int id) => id; }
-            """);
-        _host.ReloadFromDisk(path);
-
-        AgentResult ofService = await _host.ReadAsync(new AgentRequest(Target: "Routes.cs:11", View: "callers"));
-        AgentResult ofAction = await _host.ReadAsync(new AgentRequest(Target: "Routes.cs:9", View: "callers"));
+        AgentResult ofService = await fixture.Host.ReadAsync(new AgentRequest(Target: "Routes.cs:11", View: "callers"));
+        AgentResult ofAction = await fixture.Host.ReadAsync(new AgentRequest(Target: "Routes.cs:9", View: "callers"));
 
         string service = JsonSerializer.Serialize(ofService.Data);
         Assert.True(service.Contains("GET /api/v1/Qa/families/{id}", StringComparison.Ordinal), service);
@@ -131,7 +127,10 @@ public sealed partial class WorkspaceHostTests
         Assert.Contains("\"Endpoint\"", action, StringComparison.Ordinal);
         Assert.Contains("GET /api/v1/Qa/families/{id}", action, StringComparison.Ordinal);
     }
+}
 
+public sealed class WorkspaceHostReadRangesUnitTests
+{
     [Fact]
     public void TopLevelLineParametersFoldIntoTheTarget()
     {
@@ -140,3 +139,22 @@ public sealed partial class WorkspaceHostTests
         Assert.Equal("A.cs", ReadRequest.WithLines("A.cs", null, 20));
     }
 }
+
+public sealed class WorkspaceHostModeApplyTests : WorkspaceHostIsolatedBase
+{
+    [Fact]
+    public async Task ModeApplyCommitsInOneCallInsteadOfASecondPreview()
+    {
+        string path = Path.Combine(_root, "Ranged.cs");
+        await File.WriteAllTextAsync(path, ReadRangeFixtureContent.RangeFixture);
+        _host.ReloadFromDisk(path);
+
+        AgentResult result = await _host.RefactorAsync(new AgentRequest(Operation: "rename", Target: "Ranged.cs:6", Mode: "apply",
+            Arguments: JsonSerializer.SerializeToElement(new { newName = "Last" })));
+
+        Assert.NotEqual("error", result.Status, StringComparer.OrdinalIgnoreCase);
+        Assert.Contains("public int Last()", await File.ReadAllTextAsync(path), StringComparison.Ordinal);
+    }
+}
+
+#pragma warning restore CS1591

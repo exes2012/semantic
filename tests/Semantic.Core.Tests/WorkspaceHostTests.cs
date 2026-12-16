@@ -4,34 +4,33 @@ using Xunit;
 
 namespace Semantic.Core.Tests;
 
-public sealed partial class WorkspaceHostTests : IAsyncLifetime
+internal static class WorkspaceHostTestFixtureFactory
 {
-    private static readonly int[] _expectedPageReturns = [50, 50, 20];
-
-    private string _root = null!;
-    private WorkspaceHost _host = null!;
-
-    public async Task InitializeAsync()
+    internal static async Task<(string Root, WorkspaceHost Host)> CreateBaseHostAsync(
+        Func<string, Task>? seedFilesAsync = null)
     {
-        _root = Path.Combine(Path.GetTempPath(), "semantic-tests", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(_root);
-        await File.WriteAllTextAsync(Path.Combine(_root, "Fixture.csproj"),
+        string root = Path.Combine(Path.GetTempPath(), "semantic-tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        await TestSolutionHelpers.WriteOfflineClearNuGetConfigAsync(root);
+        await File.WriteAllTextAsync(Path.Combine(root, "Fixture.csproj"),
             "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework><RootNamespace>Fixture</RootNamespace></PropertyGroup></Project>");
-        await File.WriteAllTextAsync(Path.Combine(_root, "Calculator.cs"),
+        await File.WriteAllTextAsync(Path.Combine(root, "Calculator.cs"),
             "namespace Fixture; public interface ICalculator { int Add(int a, int b); } " +
             "public class Calculator : ICalculator { public const int DefaultValue = 1; " +
             "public int Value { get; set; } public int ReadOnly => 5; public int Add(int a, int b) => a + b; } " +
             "public class AdvancedCalculator : Calculator { public int Twice(int value) => Add(value, value); " +
             "public int Quad(int value) => Twice(value) + Twice(value); }");
-        await File.WriteAllTextAsync(Path.Combine(_root, "CalculatorTests.cs"),
+        await File.WriteAllTextAsync(Path.Combine(root, "CalculatorTests.cs"),
             "namespace Fixture; public class FactAttribute : System.Attribute {} " +
-             "public class CalculatorTests { [Fact] public void AddWorks() { _ = new Calculator().Add(1, 2); } }");
-        await File.WriteAllTextAsync(Path.Combine(_root, "Other.cs"),
+            "public class CalculatorTests { [Fact] public void AddWorks() { _ = new Calculator().Add(1, 2); } }");
+        await File.WriteAllTextAsync(Path.Combine(root, "Other.cs"),
             "namespace Fixture; public class Other { public int Get() => 1; }");
-        Directory.CreateDirectory(Path.Combine(_root, "Features"));
-        await File.WriteAllTextAsync(Path.Combine(_root, "Features", "Feature.cs"),
+        Directory.CreateDirectory(Path.Combine(root, "Features"));
+        await File.WriteAllTextAsync(Path.Combine(root, "Features", "Feature.cs"),
             "namespace Wrong; public class Feature { }");
-        await File.WriteAllTextAsync(Path.Combine(_root, "Fixture.sln"),
+        if (seedFilesAsync is not null)
+            await seedFilesAsync(root);
+        await File.WriteAllTextAsync(Path.Combine(root, "Fixture.sln"),
             "Microsoft Visual Studio Solution File, Format Version 12.00\r\n" +
             "# Visual Studio Version 17\r\n" +
             "Project(\"{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}\") = \"Fixture\", \"Fixture.csproj\", \"{11111111-1111-1111-1111-111111111111}\"\r\n" +
@@ -42,45 +41,77 @@ public sealed partial class WorkspaceHostTests : IAsyncLifetime
             "{11111111-1111-1111-1111-111111111111}.Debug|Any CPU.ActiveCfg = Debug|Any CPU\r\n" +
             "{11111111-1111-1111-1111-111111111111}.Debug|Any CPU.Build.0 = Debug|Any CPU\r\n" +
             "EndGlobalSection\r\nEndGlobal\r\n");
-        _host = await WorkspaceHost.LoadAsync(Path.Combine(_root, "Fixture.sln"), "Debug");
+        WorkspaceHost host = await WorkspaceHost.LoadAsync(Path.Combine(root, "Fixture.sln"), "Debug", allowAutoRestore: false);
+        return (root, host);
     }
 
-    public Task DisposeAsync()
+    internal static void DisposeHostAndTemp(string root, WorkspaceHost host)
     {
-        _host.Dispose();
-        string cachePath = Indexing.DocumentIndexCache.CachePath(Path.Combine(_root, "Fixture.sln"));
-        try { if (File.Exists(cachePath)) File.Delete(cachePath); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
-        try { Directory.Delete(_root, recursive: true); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
-        return Task.CompletedTask;
+        host.Dispose();
+        TestSolutionHelpers.TryDeleteFile(Indexing.DocumentIndexCache.CachePath(Path.Combine(root, "Fixture.sln")));
+        TestSolutionHelpers.TryDeleteDirectory(root);
     }
 
-    private static JsonElement Arguments(string json)
+    internal static JsonElement Arguments(string json)
     {
         using JsonDocument document = JsonDocument.Parse(json);
         return document.RootElement.Clone();
     }
 
-    private async Task<SymbolHit> FindSymbol(string query, Func<SymbolHit, bool> predicate)
+    internal static async Task<SymbolHit> FindSymbolAsync(WorkspaceHost host, string query, Func<SymbolHit, bool> predicate)
     {
-        AgentResult result = await _host.SearchAsync(new AgentRequest(Query: query, Kind: "symbol", Limit: 100));
+        AgentResult result = await host.SearchAsync(new AgentRequest(Query: query, Kind: "symbol", Limit: 100));
         IEnumerable<SymbolHit> hits = Assert.IsAssignableFrom<IEnumerable<SymbolHit>>(result.Data);
         return hits.Single(predicate);
     }
+}
 
-    private async Task<SymbolHit> AddManyReferencesFixture()
+public abstract class WorkspaceHostIsolatedBase : IAsyncLifetime
+{
+    private protected string _root = null!;
+    private protected WorkspaceHost _host = null!;
+
+    public async Task InitializeAsync() =>
+        (_root, _host) = await WorkspaceHostTestFixtureFactory.CreateBaseHostAsync();
+
+    public Task DisposeAsync()
     {
-        string path = Path.Combine(_root, "ManyReferences.cs");
-        string calls = string.Join('\n', Enumerable.Range(0, 120).Select(i => $"    public int Call{i}() => Ping();"));
-        await File.WriteAllTextAsync(path,
-            $"namespace Fixture;\npublic class ManyReferences\n{{\n    public int Ping() => 1;\n{calls}\n}}\n");
-        _host.ReloadFromDisk(path);
-        return await FindSymbol("Ping", h => h.Name.StartsWith("Fixture.ManyReferences.Ping", StringComparison.Ordinal));
+        WorkspaceHostTestFixtureFactory.DisposeHostAndTemp(_root, _host);
+        return Task.CompletedTask;
+    }
+
+    private protected static JsonElement Arguments(string json) =>
+        WorkspaceHostTestFixtureFactory.Arguments(json);
+
+    private protected Task<SymbolHit> FindSymbol(string query, Func<SymbolHit, bool> predicate) =>
+        WorkspaceHostTestFixtureFactory.FindSymbolAsync(_host, query, predicate);
+}
+
+public sealed class BaseWorkspaceHostFixture : IAsyncLifetime
+{
+    internal string Root { get; private set; } = null!;
+    internal WorkspaceHost Host { get; private set; } = null!;
+
+    public async Task InitializeAsync() =>
+        (Root, Host) = await WorkspaceHostTestFixtureFactory.CreateBaseHostAsync();
+
+    public Task DisposeAsync()
+    {
+        WorkspaceHostTestFixtureFactory.DisposeHostAndTemp(Root, Host);
+        return Task.CompletedTask;
     }
 }
 
+public sealed partial class WorkspaceHostTests(BaseWorkspaceHostFixture fixture)
+    : IClassFixture<BaseWorkspaceHostFixture>
+{
+    private readonly WorkspaceHost _host = fixture.Host;
+
+    private static JsonElement Arguments(string json) =>
+        WorkspaceHostTestFixtureFactory.Arguments(json);
+
+    private Task<SymbolHit> FindSymbol(string query, Func<SymbolHit, bool> predicate) =>
+        WorkspaceHostTestFixtureFactory.FindSymbolAsync(_host, query, predicate);
+}
 
 #pragma warning restore CS1591

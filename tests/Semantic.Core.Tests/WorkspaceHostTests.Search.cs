@@ -75,73 +75,6 @@ public sealed partial class WorkspaceHostTests
     }
 
     [Fact]
-    public async Task TextSearchRanksGroupsAndReadsNonCSharpFiles()
-    {
-        string path = Path.Combine(_root, "TextHits.cs");
-        await File.WriteAllTextAsync(path, """
-namespace Fixture;
-public static class TextHits
-{
-    public static string needle = "needle";
-    public static string needles = "needles";
-    public static string One() => needle;
-    public static string Two() => needle;
-    public static string Three() => needle;
-    public static string Four() => needle;
-}
-""");
-        await File.WriteAllTextAsync(Path.Combine(_root, "View.xaml"), "<Window><TextBlock Text=\"xaml-only-token\" /></Window>");
-        _host.ReloadFromDisk(path);
-
-        AgentResult groupedResult = await _host.SearchAsync(new AgentRequest(Query: "needle", Kind: "text",
-            Arguments: Arguments("{\"maxPerFile\":2,\"contextLines\":1}")));
-        ResultPage<object> grouped = Assert.IsType<ResultPage<object>>(groupedResult.Data);
-        JsonElement groups = JsonSerializer.SerializeToElement(grouped.Items);
-        JsonElement textGroup = Assert.Single(groups.EnumerateArray());
-        Assert.Equal(6, textGroup.GetProperty("totalInFile").GetInt32());
-        Assert.Equal(4, textGroup.GetProperty("hiddenInFile").GetInt32());
-        Assert.Equal(2, textGroup.GetProperty("hits").GetArrayLength());
-        Assert.True(textGroup.GetProperty("hits")[0].GetProperty("contextBefore").GetArrayLength() <= 1);
-
-        AgentResult xamlResult = await _host.SearchAsync(new AgentRequest(Query: "xaml-only-token", Kind: "text",
-            Arguments: Arguments("{\"extensions\":[\"xaml\"]}")));
-        ResultPage<object> xaml = Assert.IsType<ResultPage<object>>(xamlResult.Data);
-        Assert.NotEmpty(xaml.Items);
-        Assert.Contains("View.xaml", JsonSerializer.Serialize(xaml.Items), StringComparison.Ordinal);
-
-        AgentResult productionResult = await _host.SearchAsync(new AgentRequest(Query: "Add", Kind: "text",
-            Arguments: Arguments("{\"wholeWord\":true}")));
-        ResultPage<object> production = Assert.IsType<ResultPage<object>>(productionResult.Data);
-        JsonElement productionGroups = JsonSerializer.SerializeToElement(production.Items);
-        Assert.Contains("Calculator.cs", productionGroups[0].GetProperty("file").GetString(), StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task TextSearchUsesFiveHitsPerFileWhenOptionsOmitMaxPerFile()
-    {
-        string path = Path.Combine(_root, "DefaultTextLimit.cs");
-        await File.WriteAllTextAsync(path, """
-namespace Fixture;
-public static class DefaultTextLimit
-{
-    public static string One() => "default-token";
-    public static string Two() => "default-token";
-    public static string Three() => "default-token";
-    public static string Four() => "default-token";
-    public static string Five() => "default-token";
-    public static string Six() => "default-token";
-}
-""");
-        _host.ReloadFromDisk(path);
-
-        AgentResult result = await _host.SearchAsync(new AgentRequest(Query: "default-token", Kind: "text",
-            Arguments: Arguments("{}")));
-        ResultPage<object> page = Assert.IsType<ResultPage<object>>(result.Data);
-
-        Assert.Equal(5, page.Items.Count);
-    }
-
-    [Fact]
     public async Task GraphViewsTraverseTransitivelyFindPathsAndReportImpact()
     {
         SymbolHit add = await FindSymbol("Add", hit => hit.Name.StartsWith("Fixture.Calculator.Add", StringComparison.Ordinal));
@@ -178,3 +111,44 @@ public static class DefaultTextLimit
         Assert.Contains("path not found", JsonSerializer.Serialize(missingPath.Items), StringComparison.OrdinalIgnoreCase);
     }
 }
+
+public sealed partial class WorkspaceHostExtendedReadOnlyTests
+{
+    [Fact]
+    public async Task TextSearchRanksGroupsAndReadsNonCSharpFiles()
+    {
+        AgentResult groupedResult = await _host.SearchAsync(new AgentRequest(Query: "needle", Kind: "text",
+            Arguments: Arguments("{\"maxPerFile\":2,\"contextLines\":1}")));
+        ResultPage<object> grouped = Assert.IsType<ResultPage<object>>(groupedResult.Data);
+        JsonElement groups = JsonSerializer.SerializeToElement(grouped.Items);
+        JsonElement textGroup = Assert.Single(groups.EnumerateArray());
+        Assert.Equal(6, textGroup.GetProperty("totalInFile").GetInt32());
+        Assert.Equal(4, textGroup.GetProperty("hiddenInFile").GetInt32());
+        Assert.Equal(2, textGroup.GetProperty("hits").GetArrayLength());
+        Assert.True(textGroup.GetProperty("hits")[0].GetProperty("contextBefore").GetArrayLength() <= 1);
+
+        AgentResult xamlResult = await _host.SearchAsync(new AgentRequest(Query: "xaml-only-token", Kind: "text",
+            Arguments: Arguments("{\"extensions\":[\"xaml\"]}")));
+        ResultPage<object> xaml = Assert.IsType<ResultPage<object>>(xamlResult.Data);
+        Assert.NotEmpty(xaml.Items);
+        Assert.Contains("View.xaml", JsonSerializer.Serialize(xaml.Items), StringComparison.Ordinal);
+
+        AgentResult productionResult = await _host.SearchAsync(new AgentRequest(Query: "Add", Kind: "text",
+            Arguments: Arguments("{\"wholeWord\":true}")));
+        ResultPage<object> production = Assert.IsType<ResultPage<object>>(productionResult.Data);
+        JsonElement productionGroups = JsonSerializer.SerializeToElement(production.Items);
+        Assert.Contains("Calculator.cs", productionGroups[0].GetProperty("file").GetString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task TextSearchUsesFiveHitsPerFileWhenOptionsOmitMaxPerFile()
+    {
+        AgentResult result = await _host.SearchAsync(new AgentRequest(Query: "default-token", Kind: "text",
+            Arguments: Arguments("{}")));
+        ResultPage<object> page = Assert.IsType<ResultPage<object>>(result.Data);
+
+        Assert.Equal(5, page.Items.Count);
+    }
+}
+
+#pragma warning restore CS1591
