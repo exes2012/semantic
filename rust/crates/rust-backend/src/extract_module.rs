@@ -324,8 +324,16 @@ impl RustWorkspaceBackend {
                 prepared.push((dst_candidate.clone(), dst_content));
                 if !dst_candidate.exists() {
                     created_files.push(dst_candidate.clone());
-                } else if let Ok(prev) = tokio::fs::read_to_string(&dst_candidate).await {
-                    originals.push((dst_candidate.clone(), prev));
+                } else {
+                    match tokio::fs::read_to_string(&dst_candidate).await {
+                        Ok(prev) => originals.push((dst_candidate.clone(), prev)),
+                        Err(e) => {
+                            return AgentResult::error(format!(
+                                "Failed to read existing destination '{}': {e}",
+                                self.relative_path(&dst_candidate)
+                            ));
+                        }
+                    }
                 }
             }
             ExtractRelation::Sibling => {
@@ -334,8 +342,16 @@ impl RustWorkspaceBackend {
                 prepared.push((dst_candidate.clone(), dst_content));
                 if !dst_candidate.exists() {
                     created_files.push(dst_candidate.clone());
-                } else if let Ok(prev) = tokio::fs::read_to_string(&dst_candidate).await {
-                    originals.push((dst_candidate.clone(), prev));
+                } else {
+                    match tokio::fs::read_to_string(&dst_candidate).await {
+                        Ok(prev) => originals.push((dst_candidate.clone(), prev)),
+                        Err(e) => {
+                            return AgentResult::error(format!(
+                                "Failed to read existing destination '{}': {e}",
+                                self.relative_path(&dst_candidate)
+                            ));
+                        }
+                    }
                 }
                 if register_mod {
                     if let Some(parent_mod_file) = find_parent_mod_file(&dst_candidate) {
@@ -400,19 +416,15 @@ impl RustWorkspaceBackend {
 
         let client = self.current_lsp();
         if let Err(err) = self
-            .write_files_atomically(&prepared, client.as_ref())
+            .write_files_and_deletes_atomically(
+                &prepared,
+                &originals,
+                &files_to_delete,
+                client.as_ref(),
+            )
             .await
         {
             return AgentResult::error(format!("Failed to write files for extract_module: {err}"));
-        }
-        for del in &files_to_delete {
-            if del.exists() {
-                let _ = tokio::fs::remove_file(del).await;
-            }
-            self.record_modified(del);
-        }
-        for (p, _) in &prepared {
-            self.record_modified(p);
         }
 
         let undo_id = self.store_undo_with_created(label.clone(), originals, created_files);

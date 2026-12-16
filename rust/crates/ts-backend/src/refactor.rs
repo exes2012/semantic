@@ -1,9 +1,11 @@
 //! Surgical TypeScript & Angular refactoring: edit, create_file, atomic `.ts` + `.html` batch,
 //! auto-import via LSP `codeAction`, Myers hunk-diff, `rename`, `safe_delete`, `cleanup`, and `undo`.
 
+#[path = "refactor_tx.rs"]
+mod tx;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rust_backend::diff::compute_compact_line_diff;
@@ -13,7 +15,7 @@ use rust_backend::AgentResult;
 use serde_json::{json, Value};
 
 use crate::backend::{
-    get_arg_str, get_bool, get_str, PendingTsTransaction, TsWorkspaceBackend, UndoTsTransaction,
+    get_arg_str, get_bool, get_str, PendingTsTransaction, TsWorkspaceBackend,
 };
 use crate::lsp::TsLspClient;
 use crate::refactor_edit_match::{apply_patch_enhanced, parse_ts_edit_specs};
@@ -138,6 +140,20 @@ impl TsWorkspaceBackend {
                         self.relative_path(&candidate)
                     ));
                 }
+                let existed = candidate.exists();
+                let orig = if existed {
+                    match tokio::fs::read_to_string(&candidate).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return AgentResult::error(format!(
+                                "{label}: Failed to read existing '{}' for overwrite: {e}",
+                                self.relative_path(&candidate)
+                            ));
+                        }
+                    }
+                } else {
+                    String::new()
+                };
                 let key = path_key(&candidate);
                 let mut content = spec.code.clone();
                 if !content.is_empty() && !content.ends_with('\n') {
@@ -151,9 +167,9 @@ impl TsWorkspaceBackend {
                     WorkingTsFile {
                         rel_path: self.relative_path(&candidate),
                         full_path: candidate,
-                        original: String::new(),
+                        original: orig,
                         current: content,
-                        is_new: true,
+                        is_new: !existed,
                     },
                 );
                 continue;
@@ -301,7 +317,10 @@ impl TsWorkspaceBackend {
         }
 
         let client = self.try_get_warm_lsp_briefly().await;
-        if let Err(e) = self.write_files_atomically(&prepared, client.as_ref()).await {
+        if let Err(e) = self
+            .write_files_atomically(&prepared, &undo_originals, client.as_ref())
+            .await
+        {
             return AgentResult::error(format!("Failed to write edited file(s): {e}"));
         }
 
@@ -317,14 +336,26 @@ impl TsWorkspaceBackend {
                     let (next_text, added) = self
                         .auto_import_in_ts_file(c, &full_path, &current)
                         .await;
-                    if next_text != current
-                        && self
-                            .write_files_atomically(&[(full_path.clone(), next_text.clone())], Some(c))
+                    if next_text != current {
+                        match self
+                            .write_files_atomically(
+                                &[(full_path.clone(), next_text.clone())],
+                                &[(full_path.clone(), current)],
+                                Some(c),
+                            )
                             .await
-                            .is_ok()
-                    {
-                        working.get_mut(k).unwrap().current = next_text;
-                        added_imports.extend(added);
+                        {
+                            Ok(()) => {
+                                working.get_mut(k).unwrap().current = next_text;
+                                added_imports.extend(added);
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[ts-backend] auto-import write failed for '{}': {err}",
+                                    full_path.display()
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -490,13 +521,27 @@ impl TsWorkspaceBackend {
                 {
                     let next = apply_lsp_edits(&text, edits);
                     if next != text {
-                        text = next;
-                        added.push(title);
-                        let _ = self
-                            .write_files_atomically(&[(full_path.to_path_buf(), text.clone())], Some(client))
-                            .await;
-                        applied_any = true;
-                        break;
+                        match self
+                            .write_files_atomically(
+                                &[(full_path.to_path_buf(), next.clone())],
+                                &[(full_path.to_path_buf(), text.clone())],
+                                Some(client),
+                            )
+                            .await
+                        {
+                            Ok(()) => {
+                                text = next;
+                                added.push(title);
+                                applied_any = true;
+                                break;
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[ts-backend] auto-import pass write failed for '{}': {err}",
+                                    full_path.display()
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -572,7 +617,10 @@ impl TsWorkspaceBackend {
         let diffs = self.build_compact_diffs(&originals, &prepared);
         let label = format!("rename '{}' -> '{new_name}'", sym.name);
         if mode == "apply" || mode == "commit" {
-            if let Err(e) = self.write_files_atomically(&prepared, Some(&client)).await {
+            if let Err(e) = self
+                .write_files_atomically(&prepared, &originals, Some(&client))
+                .await
+            {
                 return AgentResult::error(format!("Failed to apply rename: {e}"));
             }
             let undo_id = self.store_undo(label.clone(), originals, Vec::new());
@@ -701,7 +749,10 @@ impl TsWorkspaceBackend {
         let label = format!("safe_delete '{}'", sym.name);
 
         if mode == "apply" || mode == "commit" {
-            if let Err(e) = self.write_files_atomically(&prepared, Some(&client)).await {
+            if let Err(e) = self
+                .write_files_atomically(&prepared, &originals, Some(&client))
+                .await
+            {
                 return AgentResult::error(format!("Failed to apply safe_delete: {e}"));
             }
             let undo_id = self.store_undo(label.clone(), originals, Vec::new());
@@ -770,9 +821,22 @@ impl TsWorkspaceBackend {
         let diffs = self.build_compact_diffs(&[(full.clone(), orig.clone())], &[(full.clone(), next.clone())]);
         if mode != "apply" && mode != "commit" {
             // Revert temp writes performed during iterative codeAction passes for clean preview isolation!
-            let _ = self
-                .write_files_atomically(&[(full.clone(), orig.clone())], Some(&client))
-                .await;
+            if let Err(err) = self
+                .write_files_atomically(
+                    &[(full.clone(), orig.clone())],
+                    &[(full.clone(), next.clone())],
+                    Some(&client),
+                )
+                .await
+            {
+                eprintln!(
+                    "[ts-backend] failed to revert temp auto-import write for '{}': {err}",
+                    full.display()
+                );
+                return AgentResult::error(format!(
+                    "Failed to revert temporary auto-import during preview for '{rel}': {err}"
+                ));
+            }
             let tx_id = self.store_pending(PendingTsTransaction {
                 label: format!("auto_import '{rel}'"),
                 prepared_files: vec![(full.clone(), next)],
@@ -843,7 +907,11 @@ impl TsWorkspaceBackend {
         let diffs = self.build_compact_diffs(&[(full.clone(), orig.clone())], &[(full.clone(), next.clone())]);
         if mode == "apply" || mode == "commit" {
             if let Err(e) = self
-                .write_files_atomically(&[(full.clone(), next)], Some(&client))
+                .write_files_atomically(
+                    &[(full.clone(), next)],
+                    &[(full.clone(), orig.clone())],
+                    Some(&client),
+                )
                 .await
             {
                 return AgentResult::error(format!("Failed to write formatted file: {e}"));
@@ -868,159 +936,8 @@ impl TsWorkspaceBackend {
     }
 
     // -------------------------------------------------------------------------
-    // Transactions, atomic writes, and compact Myers diffs
+    // Compact Myers diffs & edit target resolution (transactions live in refactor_tx.rs)
     // -------------------------------------------------------------------------
-    async fn commit_transaction(&self, tx_id: &str) -> AgentResult {
-        let tx = {
-            let mut guard = self
-                .inner
-                .pending_txs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.remove(tx_id)
-        };
-        let Some(tx) = tx else {
-            return AgentResult::error(format!("Pending transaction not found: '{tx_id}'."));
-        };
-        let client = self.try_get_warm_lsp_briefly().await;
-        if let Err(e) = self
-            .write_files_atomically(&tx.prepared_files, client.as_ref())
-            .await
-        {
-            return AgentResult::error(format!("Commit failed: {e}"));
-        }
-        let rels: Vec<String> = tx
-            .prepared_files
-            .iter()
-            .map(|(p, _)| self.relative_path(p))
-            .collect();
-        let undo_id = self.store_undo(tx.label.clone(), tx.originals, tx.created_files);
-        let mut data = json!({ "mode": "applied", "undoId": undo_id, "files": rels });
-        if let Some(old) = tx.old_name {
-            data["oldName"] = json!(old);
-        }
-        AgentResult::ok(format!("Committed {} ({} file(s)).", tx.label, rels.len()), data)
-    }
-
-    async fn undo_transaction(&self, undo_id: &str) -> AgentResult {
-        let tx = {
-            let mut stack = self
-                .inner
-                .undo_stack
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if undo_id.is_empty() {
-                stack.pop()
-            } else {
-                stack
-                    .iter()
-                    .rposition(|u| u.id == undo_id)
-                    .map(|pos| stack.remove(pos))
-            }
-        };
-        let Some(tx) = tx else {
-            return AgentResult::error(format!("Undo transaction not found: '{undo_id}'."));
-        };
-        let client = self.try_get_warm_lsp_briefly().await;
-        if !tx.originals.is_empty() {
-            if let Err(e) = self
-                .write_files_atomically(&tx.originals, client.as_ref())
-                .await
-            {
-                return AgentResult::error(format!("Undo restore failed: {e}"));
-            }
-        }
-        let mut deleted = Vec::new();
-        for f in &tx.created_files {
-            if tokio::fs::remove_file(f).await.is_ok() {
-                deleted.push(self.relative_path(f));
-            }
-        }
-        let restored: Vec<String> = tx
-            .originals
-            .iter()
-            .map(|(p, _)| self.relative_path(p))
-            .collect();
-        AgentResult::ok(
-            format!(
-                "Reverted {} ({} restored, {} deleted).",
-                tx.label,
-                restored.len(),
-                deleted.len()
-            ),
-            json!({ "reverted": tx.id, "files": restored, "deletedFiles": deleted }),
-        )
-    }
-
-    fn store_pending(&self, tx: PendingTsTransaction) -> String {
-        let id = format!(
-            "ts-tx:{:04}",
-            self.inner.tx_counter.fetch_add(1, Ordering::Relaxed)
-        );
-        if let Ok(mut guard) = self.inner.pending_txs.lock() {
-            guard.insert(id.clone(), tx);
-        }
-        id
-    }
-
-    fn store_undo(
-        &self,
-        label: String,
-        originals: Vec<(PathBuf, String)>,
-        created_files: Vec<PathBuf>,
-    ) -> String {
-        let id = format!(
-            "ts-undo:{:04}",
-            self.inner.tx_counter.fetch_add(1, Ordering::Relaxed)
-        );
-        if let Ok(mut stack) = self.inner.undo_stack.lock() {
-            if stack.len() >= 25 {
-                stack.remove(0);
-            }
-            stack.push(UndoTsTransaction {
-                id: id.clone(),
-                label,
-                originals,
-                created_files,
-            });
-        }
-        id
-    }
-
-    async fn write_files_atomically(
-        &self,
-        files: &[(PathBuf, String)],
-        client: Option<&TsLspClient>,
-    ) -> Result<(), String> {
-        let pid = std::process::id();
-        for (full_path, content) in files {
-            let seq = self.inner.tx_counter.fetch_add(1, Ordering::Relaxed);
-            let parent = full_path
-                .parent()
-                .ok_or_else(|| format!("Invalid path '{}'", full_path.display()))?;
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| format!("create_dir_all failed: {e}"))?;
-            let tmp = parent.join(format!(".semantic-ts-{pid}-{seq}"));
-            tokio::fs::write(&tmp, content.as_bytes())
-                .await
-                .map_err(|e| format!("write temp failed: {e}"))?;
-            if let Err(err) = tokio::fs::rename(&tmp, full_path).await {
-                let fallback = tokio::fs::write(full_path, content.as_bytes()).await;
-                let _ = tokio::fs::remove_file(&tmp).await;
-                if let Err(w) = fallback {
-                    return Err(format!("atomic rename failed ({err}); fallback write failed ({w})"));
-                }
-            }
-            self.record_modified(full_path);
-            if let Some(c) = client {
-                if is_ts_or_js_file(full_path) {
-                    let _ = c.sync_document(full_path).await;
-                }
-            }
-        }
-        Ok(())
-    }
 
     fn build_compact_diffs(
         &self,

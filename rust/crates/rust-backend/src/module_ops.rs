@@ -102,17 +102,16 @@ impl RustWorkspaceBackend {
 
         let client = self.current_lsp();
         if let Err(err) = self
-            .write_files_atomically(&prepared, client.as_ref())
+            .write_files_and_deletes_atomically(
+                &prepared,
+                &originals,
+                &files_to_delete,
+                client.as_ref(),
+            )
             .await
         {
-            return AgentResult::error(format!("Failed to create '{dst_rel}': {err}"));
+            return AgentResult::error(format!("Failed to split '{src_rel}' into '{dst_rel}': {err}"));
         }
-        if let Err(err) = tokio::fs::remove_file(&src_path).await {
-            let _ = tokio::fs::remove_file(&dst_path).await;
-            return AgentResult::error(format!("Failed to remove '{src_rel}': {err}"));
-        }
-        self.record_modified(&src_path);
-        self.record_modified(&dst_path);
 
         let undo_id = self.store_undo_with_created(label.clone(), originals, created_files);
         let warn_note = if warnings.is_empty() {
@@ -243,18 +242,17 @@ impl RustWorkspaceBackend {
         }
 
         let client = self.current_lsp();
-        if !prepared.is_empty() {
-            if let Err(err) = self
-                .write_files_atomically(&prepared, client.as_ref())
-                .await
-            {
-                return AgentResult::error(format!("Failed to update parent mod file: {err}"));
-            }
-        }
-        if let Err(err) = tokio::fs::remove_file(&src_path).await {
+        if let Err(err) = self
+            .write_files_and_deletes_atomically(
+                &prepared,
+                &originals,
+                &files_to_delete,
+                client.as_ref(),
+            )
+            .await
+        {
             return AgentResult::error(format!("Failed to delete '{src_rel}': {err}"));
         }
-        self.record_modified(&src_path);
 
         let undo_id = self.store_undo_with_created(label.clone(), originals, Vec::new());
         AgentResult::ok(
@@ -477,15 +475,16 @@ impl RustWorkspaceBackend {
         }
 
         if let Err(err) = self
-            .write_files_atomically(&prepared, client.as_ref())
+            .write_files_and_deletes_atomically(
+                &prepared,
+                &originals,
+                &files_to_delete,
+                client.as_ref(),
+            )
             .await
         {
-            return AgentResult::error(format!("Failed to write moved file(s): {err}"));
+            return AgentResult::error(format!("Failed to move '{src_rel}' -> '{dst_rel}': {err}"));
         }
-        if let Err(err) = tokio::fs::remove_file(&src_path).await {
-            return AgentResult::error(format!("Moved to '{dst_rel}', but failed to delete '{src_rel}': {err}"));
-        }
-        self.record_modified(&src_path);
 
         let undo_id = self.store_undo_with_created(label.clone(), originals, created_files);
         AgentResult::ok(
@@ -615,7 +614,7 @@ impl RustWorkspaceBackend {
 
         let client = self.current_lsp();
         if let Err(err) = self
-            .write_files_atomically(&prepared, client.as_ref())
+            .write_files_atomically(&prepared, &originals, client.as_ref())
             .await
         {
             return AgentResult::error(format!("Failed to write rewritten files: {err}"));

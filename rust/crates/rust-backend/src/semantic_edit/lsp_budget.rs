@@ -231,20 +231,28 @@ impl RustWorkspaceBackend {
                         let prev_line_count = text.lines().count() as isize;
                         let next = apply_lsp_edits(&text, edits);
                         if next != text {
-                            line_shift += next.lines().count() as isize - prev_line_count;
-                            text = next;
-                            added.push(title);
-                            fresh_diags = None; // Text changed; invalidate cached diagnostics.
-                            if self
+                            match self
                                 .write_files_atomically(
+                                    &[(full_path.to_path_buf(), next.clone())],
                                     &[(full_path.to_path_buf(), text.clone())],
                                     Some(client),
                                 )
                                 .await
-                                .is_ok()
                             {
-                                applied_this_pass = true;
-                                break;
+                                Ok(()) => {
+                                    line_shift += next.lines().count() as isize - prev_line_count;
+                                    text = next;
+                                    added.push(title);
+                                    fresh_diags = None; // Text changed; invalidate cached diagnostics.
+                                    applied_this_pass = true;
+                                    break;
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                        "[rust-backend] bounded auto-import write failed for '{}': {err}",
+                                        full_path.display()
+                                    );
+                                }
                             }
                         }
                     }

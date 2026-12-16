@@ -112,13 +112,10 @@ impl RustWorkspaceBackend {
 
         let client = self.current_lsp();
         if let Err(err) = self
-            .write_files_atomically(&out.prepared, client.as_ref())
+            .write_files_atomically(&out.prepared, &out.originals, client.as_ref())
             .await
         {
             return AgentResult::error(format!("Failed to write files for move_items: {err}"));
-        }
-        for (p, _) in &out.prepared {
-            self.record_modified(p);
         }
 
         let undo_id = self.store_undo_with_created(label.clone(), out.originals, out.created_files);

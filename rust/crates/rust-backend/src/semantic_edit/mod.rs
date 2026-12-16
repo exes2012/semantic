@@ -281,7 +281,7 @@ impl RustWorkspaceBackend {
             .try_get_warm_lsp_for_edit(verify_mode == VerifyMode::LspOnly)
             .await;
         if let Err(err) = self
-            .write_files_atomically(&prepared, client.as_ref())
+            .write_files_atomically(&prepared, &undo_originals, client.as_ref())
             .await
         {
             return AgentResult::error(format!("Failed to write edited file(s): {err}"));
@@ -320,19 +320,31 @@ impl RustWorkspaceBackend {
                     if let Some(reason) = outcome.skipped_reason {
                         push_skipped(reason, &mut checks_skipped);
                     }
-                    if outcome.text != current_text
-                        && self
+                    if outcome.text != current_text {
+                        match self
                             .write_files_atomically(
                                 &[(full_path.clone(), outcome.text.clone())],
+                                &[(full_path.clone(), current_text.clone())],
                                 Some(c),
                             )
                             .await
-                            .is_ok()
-                    {
-                        current_text = outcome.text;
-                        for a in outcome.added {
-                            if seen_added.insert(a.clone()) {
-                                added_imports.push(a);
+                        {
+                            Ok(()) => {
+                                current_text = outcome.text;
+                                for a in outcome.added {
+                                    if seen_added.insert(a.clone()) {
+                                        added_imports.push(a);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[rust-backend] auto-import write failed for '{}': {err}",
+                                    full_path.display()
+                                );
+                                if let Some(diags) = outcome.fresh_diags {
+                                    reusable_lsp_diags.insert(k.clone(), diags);
+                                }
                             }
                         }
                     } else if let Some(diags) = outcome.fresh_diags {
@@ -351,17 +363,26 @@ impl RustWorkspaceBackend {
                             .try_lsp_format_file_timeout(c, &full_path, &current_text, rem)
                             .await
                         {
-                            if formatted != current_text
-                                && self
+                            if formatted != current_text {
+                                match self
                                     .write_files_atomically(
                                         &[(full_path.clone(), formatted.clone())],
+                                        &[(full_path.clone(), current_text.clone())],
                                         Some(c),
                                     )
                                     .await
-                                    .is_ok()
-                            {
-                                current_text = formatted;
-                                reusable_lsp_diags.remove(k);
+                                {
+                                    Ok(()) => {
+                                        current_text = formatted;
+                                        reusable_lsp_diags.remove(k);
+                                    }
+                                    Err(err) => {
+                                        eprintln!(
+                                            "[rust-backend] format write failed for '{}': {err}",
+                                            full_path.display()
+                                        );
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -671,7 +692,9 @@ impl RustWorkspaceBackend {
         let rel_path = self.relative_path(&full_path);
         let existed = full_path.exists();
         let orig = if existed {
-            tokio::fs::read_to_string(&full_path).await.unwrap_or_default()
+            tokio::fs::read_to_string(&full_path)
+                .await
+                .map_err(|e| format!("Failed to read '{}': {e}", self.relative_path(&full_path)))?
         } else {
             String::new()
         };

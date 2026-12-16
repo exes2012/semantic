@@ -1,5 +1,7 @@
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, MutexGuard};
 
 use serde_json::{json, Value};
 
@@ -10,7 +12,24 @@ use crate::protocol::{apply_lsp_edits, extract_workspace_edits};
 use crate::uri::is_inside_workspace;
 use crate::AgentResult;
 
+pub use super::atomic_fs::{
+    apply_atomic_batch, apply_atomic_batch_with, default_delete_target_file,
+    default_replace_target_file, snapshot_disk_originals, stale_preview_result, verify_preimages,
+    BatchFsOps, DefaultBatchFsOps, StalePreviewError,
+};
+
+#[cfg(test)]
+#[path = "tx_tests.rs"]
+mod tests;
+
 type FileWriteBatch = Vec<(PathBuf, String)>;
+
+fn lock_or_recover<'a, T>(mutex: &'a Mutex<T>, name: &str) -> MutexGuard<'a, T> {
+    mutex.lock().unwrap_or_else(|err| {
+        eprintln!("[rust-backend] mutex '{name}' was poisoned; recovering inner state");
+        err.into_inner()
+    })
+}
 
 impl RustWorkspaceBackend {
     // -------------------------------------------------------------------------
@@ -82,7 +101,10 @@ impl RustWorkspaceBackend {
             .collect();
 
         if matches!(mode, "apply" | "commit") {
-            if let Err(err) = self.write_files_atomically(&prepared, client).await {
+            if let Err(err) = self
+                .write_files_atomically(&prepared, &originals, client)
+                .await
+            {
                 return AgentResult::error(format!("Failed to write files for {label}: {err}"));
             }
             let undo_id = self.store_undo(label.to_string(), originals);
@@ -118,7 +140,8 @@ impl RustWorkspaceBackend {
         // Preview mode: NEVER touch canonical files on disk!
         let seq = self.inner.tx_counter.fetch_add(1, Ordering::Relaxed);
         let tx_id = format!("tx:{seq:04}");
-        if let Ok(mut map) = self.inner.pending_transactions.lock() {
+        {
+            let mut map = lock_or_recover(&self.inner.pending_transactions, "pending_transactions");
             map.insert(
                 tx_id.clone(),
                 PendingTransaction {
@@ -151,36 +174,49 @@ impl RustWorkspaceBackend {
     }
 
     pub(super) async fn commit_transaction(&self, tx_id: &str) -> AgentResult {
+        let mut ops = DefaultBatchFsOps;
+        self.commit_transaction_with(tx_id, &mut ops).await
+    }
+
+    pub(super) async fn commit_transaction_with(
+        &self,
+        tx_id: &str,
+        ops: &mut dyn BatchFsOps,
+    ) -> AgentResult {
         let key = tx_id.trim();
-        let tx = self
-            .inner
-            .pending_transactions
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(key));
+        let tx = {
+            let mut map = lock_or_recover(&self.inner.pending_transactions, "pending_transactions");
+            map.remove(key)
+        };
         let Some(tx) = tx else {
             return AgentResult::error(format!("Unknown or expired transaction '{key}'."));
         };
 
+        if let Err(stale) =
+            verify_preimages(&tx.originals, &tx.created_files, &tx.files_to_delete).await
+        {
+            let changed_rel: Vec<String> = stale
+                .changed_files
+                .iter()
+                .map(|p| self.relative_path(p))
+                .collect();
+            return stale_preview_result(key, &changed_rel);
+        }
+
         let client = self.current_lsp();
-        if !tx.prepared.is_empty() {
+        if !tx.prepared.is_empty() || !tx.files_to_delete.is_empty() {
             if let Err(err) = self
-                .write_files_atomically(&tx.prepared, client.as_ref())
+                .write_files_and_deletes_atomically_with(
+                    &tx.prepared,
+                    &tx.originals,
+                    &tx.files_to_delete,
+                    client.as_ref(),
+                    ops,
+                )
                 .await
             {
                 return AgentResult::error(format!("Failed to commit '{key}': {err}"));
             }
-        }
-        for del in &tx.files_to_delete {
-            if del.exists() {
-                if let Err(err) = tokio::fs::remove_file(del).await {
-                    return AgentResult::error(format!(
-                        "Failed to remove '{}' during commit '{key}': {err}",
-                        self.relative_path(del)
-                    ));
-                }
-            }
-            self.record_modified(del);
         }
 
         let undo_id = self.store_undo_with_created(tx.label.clone(), tx.originals, tx.created_files);
@@ -221,49 +257,82 @@ impl RustWorkspaceBackend {
     pub(super) async fn undo_transaction(&self, undo_id: Option<&str>) -> AgentResult {
         let key = match undo_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(explicit) => explicit.to_string(),
-            None => match self
-                .inner
-                .last_undo_id
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-            {
-                Some(last) => last,
-                None => return AgentResult::error("No applied transaction available to undo."),
-            },
+            None => {
+                let guard = lock_or_recover(&self.inner.last_undo_id, "last_undo_id");
+                match guard.clone() {
+                    Some(last) => last,
+                    None => return AgentResult::error("No applied transaction available to undo."),
+                }
+            }
         };
 
-        let undo = self
-            .inner
-            .undo_transactions
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(&key));
+        let undo = {
+            let mut map = lock_or_recover(&self.inner.undo_transactions, "undo_transactions");
+            map.remove(&key)
+        };
         let Some(undo) = undo else {
             return AgentResult::error(format!("Unknown or already undone transaction '{key}'."));
         };
 
+        let mut existing_created = Vec::new();
+        for created in &undo.created_files {
+            match tokio::fs::try_exists(created).await {
+                Ok(true) => existing_created.push(created.clone()),
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!(
+                        "[rust-backend] undo failed checking created file '{}': {err}",
+                        created.display()
+                    );
+                    return AgentResult::error(format!(
+                        "Failed to inspect created file '{}' during undo: {err}",
+                        self.relative_path(created)
+                    ));
+                }
+            }
+        }
+
+        let mut snapshot_targets: Vec<PathBuf> =
+            undo.originals.iter().map(|(p, _)| p.clone()).collect();
+        snapshot_targets.extend(existing_created.iter().cloned());
+        let pre_undo_originals = match snapshot_disk_originals(&snapshot_targets).await {
+            Ok(s) => s,
+            Err(err) => {
+                return AgentResult::error(format!(
+                    "Failed to snapshot files before undo '{key}': {err}"
+                ));
+            }
+        };
+
         let client = self.current_lsp();
-        if !undo.originals.is_empty() {
+        if !undo.originals.is_empty() || !existing_created.is_empty() {
             if let Err(err) = self
-                .write_files_atomically(&undo.originals, client.as_ref())
+                .write_files_and_deletes_atomically(
+                    &undo.originals,
+                    &pre_undo_originals,
+                    &existing_created,
+                    client.as_ref(),
+                )
                 .await
             {
                 return AgentResult::error(format!("Failed to undo '{key}': {err}"));
             }
         }
+
         for created in &undo.created_files {
-            if created.exists() {
-                if let Err(err) = tokio::fs::remove_file(created).await {
-                    return AgentResult::error(format!(
-                        "Failed to remove created file '{}' during undo: {err}",
-                        self.relative_path(created)
-                    ));
-                }
-            }
             // Remove now-empty directory created by `split_to_dir_mod` / `move_file` (no-op if non-empty).
             if let Some(parent) = created.parent() {
-                let _ = tokio::fs::remove_dir(parent).await;
+                if let Err(err) = tokio::fs::remove_dir(parent).await {
+                    if !matches!(
+                        err.kind(),
+                        ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+                    ) {
+                        eprintln!(
+                            "[rust-backend] failed to remove empty dir '{}' during undo: {err}",
+                            parent.display()
+                        );
+                    }
+                }
             }
             self.record_modified(created);
         }
@@ -313,7 +382,8 @@ impl RustWorkspaceBackend {
     ) -> String {
         let seq = self.inner.tx_counter.fetch_add(1, Ordering::Relaxed);
         let undo_id = format!("undo:{seq:04}");
-        if let Ok(mut map) = self.inner.undo_transactions.lock() {
+        {
+            let mut map = lock_or_recover(&self.inner.undo_transactions, "undo_transactions");
             map.insert(
                 undo_id.clone(),
                 UndoTransaction {
@@ -323,7 +393,8 @@ impl RustWorkspaceBackend {
                 },
             );
         }
-        if let Ok(mut last) = self.inner.last_undo_id.lock() {
+        {
+            let mut last = lock_or_recover(&self.inner.last_undo_id, "last_undo_id");
             *last = Some(undo_id.clone());
         }
         undo_id
@@ -364,41 +435,61 @@ impl RustWorkspaceBackend {
     pub(crate) async fn write_files_atomically(
         &self,
         files: &[(PathBuf, String)],
+        originals: &[(PathBuf, String)],
         client: Option<&RustLspClient>,
     ) -> Result<(), String> {
-        let pid = std::process::id();
-        for (full_path, content) in files {
-            let seq = self.inner.tx_counter.fetch_add(1, Ordering::Relaxed);
-            let parent = full_path
-                .parent()
-                .ok_or_else(|| format!("Invalid target path '{}'", full_path.display()))?;
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| format!("create_dir_all failed for '{}': {e}", parent.display()))?;
-            let tmp_name = format!(".semantic-tmp-{pid}-{seq}");
-            let tmp_path = parent.join(tmp_name);
+        self.write_files_and_deletes_atomically(files, originals, &[], client)
+            .await
+    }
 
-            tokio::fs::write(&tmp_path, content.as_bytes())
-                .await
-                .map_err(|e| format!("write temp failed for '{}': {e}", full_path.display()))?;
+    pub(crate) async fn write_files_and_deletes_atomically(
+        &self,
+        files: &[(PathBuf, String)],
+        originals: &[(PathBuf, String)],
+        files_to_delete: &[PathBuf],
+        client: Option<&RustLspClient>,
+    ) -> Result<(), String> {
+        let mut ops = DefaultBatchFsOps;
+        self.write_files_and_deletes_atomically_with(
+            files,
+            originals,
+            files_to_delete,
+            client,
+            &mut ops,
+        )
+        .await
+    }
 
-            if let Err(rename_err) = tokio::fs::rename(&tmp_path, full_path).await {
-                // Fallback if Windows antivirus holds a momentary rename lock: direct write + remove temp.
-                let write_res = tokio::fs::write(full_path, content.as_bytes()).await;
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                if let Err(w_err) = write_res {
-                    return Err(format!(
-                        "atomic replace failed ({rename_err}); fallback write failed ({w_err})"
-                    ));
+    async fn write_files_and_deletes_atomically_with(
+        &self,
+        files: &[(PathBuf, String)],
+        originals: &[(PathBuf, String)],
+        files_to_delete: &[PathBuf],
+        client: Option<&RustLspClient>,
+        ops: &mut dyn BatchFsOps,
+    ) -> Result<(), String> {
+        let res = apply_atomic_batch_with(
+            files,
+            originals,
+            files_to_delete,
+            &self.inner.tx_counter,
+            &|p| self.relative_path(p),
+            ops,
+        )
+        .await;
+
+        for path in files.iter().map(|(p, _)| p).chain(files_to_delete.iter()) {
+            self.record_modified(path);
+            if let Some(c) = client {
+                if let Err(err) = c.sync_document(path).await {
+                    eprintln!(
+                        "[rust-backend] failed to sync '{}' to LSP: {err}",
+                        path.display()
+                    );
                 }
             }
-
-            self.record_modified(full_path);
-            if let Some(c) = client {
-                let _ = c.sync_document(full_path).await;
-            }
         }
-        Ok(())
+        res
     }
 
     pub(super) async fn count_post_edit_errors(

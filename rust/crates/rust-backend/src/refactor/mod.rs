@@ -1,5 +1,6 @@
+pub mod atomic_fs;
 mod build;
-mod tx;
+pub mod tx;
 mod verify;
 
 use std::collections::HashSet;
@@ -184,7 +185,10 @@ impl RustWorkspaceBackend {
         let diffs = self.build_compact_diffs(&originals, &prepared);
 
         if matches!(mode, "apply" | "commit") {
-            if let Err(err) = self.write_files_atomically(&prepared, Some(&client)).await {
+            if let Err(err) = self
+                .write_files_atomically(&prepared, &originals, Some(&client))
+                .await
+            {
                 return AgentResult::error(format!("Failed to apply {label}: {err}"));
             }
             let undo_id = self.store_undo(label.clone(), originals);
