@@ -2,8 +2,9 @@ use std::collections::HashSet;
 
 use tree_sitter::{Node, Parser};
 
-use super::model::{DefKind, LocalDef, LocalOcc, OccKind};
+use super::model::{DefKind, LocalDef, LocalImplTrait, LocalOcc, OccKind};
 use super::normalize::{clip_qualifier, compact_ws, is_identifier_like_literal};
+use super::resolve::{extract_csharp_string_node, find_child_kind};
 
 const KEY_METHODS_CS: &[&str] = &[
     "TryGetValue",
@@ -18,20 +19,23 @@ struct CSharpExtractor<'a> {
     bytes: &'a [u8],
     defs: Vec<LocalDef>,
     occs: Vec<LocalOcc>,
+    impl_traits: Vec<LocalImplTrait>,
     seen_type_uses: HashSet<(usize, usize, String, Option<String>)>,
 }
 
-/// Extracts C# definitions and method/constructor/property-body occurrences using `tree-sitter-c-sharp`.
-/// Returns `(defs, occs, had_parse_error)`.
-pub(super) fn extract_csharp_file(file: &str, source: &str) -> (Vec<LocalDef>, Vec<LocalOcc>, bool) {
+/// Extracts C# definitions, occurrences, and base/interface types using `tree-sitter-c-sharp`.
+pub(super) fn extract_csharp_file_full(
+    file: &str,
+    source: &str,
+) -> (Vec<LocalDef>, Vec<LocalOcc>, Vec<LocalImplTrait>, bool) {
     let mut parser = Parser::new();
     if let Err(err) = parser.set_language(&tree_sitter_c_sharp::LANGUAGE.into()) {
         eprintln!("[investigate] tree-sitter-c-sharp init failed for '{file}': {err}");
-        return (Vec::new(), Vec::new(), true);
+        return (Vec::new(), Vec::new(), Vec::new(), true);
     }
     let Some(tree) = parser.parse(source, None) else {
         eprintln!("[investigate] tree-sitter-c-sharp parse returned None for '{file}'");
-        return (Vec::new(), Vec::new(), true);
+        return (Vec::new(), Vec::new(), Vec::new(), true);
     };
 
     let root = tree.root_node();
@@ -40,10 +44,17 @@ pub(super) fn extract_csharp_file(file: &str, source: &str) -> (Vec<LocalDef>, V
         bytes: source.as_bytes(),
         defs: Vec::new(),
         occs: Vec::new(),
+        impl_traits: Vec::new(),
         seen_type_uses: HashSet::new(),
     };
     ext.collect_items(root, None);
-    (ext.defs, ext.occs, had_error)
+    (ext.defs, ext.occs, ext.impl_traits, had_error)
+}
+
+#[cfg(test)]
+pub(super) fn extract_csharp_file(file: &str, source: &str) -> (Vec<LocalDef>, Vec<LocalOcc>, bool) {
+    let (defs, occs, _, had_error) = extract_csharp_file_full(file, source);
+    (defs, occs, had_error)
 }
 
 impl<'a> CSharpExtractor<'a> {
@@ -118,6 +129,25 @@ impl<'a> CSharpExtractor<'a> {
                     });
                     if child.kind() == "record_declaration" {
                         self.collect_record_positional_params(child, &name);
+                    }
+                    if let Some(bases) = find_child_kind(child, "base_list") {
+                        let mut bc = bases.walk();
+                        for bchild in bases.named_children(&mut bc) {
+                            let ty_node = if bchild.kind() == "primary_constructor_base_type" {
+                                bchild.child_by_field_name("type").unwrap_or(bchild)
+                            } else {
+                                bchild
+                            };
+                            let (base_name, _) = self.split_csharp_type(ty_node);
+                            if !base_name.is_empty() {
+                                self.impl_traits.push(LocalImplTrait {
+                                    target_type: name.clone(),
+                                    trait_name: base_name,
+                                    line: child.start_position().row + 1,
+                                    test: false,
+                                });
+                            }
+                        }
                     }
                     if let Some(body) = child.child_by_field_name("body") {
                         self.collect_items(body, Some(&name));
@@ -715,31 +745,8 @@ impl<'a> CSharpExtractor<'a> {
     }
 
     fn extract_csharp_string(&self, node: Node<'_>) -> Option<String> {
-        let raw = self.node_text(node);
-        match node.kind() {
-            "verbatim_string_literal" => {
-                let inner = raw.strip_prefix("@\"")?.strip_suffix('"')?;
-                Some(inner.replace("\"\"", "\""))
-            }
-            "raw_string_literal" => {
-                if let Some(content) = find_child_kind(node, "raw_string_content") {
-                    return Some(self.node_text(content).to_string());
-                }
-                let trimmed = raw.trim_matches('"');
-                Some(trimmed.to_string())
-            }
-            _ => {
-                let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
-                Some(inner.to_string())
-            }
-        }
+        extract_csharp_string_node(node, self.bytes)
     }
-}
-
-fn find_child_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
-    let mut cursor = node.walk();
-    let found = node.children(&mut cursor).find(|ch| ch.kind() == kind);
-    found
 }
 
 fn is_csharp_field_write(member_node: Node<'_>) -> bool {

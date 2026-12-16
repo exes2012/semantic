@@ -474,21 +474,33 @@ async fn connect_chain_ambiguity_stop_list_heuristic_unresolved_budget_and_artif
         "expected incremental refresh to pick up new prod_source -> prod_sink call:\n{refreshed_text}"
     );
 
-    // 10. Stubbed investigation views report "not implemented yet"
-    for unimpl_view in ["shape", "compare", "timeline"] {
-        let res = hub
-            .dispatch(
-                "read",
-                json!({ "view": unimpl_view, "targets": ["a_entry"] }),
-            )
-            .await;
-        assert!(res.is_error());
-        assert!(
-            res.summary.contains("not implemented yet"),
-            "view {unimpl_view} summary={}",
-            res.summary
-        );
-    }
+    // 10. All four investigation views dispatch (no longer stubbed)
+    let shape_ok = hub
+        .dispatch(
+            "read",
+            json!({ "view": "shape", "targets": ["SessionA"] }),
+        )
+        .await;
+    assert!(!shape_ok.is_error(), "{}", shape_ok.summary);
+    assert!(!shape_ok.summary.contains("not implemented yet"));
+
+    let compare_need_two = hub
+        .dispatch(
+            "read",
+            json!({ "view": "compare", "targets": ["a_entry"] }),
+        )
+        .await;
+    assert!(compare_need_two.is_error());
+    assert!(!compare_need_two.summary.contains("not implemented yet"));
+
+    let timeline_ok = hub
+        .dispatch(
+            "read",
+            json!({ "view": "timeline", "target": "a_entry" }),
+        )
+        .await;
+    assert!(!timeline_ok.is_error(), "{}", timeline_ok.summary);
+    assert!(!timeline_ok.summary.contains("not implemented yet"));
 
     // 11. MCP read schema exposes connect/shape/compare/timeline + depth + verify (without questions)
     let schemas = tool_schemas();
@@ -802,6 +814,44 @@ async fn measure_rust_dxf_connect_views() {
         t2["indexMs"], t2["graphBuildMs"], t2["graphCached"], t2["totalMs"]
     );
     println!("=== CONNECT 2 ===\n{rendered2}\n=== END CONNECT 2 ===");
+
+    let shape_res = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "shape",
+                "targets": ["ProjectSpec", "WorkAssignmentSpec"]
+            }),
+        )
+        .await;
+    assert!(!shape_res.is_error(), "{}", shape_res.summary);
+    let ds = shape_res.data.as_ref().unwrap();
+    let ts = &ds["timings"];
+    let shape_rendered = ds["content"].as_str().unwrap();
+    println!(
+        "SHAPE_TIMINGS indexMs={} totalMs={}",
+        ts["indexMs"], ts["totalMs"]
+    );
+    println!("=== SHAPE ===\n{shape_rendered}\n=== END SHAPE ===");
+
+    let timeline_res = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "timeline",
+                "target": "handle_eval"
+            }),
+        )
+        .await;
+    assert!(!timeline_res.is_error(), "{}", timeline_res.summary);
+    let dt = timeline_res.data.as_ref().unwrap();
+    let tt = &dt["timings"];
+    let timeline_rendered = dt["content"].as_str().unwrap();
+    println!(
+        "TIMELINE_TIMINGS indexMs={} totalMs={}",
+        tt["indexMs"], tt["totalMs"]
+    );
+    println!("=== TIMELINE ===\n{timeline_rendered}\n=== END TIMELINE ===");
 
     hub.shutdown().await;
 }

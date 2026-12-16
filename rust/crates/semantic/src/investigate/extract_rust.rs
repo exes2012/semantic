@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use tree_sitter::{Node, Parser};
 
-use super::model::{DefKind, LocalDef, LocalOcc, OccKind};
+use super::model::{DefKind, LocalDef, LocalImplTrait, LocalOcc, OccKind};
 use super::normalize::compact_ws;
 
 #[derive(Clone, Copy)]
@@ -30,20 +30,24 @@ pub(super) struct RustExtractor<'a> {
     pub(super) bytes: &'a [u8],
     pub(super) defs: Vec<LocalDef>,
     pub(super) occs: Vec<LocalOcc>,
+    pub(super) impl_traits: Vec<LocalImplTrait>,
     pub(super) seen_type_uses: HashSet<(usize, usize, String, Option<String>)>,
 }
 
-/// Extracts Rust definitions and function-body occurrences using `tree-sitter-rust`.
-/// Returns `(defs, occs, had_parse_error)`.
-pub(super) fn extract_rust_file(file: &str, source: &str) -> (Vec<LocalDef>, Vec<LocalOcc>, bool) {
+/// Extracts Rust definitions, occurrences, and trait impls using `tree-sitter-rust`.
+/// Returns `(defs, occs, impl_traits, had_parse_error)`.
+pub(super) fn extract_rust_file_full(
+    file: &str,
+    source: &str,
+) -> (Vec<LocalDef>, Vec<LocalOcc>, Vec<LocalImplTrait>, bool) {
     let mut parser = Parser::new();
     if let Err(err) = parser.set_language(&tree_sitter_rust::LANGUAGE.into()) {
         eprintln!("[investigate] tree-sitter-rust init failed for '{file}': {err}");
-        return (Vec::new(), Vec::new(), true);
+        return (Vec::new(), Vec::new(), Vec::new(), true);
     }
     let Some(tree) = parser.parse(source, None) else {
         eprintln!("[investigate] tree-sitter-rust parse returned None for '{file}'");
-        return (Vec::new(), Vec::new(), true);
+        return (Vec::new(), Vec::new(), Vec::new(), true);
     };
 
     let root = tree.root_node();
@@ -52,11 +56,20 @@ pub(super) fn extract_rust_file(file: &str, source: &str) -> (Vec<LocalDef>, Vec
         bytes: source.as_bytes(),
         defs: Vec::new(),
         occs: Vec::new(),
+        impl_traits: Vec::new(),
         seen_type_uses: HashSet::new(),
     };
     let mut mod_stack = Vec::new();
     ext.collect_items(root, &mut mod_stack, None, false);
-    (ext.defs, ext.occs, had_error)
+    (ext.defs, ext.occs, ext.impl_traits, had_error)
+}
+
+/// Extracts Rust definitions and function-body occurrences using `tree-sitter-rust`.
+/// Returns `(defs, occs, had_parse_error)`.
+#[cfg(test)]
+pub(super) fn extract_rust_file(file: &str, source: &str) -> (Vec<LocalDef>, Vec<LocalOcc>, bool) {
+    let (defs, occs, _, had_error) = extract_rust_file_full(file, source);
+    (defs, occs, had_error)
 }
 
 impl<'a> RustExtractor<'a> {
@@ -208,6 +221,16 @@ impl<'a> RustExtractor<'a> {
                         .child_by_field_name("type")
                         .and_then(|n| self.extract_impl_type_name(n))
                         .unwrap_or_else(|| "<impl>".to_string());
+                    if let Some(tr_node) = child.child_by_field_name("trait") {
+                        if let Some(trait_name) = self.extract_impl_type_name(tr_node) {
+                            self.impl_traits.push(LocalImplTrait {
+                                target_type: impl_ty.clone(),
+                                trait_name,
+                                line: child.start_position().row + 1,
+                                test: item_test,
+                            });
+                        }
+                    }
                     if let Some(body) = child.child_by_field_name("body") {
                         self.collect_items(
                             body,

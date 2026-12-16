@@ -14,14 +14,14 @@ use super::artifact::{
 use super::connect_verify::{verify_call_edges, VerifySummary};
 use super::graph::{ConnectGraph, EdgeConfidence, EdgeId, EdgeKind, GraphNode, NodeId};
 use super::model::IndexStats;
+use super::resolve::{
+    format_index_footer, param_bool, param_usize, DEFAULT_BUDGET, MAX_BUDGET, MIN_BUDGET,
+};
 use super::steiner::SteinerResult;
 use super::views::LoadedWorkspaceGraph;
 
 const DEFAULT_DEPTH: usize = 4;
 const MAX_DEPTH: usize = 8;
-const DEFAULT_BUDGET: usize = 2_000;
-const MIN_BUDGET: usize = 300;
-const MAX_BUDGET: usize = 32_000;
 
 #[derive(Debug)]
 struct ConnectParams {
@@ -635,16 +635,12 @@ fn render_connect_text(
             unresolved_targets.join(", ")
         ));
     }
-    let ts_skipped = stats.skipped_by_language.get("ts").copied().unwrap_or(0);
-    tail_lines.push(format!(
-        "index: {} rust, {} csharp, {} config files; skipped: ts ({}); {} ms",
-        stats.rust_files, stats.csharp_files, stats.config_files, ts_skipped, elapsed_ms
+    tail_lines.extend(format_index_footer(
+        stats,
+        elapsed_ms,
+        artifact_handle,
+        artifact_err,
     ));
-    if let Some(handle) = artifact_handle {
-        tail_lines.push(format!("artifact: {handle}"));
-    } else if let Some(err) = artifact_err {
-        tail_lines.push(format!("artifact error: {err}"));
-    }
 
     let tail_block = tail_lines.join("\n");
     let trunc_reserve = 48usize;
@@ -685,30 +681,4 @@ fn render_connect_text(
     out.push('\n');
     out.push_str(&tail_block);
     (out, truncated)
-}
-
-fn param_usize(params: &Value, key: &str) -> Option<usize> {
-    params
-        .get(key)
-        .or_else(|| params.get("arguments").and_then(|a| a.get(key)))
-        .and_then(|v| {
-            v.as_u64()
-                .map(|n| n as usize)
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<usize>().ok()))
-        })
-}
-
-fn param_bool(params: &Value, key: &str) -> Option<bool> {
-    params
-        .get(key)
-        .or_else(|| params.get("arguments").and_then(|a| a.get(key)))
-        .and_then(|v| {
-            v.as_bool().or_else(|| {
-                v.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
-                    "true" | "1" | "yes" => Some(true),
-                    "false" | "0" | "no" => Some(false),
-                    _ => None,
-                })
-            })
-        })
 }

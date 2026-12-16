@@ -83,6 +83,16 @@ pub struct ConfigTok {
     pub kind: ConfigTokKind,
 }
 
+/// Recorded trait or base/interface implementation (`impl Trait for Type` in Rust, `: Base` in C#).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImplTrait {
+    pub target_type: String,
+    pub trait_name: String,
+    pub file: String,
+    pub line: usize,
+    pub test: bool,
+}
+
 /// Summary statistics returned by [`crate::investigate::FactIndex::refresh`] and
 /// [`crate::investigate::FactIndex::stats`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -145,6 +155,15 @@ pub(super) struct LocalOcc {
     pub test: bool,
 }
 
+/// Per-file trait/interface implementation before global file attachment.
+#[derive(Debug, Clone)]
+pub(super) struct LocalImplTrait {
+    pub target_type: String,
+    pub trait_name: String,
+    pub line: usize,
+    pub test: bool,
+}
+
 /// Cached per-file parse output stored inside `FactIndex` for incremental refreshes.
 #[derive(Debug, Clone)]
 pub(super) struct IndexedFile {
@@ -153,5 +172,6 @@ pub(super) struct IndexedFile {
     pub had_error: bool,
     pub defs: Vec<LocalDef>,
     pub occs: Vec<LocalOcc>,
+    pub impl_traits: Vec<LocalImplTrait>,
     pub config_toks: Vec<ConfigTok>,
 }

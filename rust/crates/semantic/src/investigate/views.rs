@@ -42,11 +42,34 @@ pub fn is_investigation_view(view: &str) -> bool {
 pub async fn run(view: &str, params: &Value, ctx: &WorkspaceContext) -> AgentResult {
     match view {
         "connect" => super::connect::run_connect(params, ctx).await,
-        "shape" | "compare" | "timeline" => {
-            AgentResult::error(format!("Investigation view '{view}' is not implemented yet."))
-        }
+        "shape" => super::shape::run_shape(params, ctx).await,
+        "compare" => super::compare::run_compare(params, ctx).await,
+        "timeline" => super::timeline::run_timeline(params, ctx).await,
         other => AgentResult::error(format!("Unknown investigation view '{other}'.")),
     }
+}
+
+pub(super) async fn with_workspace_index<T, F>(
+    root: &Path,
+    f: F,
+) -> Result<(T, IndexStats, u64), String>
+where
+    T: Send + 'static,
+    F: FnOnce(&FactIndex) -> T + Send + 'static,
+{
+    let entry = get_or_create_workspace_entry(root);
+    let root_buf = root.to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        let mut guard = entry.lock().unwrap_or_else(|e| e.into_inner());
+        let idx_t0 = Instant::now();
+        let stats = guard.index.refresh_checked(&root_buf)?;
+        let index_ms = idx_t0.elapsed().as_millis() as u64;
+        let out = f(&guard.index);
+        Ok((out, stats, index_ms))
+    })
+    .await
+    .map_err(|err| format!("Investigation worker task failed: {err}"))?
 }
 
 pub(super) async fn load_workspace_graph(

@@ -411,7 +411,7 @@ pub fn tool_schemas() -> Value {
         },
         {
             "name": "read",
-            "description": "Compiler-exact semantic views (implementations, callers, callees, references, signature, body, outline, skeleton, diagnostics) for Rust, C#, and TypeScript/Angular (including paired .component.html template refs), plus surgical drill-down into stored build logs ('artifact://build/<id>[:L1-L2]'). Supports include='body'|'context' directly on graph views AND parallel batch targets=[...] in 1 call. Disk-mtime-validated session dedup is ON by default (pass force=true or dedup=false to re-read unchanged files).",
+            "description": "Compiler-exact semantic views (implementations, callers, callees, references, signature, body, outline, skeleton, diagnostics) for Rust, C#, and TypeScript/Angular (including paired .component.html template refs), hub-synthesized investigation views (connect, shape, compare, timeline; with artifact://investigation/<id>[/E<n>] evidence), plus surgical drill-down into stored build logs ('artifact://build/<id>[:L1-L2]'). Supports include='body'|'context' directly on graph views, parallel batch targets=[...] in 1 call, and disk-mtime-validated session dedup (pass force=true or dedup=false to re-read unchanged files).",
             "_meta": always_load,
             "annotations": { "readOnlyHint": true },
             "inputSchema": {
@@ -421,10 +421,15 @@ pub fn tool_schemas() -> Value {
                     "targets": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Parallel batch list of targets to read in one call with a shared character budget — supports files, symbols, explicit line ranges like [\"a.rs:10-45\", \"b.rs:280-320\"], and build log slices."
+                        "description": "Parallel batch list of targets to read in one call (files, symbols, line ranges, build log slices), OR target symbols/types/functions for investigation views (connect: 2-8 symbols/keys, shape: 1-6 types, compare: 2-4 functions)."
                     },
                     "view": { "type": "string", "description": "auto | outline | skeleton | range | content | signature | body | callers | callees | references | implementations | diagnostics | members | hierarchy | impact | connect | shape | compare | timeline | '40-80'" },
-                    "include": { "type": "string", "description": "For implementations/callers/callees/references: 'body' (enclosing/impl block up to maxLines) or 'context' (+/- contextLines around each site)." },
+                    "include": { "type": "string", "description": "For implementations/callers/callees/references: 'body' (enclosing/impl block up to maxLines) or 'context' (+/- contextLines around each site); for view='compare': 'diff' (default) or 'all'; for view='shape': optional 'fields'." },
+                    "events": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional event name or kind substrings for view='timeline' (keeps matching events and their enclosing control/closure/spawn nodes)."
+                    },
                     "contextLines": { "type": "integer", "description": "Lines of surrounding context per hit when include='context' (default 3, max 15)." },
                     "maxLines": { "type": "integer", "description": "Max lines per item body when include='body' (default 35, max 150)." },
                     "workspace": ws_prop,
@@ -439,7 +444,7 @@ pub fn tool_schemas() -> Value {
                     "dedup": { "type": "boolean", "description": "Enable/disable session read dedup for this call (defaults to true; set false or SEMANTIC_SESSION_DEDUP=0 to disable)." },
                     "force": { "type": "boolean", "description": "Bypass session read dedup cache and re-read full content." },
                     "format": fmt_prop,
-                    "arguments": { "type": "object", "description": "Optional view-specific arguments ({severity, code, depth, to, include, contextLines, maxLines, excludeTests, query} — `query` filters stored build logs; `excludeTests: true` skips Rust #[cfg(test)] blocks)." }
+                    "arguments": { "type": "object", "description": "Optional view-specific arguments ({severity, code, depth, to, include, events, contextLines, maxLines, excludeTests, query} — `query` filters stored build logs; `events` filters view='timeline'; `excludeTests: true` skips Rust #[cfg(test)] blocks)." }
                 }
             }
         },

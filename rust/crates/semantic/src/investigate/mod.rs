@@ -1,4 +1,7 @@
 pub mod artifact;
+mod compare;
+mod compare_csharp;
+mod compare_rust;
 mod config_keys;
 mod connect;
 mod connect_verify;
@@ -9,7 +12,13 @@ mod graph;
 mod graph_edges;
 pub mod model;
 mod normalize;
+mod resolve;
+mod shape;
+mod shape_render;
 mod steiner;
+mod timeline;
+mod timeline_csharp;
+mod timeline_rust;
 pub mod views;
 mod walker;
 
@@ -22,11 +31,11 @@ use std::path::Path;
 use std::time::Instant;
 
 pub use model::{
-    ConfigTok, ConfigTokKind, Def, DefId, DefKind, IndexStats, Occ, OccKind,
+    ConfigTok, ConfigTokKind, Def, DefId, DefKind, ImplTrait, IndexStats, Occ, OccKind,
 };
 pub use normalize::normalize_ident;
 
-use model::{FileLang, IndexedFile, LocalDef, LocalOcc};
+use model::{FileLang, IndexedFile, LocalDef, LocalImplTrait, LocalOcc};
 use walker::WalkedFile;
 
 /// Degree threshold above which hub nodes are skipped during `connect` graph traversal unless terminal.
@@ -128,6 +137,7 @@ pub struct FactIndex {
     defs_by_name_map: HashMap<String, Vec<DefId>>,
     defs_by_qualified_map: HashMap<String, Vec<DefId>>,
     occs_by_name_map: HashMap<String, Vec<(DefId, u32)>>,
+    impl_traits_by_type: HashMap<String, Vec<ImplTrait>>,
     config_toks: Vec<ConfigTok>,
     config_by_norm: HashMap<String, Vec<usize>>,
     last_stats: IndexStats,
@@ -339,6 +349,16 @@ impl FactIndex {
         &self.occs_by_def
     }
 
+    /// Returns indexed `impl Trait for Type` (or C# base/interface) records for `type_name`.
+    pub fn impl_traits_for(&self, type_name: &str, exclude_tests: bool) -> Vec<&ImplTrait> {
+        let Some(list) = self.impl_traits_by_type.get(type_name) else {
+            return Vec::new();
+        };
+        list.iter()
+            .filter(|t| !exclude_tests || !t.test)
+            .collect()
+    }
+
     fn rebuild_tables(&mut self) {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.defs.clear();
@@ -346,6 +366,7 @@ impl FactIndex {
         self.defs_by_name_map.clear();
         self.defs_by_qualified_map.clear();
         self.occs_by_name_map.clear();
+        self.impl_traits_by_type.clear();
         self.config_toks.clear();
         self.config_by_norm.clear();
 
@@ -408,6 +429,19 @@ impl FactIndex {
                     .entry(lo.name.clone())
                     .or_default()
                     .push((enclosing_def, idx));
+            }
+
+            for lit_trait in &indexed.impl_traits {
+                self.impl_traits_by_type
+                    .entry(lit_trait.target_type.clone())
+                    .or_default()
+                    .push(ImplTrait {
+                        target_type: lit_trait.target_type.clone(),
+                        trait_name: lit_trait.trait_name.clone(),
+                        file: rel_path.clone(),
+                        line: lit_trait.line,
+                        test: lit_trait.test,
+                    });
             }
 
             for ct in &indexed.config_toks {
@@ -473,6 +507,7 @@ fn parse_single_file(wf: &WalkedFile) -> IndexedFile {
                 had_error: true,
                 defs: Vec::new(),
                 occs: Vec::new(),
+                impl_traits: Vec::new(),
                 config_toks: Vec::new(),
             };
         }
@@ -480,20 +515,23 @@ fn parse_single_file(wf: &WalkedFile) -> IndexedFile {
 
     let mut defs: Vec<LocalDef> = Vec::new();
     let mut occs: Vec<LocalOcc> = Vec::new();
+    let mut impl_traits: Vec<LocalImplTrait> = Vec::new();
     let mut config_toks: Vec<ConfigTok> = Vec::new();
     let had_error: bool;
 
     match wf.lang {
         FileLang::Rust => {
-            let (d, o, err) = extract_rust::extract_rust_file(&wf.rel_path, &source);
+            let (d, o, t, err) = extract_rust::extract_rust_file_full(&wf.rel_path, &source);
             defs = d;
             occs = o;
+            impl_traits = t;
             had_error = err;
         }
         FileLang::CSharp => {
-            let (d, o, err) = extract_csharp::extract_csharp_file(&wf.rel_path, &source);
+            let (d, o, t, err) = extract_csharp::extract_csharp_file_full(&wf.rel_path, &source);
             defs = d;
             occs = o;
+            impl_traits = t;
             had_error = err;
         }
         FileLang::Json | FileLang::Yaml | FileLang::Toml => {
@@ -509,6 +547,7 @@ fn parse_single_file(wf: &WalkedFile) -> IndexedFile {
         had_error,
         defs,
         occs,
+        impl_traits,
         config_toks,
     }
 }
