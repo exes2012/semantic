@@ -399,7 +399,7 @@ pub fn tool_schemas() -> Value {
                     "query": { "type": "string", "description": "Symbol name, text literal, regex pattern, or file name/glob (required unless queries=[...] is given)." },
                     "queries": {
                         "type": "array",
-                        "items": { "description": "Query string or {query, kind?} object to mix kinds." },
+                        "items": { "type": "string", "description": "Query string or {query, kind?} object to mix kinds." },
                         "description": "Batch list of up to 12 independent search queries (strings or {query, kind?} objects to mix symbol/text/regex/file) executed in parallel in 1 call within a shared 8.8 KB budget; omitting kind applies per-query auto routing."
                     },
                     "kind": { "type": "string", "description": "auto when omitted (classifies text/regex/declaration-keyword->symbol and falls back to wholeWord text on 0 symbol hits) | symbol | text | regex | file" },
@@ -604,11 +604,11 @@ fn refactor_arguments_schema() -> Value {
     }
     props.insert(
         "occurrence".to_string(),
-        json!({ "description": "1-based match index or 'all' when oldText appears multiple times." }),
+        json!({ "type": "string", "description": "1-based match index as a string (\"2\") or \"all\"; numbers are accepted too" }),
     );
     props.insert(
         "verify".to_string(),
-        json!({ "description": "false | 'lsp' (fast default in Rust) | 'cargo' | true (full compile check)." }),
+        json!({ "type": "string", "description": "\"lsp\" (fast default in Rust) | \"cargo\" | \"true\" | \"false\"; booleans are accepted too" }),
     );
     props.insert(
         "edits".to_string(),
@@ -622,7 +622,7 @@ fn refactor_arguments_schema() -> Value {
                     "code": { "type": "string" },
                     "oldText": { "type": "string" },
                     "newText": { "type": "string" },
-                    "occurrence": {},
+                    "occurrence": { "type": "string", "description": "1-based match index as a string (\"2\") or \"all\"; numbers are accepted too" },
                     "lineHint": { "type": "integer" },
                     "create": { "type": "boolean" },
                     "overwrite": { "type": "boolean" }
@@ -635,4 +635,108 @@ fn refactor_arguments_schema() -> Value {
         "description": "Operation arguments: for edit: {code, position?: 'add_member'|'replace'|'insert_before'|'insert_after'|'create', oldText?, newText?, occurrence?, lineHint?, create?: false, overwrite?: false, namespace?, registerMod?: true, pubMod?: true, edits?: [{target?, position?, code?, oldText?, newText?, occurrence?, lineHint?, create?}], autoImport?: true, format?: false, verify?: true|'lsp'|'cargo'|false, verifyTimeoutSec?: 22}; for move_items/extract_module: {to, items?: [..], ranges?: [..], visibility?: 'pub(super)'|'pub(crate)'|'pub'|'private', copyImports?: true, reExport?: false, updateReferences?: true}; for rename: {newName}; for move_file: {to, rewriteUseFrom?, rewriteUseTo?}; for delete_file: {force?: false}; for rewrite_use_path: {from, to, scope?}; for change_signature: {declaration}.",
         "properties": Value::Object(props)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tool_schemas;
+    use serde_json::Value;
+
+    /// Gemini FunctionDeclaration rejects schemas with missing `type`, union/ref combinators
+    /// (`anyOf`/`oneOf`/`allOf`/`$ref`), or open-ended `additionalProperties: {}`.
+    fn assert_gemini_compatible_schema(path: &str, schema: &Value) {
+        let obj = schema
+            .as_object()
+            .unwrap_or_else(|| panic!("{path}: schema node must be an object, got {schema}"));
+
+        for forbidden in [
+            "anyOf",
+            "oneOf",
+            "allOf",
+            "$ref",
+            "$schema",
+            "not",
+            "additionalProperties",
+        ] {
+            assert!(
+                !obj.contains_key(forbidden),
+                "{path}: forbidden Gemini JSON-schema keyword '{forbidden}' in {schema}"
+            );
+        }
+
+        let ty = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("{path}: schema node lacks string 'type': {schema}"));
+        assert!(
+            matches!(
+                ty,
+                "string" | "integer" | "number" | "boolean" | "array" | "object"
+            ),
+            "{path}: unexpected schema type '{ty}'"
+        );
+
+        if ty == "array" {
+            let items = obj
+                .get("items")
+                .unwrap_or_else(|| panic!("{path}: array schema lacks 'items': {schema}"));
+            assert_gemini_compatible_schema(&format!("{path}.items"), items);
+        }
+
+        if ty == "object" {
+            if let Some(props_val) = obj.get("properties") {
+                let props = props_val
+                    .as_object()
+                    .unwrap_or_else(|| panic!("{path}.properties must be an object"));
+                for (name, prop_schema) in props {
+                    assert_gemini_compatible_schema(
+                        &format!("{path}.properties.{name}"),
+                        prop_schema,
+                    );
+                }
+                if let Some(req_val) = obj.get("required") {
+                    let req = req_val
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{path}.required must be an array"));
+                    for key in req {
+                        let k = key
+                            .as_str()
+                            .unwrap_or_else(|| panic!("{path}.required entry must be a string"));
+                        assert!(
+                            props.contains_key(k),
+                            "{path}.required references missing property '{k}'"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_tool_schemas_have_explicit_types_and_no_gemini_rejected_forms() {
+        let tools_val = tool_schemas();
+        let tools = tools_val.as_array().expect("tool_schemas must be an array");
+        assert_eq!(tools.len(), 8);
+
+        for tool in tools {
+            let name = tool["name"].as_str().expect("tool name");
+            let input_schema = &tool["inputSchema"];
+            assert_gemini_compatible_schema(&format!("{name}.inputSchema"), input_schema);
+        }
+
+        let search = tools.iter().find(|t| t["name"] == "search").unwrap();
+        assert_eq!(
+            search["inputSchema"]["properties"]["queries"]["items"]["type"],
+            "string"
+        );
+
+        let refactor = tools.iter().find(|t| t["name"] == "refactor").unwrap();
+        let ref_args = &refactor["inputSchema"]["properties"]["arguments"]["properties"];
+        assert_eq!(ref_args["occurrence"]["type"], "string");
+        assert_eq!(ref_args["verify"]["type"], "string");
+        assert_eq!(
+            ref_args["edits"]["items"]["properties"]["occurrence"]["type"],
+            "string"
+        );
+    }
 }

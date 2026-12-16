@@ -18,7 +18,10 @@ pub(super) fn parse_verify_timeout_secs(params: &Value) -> u64 {
     params
         .get("verifyTimeoutSec")
         .or_else(|| params.get("arguments").and_then(|a| a.get("verifyTimeoutSec")))
-        .and_then(Value::as_u64)
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
         .map(|s| s.clamp(5, 120))
         .unwrap_or(DEFAULT_VERIFY_TIMEOUT_SECS)
 }

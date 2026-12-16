@@ -591,3 +591,136 @@ async fn wave10_backend_parity_ts_selectors_csharp_unsupported_arg_and_capabilit
 
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn wave11_string_encoded_occurrence_and_verify_match_typed_behavior() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"w11_str_scalars\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let lib_rs = root.join("src/lib.rs");
+    fs::write(
+        &lib_rs,
+        "pub fn first() -> i32 {\n    42\n}\n\npub fn second() -> i32 {\n    42\n}\n",
+    )
+    .unwrap();
+
+    let hub = Hub::discover(Some(root), None).unwrap();
+
+    // 1. Hub-level apply edit with stringified `occurrence: "2"`, `verify: "false"`, `autoImport: "false"`.
+    let rpc = handle_tool_call_with_cache(
+        &hub,
+        None,
+        json!(1),
+        json!({
+            "name": "refactor",
+            "arguments": {
+                "operation": "edit",
+                "target": "src/lib.rs",
+                "mode": "apply",
+                "format": "json",
+                "arguments": {
+                    "oldText": "    42",
+                    "newText": "    99",
+                    "occurrence": "2",
+                    "verify": "false",
+                    "autoImport": "false"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(rpc["result"]["isError"], false, "unexpected error: {rpc}");
+    let payload: serde_json::Value =
+        serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["data"]["verifyMode"], "none");
+    assert!(
+        payload["data"].get("bgVerifyScheduled").is_none(),
+        "verify='false' must not schedule background cargo check: {payload}"
+    );
+    let after_second = fs::read_to_string(&lib_rs).unwrap();
+    assert_eq!(
+        after_second,
+        "pub fn first() -> i32 {\n    42\n}\n\npub fn second() -> i32 {\n    99\n}\n"
+    );
+
+    // 2. Compare typed vs stringified `lineHint` & batch `edits[i].occurrence` in preview.
+    let typed_preview = hub
+        .dispatch(
+            "refactor",
+            json!({
+                "operation": "edit",
+                "target": "src/lib.rs",
+                "mode": "preview",
+                "arguments": {
+                    "oldText": "i32",
+                    "newText": "i64",
+                    "lineHint": 5,
+                    "verify": false
+                }
+            }),
+        )
+        .await;
+    let str_preview = hub
+        .dispatch(
+            "refactor",
+            json!({
+                "operation": "edit",
+                "target": "src/lib.rs",
+                "mode": "preview",
+                "arguments": {
+                    "oldText": "i32",
+                    "newText": "i64",
+                    "lineHint": "5",
+                    "verify": "false"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(typed_preview.status, "ok");
+    assert_eq!(str_preview.status, "ok");
+    let typed_diffs = typed_preview.data.as_ref().unwrap()["diffs"]
+        .as_array()
+        .expect("preview diffs array");
+    assert!(!typed_diffs.is_empty());
+    assert_eq!(
+        typed_diffs,
+        str_preview.data.as_ref().unwrap()["diffs"]
+            .as_array()
+            .expect("string preview diffs array")
+    );
+    assert!(
+        typed_diffs[0].to_string().contains("pub fn second() -> i64"),
+        "expected lineHint=5 to select second(): {typed_diffs:?}"
+    );
+
+    let batch_str = hub
+        .dispatch(
+            "refactor",
+            json!({
+                "operation": "edit",
+                "mode": "preview",
+                "arguments": {
+                    "verify": "false",
+                    "edits": [
+                        { "target": "src/lib.rs", "oldText": "i32", "newText": "i64", "occurrence": "1" }
+                    ]
+                }
+            }),
+        )
+        .await;
+    assert_eq!(batch_str.status, "ok", "batch string occurrence failed: {}", batch_str.summary);
+    let batch_diffs = batch_str.data.as_ref().unwrap()["diffs"]
+        .as_array()
+        .expect("batch diffs array");
+    assert!(
+        batch_diffs[0].to_string().contains("pub fn first() -> i64"),
+        "expected occurrence='1' to patch first(): {batch_diffs:?}"
+    );
+
+    hub.shutdown().await;
+}

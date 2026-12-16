@@ -101,11 +101,10 @@ impl SessionWorkingSet {
             .remove("session")
             .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
             .filter(|s| !s.is_empty());
-        let explicit_dedup = map.remove("dedup").and_then(|v| v.as_bool());
+        let explicit_dedup = map.remove("dedup").and_then(|v| value_as_bool(&v));
         let force = map
             .remove("force")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+            .is_some_and(|v| value_as_bool(&v) == Some(true));
 
         // Enabled by default for the MCP session; opt out with `dedup: false`, `force: true`,
         // or `SEMANTIC_SESSION_DEDUP=0|false|off`.
@@ -163,7 +162,7 @@ impl SessionWorkingSet {
         // `handle_read_batch`, `rust-backend/src/reads.rs::handle_read`, `RpcDispatcher.cs::BuildReadRequest`).
         let budget = map
             .get("budget")
-            .and_then(Value::as_u64)
+            .and_then(value_as_u64)
             .map(|n| n.to_string())
             .unwrap_or_default();
         // `include`/`maxLines`/`contextLines`/`depth`: `arguments` first, then top-level
@@ -389,17 +388,32 @@ fn file_stamp(path: &Path) -> Option<(u128, u64)> {
     Some((mtime_ns, meta.len()))
 }
 
+fn value_as_u64(val: &Value) -> Option<u64> {
+    val.as_u64()
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn value_as_bool(val: &Value) -> Option<bool> {
+    val.as_bool().or_else(|| {
+        val.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" | "none" | "off" => Some(false),
+            _ => None,
+        })
+    })
+}
+
 fn param_u64_top_or_args(map: &serde_json::Map<String, Value>, key: &str) -> Option<u64> {
     map.get(key)
         .or_else(|| map.get("arguments").and_then(|a| a.get(key)))
-        .and_then(Value::as_u64)
+        .and_then(value_as_u64)
 }
 
 fn param_u64_args_or_top(map: &serde_json::Map<String, Value>, key: &str) -> Option<u64> {
     map.get("arguments")
         .and_then(|a| a.get(key))
-        .and_then(Value::as_u64)
-        .or_else(|| map.get(key).and_then(Value::as_u64))
+        .and_then(value_as_u64)
+        .or_else(|| map.get(key).and_then(value_as_u64))
 }
 
 fn param_str_args_or_top(map: &serde_json::Map<String, Value>, key: &str) -> Option<String> {

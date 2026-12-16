@@ -87,7 +87,10 @@ fn parse_line_hint(obj: &Value) -> Option<usize> {
             obj.get("arguments")
                 .and_then(|a| a.get("lineHint").or_else(|| a.get("line_hint")))
         })
-        .and_then(Value::as_u64)
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
         .filter(|&n| n >= 1)
         .map(|n| n as usize)
 }

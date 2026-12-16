@@ -305,7 +305,10 @@ pub(crate) fn get_usize(params: &Value, key: &str) -> Option<usize> {
     params
         .get(key)
         .or_else(|| params.get("arguments").and_then(|a| a.get(key)))
-        .and_then(Value::as_u64)
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
         .map(|n| n as usize)
 }
 
@@ -317,7 +320,7 @@ pub(crate) fn get_bool(params: &Value, key: &str, default: bool) -> bool {
         Some(Value::Bool(b)) => *b,
         Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" => true,
-            "false" | "0" | "no" => false,
+            "false" | "0" | "no" | "none" | "off" => false,
             _ => default,
         },
         _ => default,

@@ -1669,25 +1669,40 @@ pub(crate) fn get_arg_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
         .or_else(|| params.get(key).and_then(Value::as_str))
 }
 
+fn value_as_usize(val: &Value) -> Option<usize> {
+    val.as_u64()
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        .map(|v| v as usize)
+}
+
+fn value_as_bool(val: &Value) -> Option<bool> {
+    val.as_bool().or_else(|| {
+        val.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" | "none" | "off" => Some(false),
+            _ => None,
+        })
+    })
+}
+
 pub(crate) fn get_usize(params: &Value, key: &str) -> Option<usize> {
-    params.get(key).and_then(Value::as_u64).map(|v| v as usize)
+    params.get(key).and_then(value_as_usize)
 }
 
 pub(crate) fn get_arg_usize(params: &Value, key: &str) -> Option<usize> {
     params
         .get("arguments")
         .and_then(|a| a.get(key))
-        .and_then(Value::as_u64)
-        .or_else(|| params.get(key).and_then(Value::as_u64))
-        .map(|v| v as usize)
+        .and_then(value_as_usize)
+        .or_else(|| params.get(key).and_then(value_as_usize))
 }
 
 pub(crate) fn get_arg_bool(params: &Value, key: &str) -> Option<bool> {
     params
         .get("arguments")
         .and_then(|a| a.get(key))
-        .and_then(Value::as_bool)
-        .or_else(|| params.get(key).and_then(Value::as_bool))
+        .and_then(value_as_bool)
+        .or_else(|| params.get(key).and_then(value_as_bool))
 }
 
 pub(crate) fn get_arg_string_set(params: &Value, key: &str) -> Option<HashSet<String>> {

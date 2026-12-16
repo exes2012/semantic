@@ -173,7 +173,7 @@ pub(super) fn parse_verify_mode(params: &Value) -> VerifyMode {
         Some(Value::Bool(true)) => VerifyMode::Full,
         Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
             "false" | "0" | "no" | "none" | "off" => VerifyMode::None,
-            "lsp" | "fast" | "lsp-only" => VerifyMode::LspOnly,
+            "lsp" | "fast" | "lsp-only" | "semantic" => VerifyMode::LspOnly,
             "cargo" | "full" | "true" | "1" | "yes" => VerifyMode::Full,
             _ => VerifyMode::LspOnly,
         },

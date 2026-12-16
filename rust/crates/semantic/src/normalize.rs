@@ -7,6 +7,7 @@
 //!    and `arguments.target` / `path` / `file` hoisting for `refactor(operation="edit")`.
 //! 4. Single-colon file+symbol syntax (`path/foo.rs:my_fn`) instead of double-colon (`path/foo.rs::my_fn`).
 
+mod coerce;
 mod edit_shapes;
 mod question_shapes;
 mod rename_hint;
@@ -215,6 +216,10 @@ fn normalize_inner(
             }
         }
     }
+
+    // 6. Coerce string-encoded scalars (`"12"` -> `12`, `"true"` -> `true`, `"2"` -> `2`,
+    //    `verify` modes, stringified `search.queries` items) into canonical JSON types.
+    coerce::coerce_tool_scalar_types(&tool, map);
 
     Ok(())
 }
@@ -566,5 +571,104 @@ mod tests {
         assert!(arr[1].get("targets").is_none());
         assert_eq!(arr[2]["view"], "shape");
         assert_eq!(arr[2]["targets"], json!(["MyType"]));
+    }
+
+    #[test]
+    fn coerces_string_encoded_scalars_into_canonical_json_types() {
+        let mut edit_p = json!({
+            "operation": "edit",
+            "target": "src/lib.rs",
+            "mode": "apply",
+            "format": "json",
+            "arguments": {
+                "oldText": "a",
+                "newText": "b",
+                "occurrence": "2",
+                "lineHint": "12",
+                "verify": "false",
+                "verifyTimeoutSec": "15",
+                "autoImport": "true",
+                "format": "false",
+                "edits": [
+                    { "target": "src/a.rs", "oldText": "x", "newText": "y", "occurrence": "ALL", "lineHint": "7", "create": "false", "overwrite": "true" }
+                ]
+            }
+        });
+        normalize_and_validate_tool_arguments("refactor", &mut edit_p).unwrap();
+        assert_eq!(edit_p["format"], "json");
+        assert_eq!(edit_p["arguments"]["occurrence"], 2);
+        assert_eq!(edit_p["arguments"]["lineHint"], 12);
+        assert_eq!(edit_p["arguments"]["verify"], false);
+        assert_eq!(edit_p["arguments"]["verifyTimeoutSec"], 15);
+        assert_eq!(edit_p["arguments"]["autoImport"], true);
+        assert_eq!(edit_p["arguments"]["format"], false);
+        assert_eq!(edit_p["arguments"]["edits"][0]["occurrence"], "all");
+        assert_eq!(edit_p["arguments"]["edits"][0]["lineHint"], 7);
+        assert_eq!(edit_p["arguments"]["edits"][0]["create"], false);
+        assert_eq!(edit_p["arguments"]["edits"][0]["overwrite"], true);
+
+        for (raw, expected) in [
+            (json!("true"), json!(true)),
+            (json!("false"), json!(false)),
+            (json!("none"), json!(false)),
+            (json!("off"), json!(false)),
+            (json!("LSP"), json!("lsp")),
+            (json!("cargo"), json!("cargo")),
+            (json!("Semantic"), json!("semantic")),
+            (json!(true), json!(true)),
+            (json!(false), json!(false)),
+        ] {
+            let mut p = json!({ "operation": "edit", "target": "src/lib.rs", "arguments": { "oldText": "a", "newText": "b", "verify": raw } });
+            normalize_and_validate_tool_arguments("refactor", &mut p).unwrap();
+            assert_eq!(p["arguments"]["verify"], expected);
+        }
+
+        let mut read_p = json!({
+            "target": "src/lib.rs",
+            "depth": "3",
+            "budget": "4096",
+            "limit": "25",
+            "offset": "10",
+            "startLine": "1",
+            "endLine": "50",
+            "contextLines": "4",
+            "maxLines": "80",
+            "dedup": "false",
+            "force": "true",
+            "verify": "true",
+            "excludeTests": "true",
+            "questions": [
+                { "id": "q1", "view": "connect", "targets": ["a", "b"], "depth": "5", "verify": "true", "excludeTests": "false" }
+            ]
+        });
+        normalize_and_validate_tool_arguments("read", &mut read_p).unwrap();
+        assert_eq!(read_p["depth"], 3);
+        assert_eq!(read_p["budget"], 4096);
+        assert_eq!(read_p["limit"], 25);
+        assert_eq!(read_p["offset"], 10);
+        assert_eq!(read_p["startLine"], 1);
+        assert_eq!(read_p["endLine"], 50);
+        assert_eq!(read_p["contextLines"], 4);
+        assert_eq!(read_p["maxLines"], 80);
+        assert_eq!(read_p["dedup"], false);
+        assert_eq!(read_p["force"], true);
+        assert_eq!(read_p["verify"], true);
+        assert_eq!(read_p["excludeTests"], true);
+        assert_eq!(read_p["questions"][0]["depth"], 5);
+        assert_eq!(read_p["questions"][0]["verify"], true);
+        assert_eq!(read_p["questions"][0]["excludeTests"], false);
+
+        let mut search_p = json!({
+            "queries": ["plain_ident", "{\"query\":\"foo\",\"kind\":\"symbol\"}"],
+            "limit": "15",
+            "offset": "5",
+            "budget": "8000"
+        });
+        normalize_and_validate_tool_arguments("search", &mut search_p).unwrap();
+        assert_eq!(search_p["limit"], 15);
+        assert_eq!(search_p["offset"], 5);
+        assert_eq!(search_p["budget"], 8000);
+        assert_eq!(search_p["queries"][0], "plain_ident");
+        assert_eq!(search_p["queries"][1], json!({"query": "foo", "kind": "symbol"}));
     }
 }

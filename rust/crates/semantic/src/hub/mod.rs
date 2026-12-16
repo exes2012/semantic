@@ -517,6 +517,9 @@ impl Hub {
         if !params.is_object() {
             return None;
         }
+        let mut normalized = params.clone();
+        crate::normalize::normalize_tool_arguments(tool, &mut normalized);
+        let params = &normalized;
         let tool_lower = tool.to_ascii_lowercase();
         match tool_lower.as_str() {
             "workspace" => {
