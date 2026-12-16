@@ -10,21 +10,24 @@ use super::plan::contains_whole_word_ident;
 
 /// One flattened import leaf extracted from a Rust `use_declaration` AST node.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct FlatUseEntry {
-    pub path_segs: Vec<String>,
-    pub alias: Option<String>,
-    pub is_wildcard: bool,
+pub(crate) struct FlatUseEntry {
+    pub(crate) path_segs: Vec<String>,
+    pub(crate) alias: Option<String>,
+    pub(crate) is_wildcard: bool,
 }
 
 impl FlatUseEntry {
-    pub(super) fn binding_name(&self) -> String {
+    pub(crate) fn binding_name(&self) -> String {
         if let Some(ref a) = self.alias {
             return a.clone();
+        }
+        if self.path_segs.last().is_some_and(|s| s == "self") && self.path_segs.len() >= 2 {
+            return self.path_segs[self.path_segs.len() - 2].clone();
         }
         self.path_segs.last().cloned().unwrap_or_default()
     }
 
-    pub(super) fn format_path(&self) -> String {
+    pub(crate) fn format_path(&self) -> String {
         let mut p = if self.is_wildcard {
             if self.path_segs.is_empty() {
                 "*".to_string()
@@ -46,17 +49,17 @@ impl FlatUseEntry {
 
 /// Byte span and parsed AST metadata for one `use_declaration` statement.
 #[derive(Debug, Clone)]
-pub(super) struct UseDeclSpan {
-    pub full_start: usize,
-    pub end: usize,
-    pub indent: String,
-    pub attrs_prefix: String,
-    pub vis_prefix: String,
-    pub entries: Vec<FlatUseEntry>,
+pub(crate) struct UseDeclSpan {
+    pub(crate) full_start: usize,
+    pub(crate) end: usize,
+    pub(crate) indent: String,
+    pub(crate) attrs_prefix: String,
+    pub(crate) vis_prefix: String,
+    pub(crate) entries: Vec<FlatUseEntry>,
 }
 
 /// Parses a single `use` snippet and returns all flattened entries (reused by `conflicts.rs`).
-pub(super) fn collect_flat_use_entries_in_snippet(snippet: &str) -> Vec<FlatUseEntry> {
+pub(crate) fn collect_flat_use_entries_in_snippet(snippet: &str) -> Vec<FlatUseEntry> {
     let mut parser = tree_sitter::Parser::new();
     let lang: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
     if parser.set_language(&lang).is_err() {
@@ -85,7 +88,17 @@ pub(super) fn collect_flat_use_entries_in_snippet(snippet: &str) -> Vec<FlatUseE
 
 /// Collects all `use_declaration` spans in a Rust source file (top-level, inside `mod {}`,
 /// and inside functions/impls).
-pub(super) fn collect_use_declarations(source: &str) -> Vec<UseDeclSpan> {
+pub(crate) fn collect_use_declarations(source: &str) -> Vec<UseDeclSpan> {
+    collect_use_declarations_impl(source, true)
+}
+
+/// Collects ONLY top-level `use_declaration` spans in a Rust source file (excluding nested
+/// `mod tests {}` or function bodies).
+pub(crate) fn collect_top_level_use_declarations(source: &str) -> Vec<UseDeclSpan> {
+    collect_use_declarations_impl(source, false)
+}
+
+fn collect_use_declarations_impl(source: &str, recurse: bool) -> Vec<UseDeclSpan> {
     let mut parser = tree_sitter::Parser::new();
     let lang: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
     if parser.set_language(&lang).is_err() {
@@ -96,7 +109,7 @@ pub(super) fn collect_use_declarations(source: &str) -> Vec<UseDeclSpan> {
     };
     let bytes = source.as_bytes();
     let mut result = Vec::new();
-    collect_use_decls_in_container(tree.root_node(), source, bytes, &mut result);
+    collect_use_decls_in_container(tree.root_node(), source, bytes, recurse, &mut result);
     result.sort_by_key(|d| d.full_start);
     result
 }
@@ -104,7 +117,7 @@ pub(super) fn collect_use_declarations(source: &str) -> Vec<UseDeclSpan> {
 /// Rewrites one `UseDeclSpan` if any entry matches `(src_segs, moved)` or a glob `src_segs::*`
 /// covers symbols referenced in `body_without_uses`. Returns `None` if untouched.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn rewrite_use_declaration(
+pub(crate) fn rewrite_use_declaration(
     decl: &UseDeclSpan,
     src_segs: &[String],
     dst_segs: &[String],
@@ -234,6 +247,7 @@ fn collect_use_decls_in_container(
     container: tree_sitter::Node<'_>,
     source: &str,
     bytes: &[u8],
+    recurse: bool,
     out: &mut Vec<UseDeclSpan>,
 ) {
     let mut cursor = container.walk();
@@ -290,11 +304,11 @@ fn collect_use_decls_in_container(
         }
 
         pending_attrs.clear();
-        if matches!(kind, "mod_item" | "function_item" | "impl_item") {
+        if recurse && matches!(kind, "mod_item" | "function_item" | "impl_item") {
             let mut c = node.walk();
             for ch in node.children(&mut c) {
                 if matches!(ch.kind(), "declaration_list" | "block") {
-                    collect_use_decls_in_container(ch, source, bytes, out);
+                    collect_use_decls_in_container(ch, source, bytes, recurse, out);
                 }
             }
         }

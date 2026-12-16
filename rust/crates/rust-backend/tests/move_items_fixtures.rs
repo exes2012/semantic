@@ -77,6 +77,26 @@ impl MoveFixture {
     fn exists(&self, rel: &str) -> bool {
         self.root.join(rel).exists()
     }
+
+    fn assert_cargo_check_deny_warnings(&self, label: &str) {
+        let out = Command::new("cargo")
+            .args(["check", "--all-targets"])
+            .env(
+                "CARGO_TARGET_DIR",
+                std::env::temp_dir().join("semantic-fixture-shared-target"),
+            )
+            .env("RUSTFLAGS", "-D warnings")
+            .current_dir(&self.root)
+            .output()
+            .expect("cargo check -D warnings must launch");
+        assert!(
+            out.status.success(),
+            "[{label}] cargo check -D warnings FAILED (exit {:?}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
 }
 
 impl Drop for MoveFixture {
@@ -353,4 +373,158 @@ async fn move_items_struct_and_impl_with_super_relative_caller_rewrite() {
         fx.read("src/sub/c.rs")
     );
     fx.assert_cargo_check_passes("fx4 after move_items");
+}
+
+#[tokio::test]
+async fn move_items_non_delegated_honors_explicit_visibility_and_prunes_grouped_use() {
+    let types_rs = "pub struct KeepType;\npub struct MovedType;\n";
+    let alpha_rs = "\
+use crate::types::{KeepType, MovedType};
+
+pub fn already_pub() -> i32 {
+    1
+}
+
+fn priv_called_by_alpha() -> i32 {
+    priv_unreferenced_helper() + 1
+}
+
+fn priv_unreferenced_helper() -> i32 {
+    let _ = MovedType;
+    41
+}
+
+pub fn keep_alpha() -> usize {
+    let _ = KeepType;
+    priv_called_by_alpha() as usize
+}
+";
+    let beta_rs = "pub fn beta_base() -> i32 { 0 }\n";
+    let lib_rs = "pub mod alpha;\npub mod beta;\npub mod types;\n";
+
+    let fx = MoveFixture::new(
+        "fx_explicit_vis",
+        &[
+            ("src/lib.rs", lib_rs),
+            ("src/types.rs", types_rs),
+            ("src/alpha.rs", alpha_rs),
+            ("src/beta.rs", beta_rs),
+        ],
+    );
+    fx.assert_cargo_check_deny_warnings("fx_explicit_vis pre");
+    let backend = fx.backend();
+
+    // Preview must report visibility + removed imports without touching disk.
+    let preview = backend
+        .handle_tool(
+            "refactor",
+            json!({
+                "operation": "move_items",
+                "target": "src/alpha.rs",
+                "mode": "preview",
+                "arguments": {
+                    "to": "src/beta.rs",
+                    "items": ["already_pub", "priv_called_by_alpha", "priv_unreferenced_helper"],
+                    "visibility": "pub(super)"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(preview.status, "ok", "preview failed: {}", preview.summary);
+    assert_eq!(fx.read("src/alpha.rs"), alpha_rs);
+    assert_eq!(fx.read("src/beta.rs"), beta_rs);
+    let pdata = preview.data.as_ref().unwrap();
+    let pdiffs = serde_json::to_string(&pdata["diffs"]).unwrap();
+    assert!(
+        pdiffs.contains("pub(super) fn priv_unreferenced_helper")
+            && pdiffs.contains("pub(super) fn priv_called_by_alpha")
+            && pdiffs.contains("pub fn already_pub")
+            && pdiffs.contains("use crate::types::KeepType;"),
+        "preview diffs must show visibility and pruned grouped use:\n{pdiffs}"
+    );
+
+    // Apply on non-delegated existing-destination path with visibility='pub(super)'.
+    let res = backend
+        .handle_tool(
+            "refactor",
+            json!({
+                "operation": "move_items",
+                "target": "src/alpha.rs",
+                "mode": "apply",
+                "arguments": {
+                    "to": "src/beta.rs",
+                    "items": ["already_pub", "priv_called_by_alpha", "priv_unreferenced_helper"],
+                    "visibility": "pub(super)"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(res.status, "ok", "apply failed: {}", res.summary);
+    let data = res.data.as_ref().unwrap();
+
+    let beta_after = fx.read("src/beta.rs");
+    assert!(
+        beta_after.contains("pub fn already_pub()")
+            && !beta_after.contains("pub(super) fn already_pub")
+            && beta_after.contains("pub(super) fn priv_called_by_alpha()")
+            && beta_after.contains("pub(super) fn priv_unreferenced_helper()")
+            && beta_after.contains("use crate::types::MovedType;"),
+        "beta.rs must never lower pub, must promote private items to pub(super), and import MovedType:\n{beta_after}"
+    );
+
+    let alpha_after = fx.read("src/alpha.rs");
+    assert!(
+        alpha_after.contains("use crate::types::KeepType;")
+            && !alpha_after.contains("use crate::types::{KeepType, MovedType};")
+            && alpha_after.contains("use crate::beta::priv_called_by_alpha;")
+            && !alpha_after.contains("priv_unreferenced_helper"),
+        "alpha.rs must prune MovedType leaving KeepType and import only priv_called_by_alpha:\n{alpha_after}"
+    );
+
+    let promo = data["promotedVisibility"].as_array().unwrap();
+    assert_eq!(promo.len(), 2, "expected 2 promoted fns (never already_pub): {promo:?}");
+    let removed = data["removedImports"].as_array().unwrap();
+    assert_eq!(removed, &vec![json!("crate::types::MovedType")]);
+
+    fx.assert_cargo_check_deny_warnings("fx_explicit_vis after apply");
+}
+
+#[tokio::test]
+async fn move_items_delegated_child_and_new_sibling_pub_crate_visibility() {
+    let a_rs = "use std::collections::HashSet;\n\n#[allow(dead_code)]\nfn priv_leaf() -> HashSet<i32> { HashSet::new() }\npub fn stay() -> i32 { 1 }\n";
+    let fx = MoveFixture::new(
+        "fx_vis_crate",
+        &[
+            ("src/lib.rs", "pub mod a;\n"),
+            ("src/a.rs", a_rs),
+        ],
+    );
+    fx.assert_cargo_check_deny_warnings("fx_vis_crate pre");
+    let backend = fx.backend();
+
+    // Non-delegated new sibling (`src/a.rs` -> `src/b.rs`) with visibility='pub(crate)'.
+    let res = backend
+        .handle_tool(
+            "refactor",
+            json!({
+                "operation": "move_items",
+                "target": "src/a.rs",
+                "mode": "apply",
+                "arguments": {
+                    "to": "src/b.rs",
+                    "items": ["priv_leaf"],
+                    "visibility": "pub(crate)"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(res.status, "ok", "new sibling pub(crate) failed: {}", res.summary);
+    let b_after = fx.read("src/b.rs");
+    assert!(
+        b_after.contains("pub(crate) fn priv_leaf()")
+            && b_after.contains("use std::collections::HashSet;"),
+        "b.rs must promote unreferenced private fn to requested pub(crate):\n{b_after}"
+    );
+    assert!(!fx.read("src/a.rs").contains("HashSet"));
+    fx.assert_cargo_check_deny_warnings("fx_vis_crate after apply");
 }

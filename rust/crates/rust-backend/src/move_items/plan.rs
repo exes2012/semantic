@@ -9,15 +9,15 @@ use crate::extract_module::{parse_top_level_rust_items, TopItem};
 
 /// Private helper remaining in the source module referenced by a moved item.
 #[derive(Debug, Clone)]
-pub(super) struct PrivateDependency {
-    pub moved_item: String,
-    pub helper_name: String,
-    pub helper_kind: String,
-    pub helper_line: usize,
+pub(crate) struct PrivateDependency {
+    pub(crate) moved_item: String,
+    pub(crate) helper_name: String,
+    pub(crate) helper_kind: String,
+    pub(crate) helper_line: usize,
 }
 
 impl PrivateDependency {
-    pub(super) fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         json!({
             "movedItem": self.moved_item,
             "helper": self.helper_name,
@@ -29,7 +29,7 @@ impl PrivateDependency {
 
 /// Checks whether moving `selected` into a non-child destination breaks access to private
 /// (`visibility == ""`) items that remain in `src_path`.
-pub(super) fn find_private_helper_dependencies(
+pub(crate) fn find_private_helper_dependencies(
     src_content: &str,
     selected: &[&TopItem],
     remaining_items: &[&TopItem],
@@ -76,7 +76,7 @@ pub(super) fn find_private_helper_dependencies(
 
 /// Warns when moving an `impl Type` block out of the file where `struct/enum Type` remains
 /// into a non-child module (loses access to private fields of `Type`).
-pub(super) fn find_sibling_impl_warnings(
+pub(crate) fn find_sibling_impl_warnings(
     selected: &[&TopItem],
     remaining_items: &[&TopItem],
     src_rel: &str,
@@ -186,7 +186,7 @@ pub(super) fn check_external_module_visibility(
 /// - Binary crate root (`main.rs`) always defaults to `mod` (matching idiomatic Rust binaries).
 /// - Otherwise mirrors existing sibling `mod` declarations in `parent_orig` (`mod` if all existing
 ///   siblings are private, `pub mod` otherwise).
-pub(super) fn infer_new_mod_is_pub(
+pub(crate) fn infer_new_mod_is_pub(
     parent_mod: &Path,
     parent_orig: &str,
     explicit_visibility: Option<&str>,
@@ -212,26 +212,12 @@ pub(super) fn infer_new_mod_is_pub(
     true
 }
 
-/// Computes minimal cross-module visibility needed so `src_mod_segs` can call an item moved to
-/// `dst_mod_segs` (`pub(super)` when sharing the exact same parent module, else `pub(crate)`).
-pub(super) fn minimal_cross_module_visibility(
-    src_mod_segs: Option<&[String]>,
-    dst_mod_segs: Option<&[String]>,
-) -> &'static str {
-    if let (Some(sm), Some(dm)) = (src_mod_segs, dst_mod_segs) {
-        if !sm.is_empty() && !dm.is_empty() && sm[..sm.len() - 1] == dm[..dm.len() - 1] {
-            return "pub(super)";
-        }
-    }
-    "pub(crate)"
-}
-
 /// Computes module path segments relative to `<crate_root>/src`:
 /// - `src/lib.rs` / `src/main.rs` -> `Some([])` (represents `crate`)
 /// - `src/alpha.rs` or `src/alpha/mod.rs` -> `Some(["alpha"])`
 /// - `src/a/b.rs` -> `Some(["a", "b"])`
 /// - `tests/foo.rs` or another crate -> `None`
-pub(super) fn rust_module_segments(crate_root: &Path, file_path: &Path) -> Option<Vec<String>> {
+pub(crate) fn rust_module_segments(crate_root: &Path, file_path: &Path) -> Option<Vec<String>> {
     let src_dir = crate_root.join("src");
     let rel = strip_prefix_ci(&src_dir, file_path)?;
     let mut parts: Vec<String> = rel
@@ -249,7 +235,7 @@ pub(super) fn rust_module_segments(crate_root: &Path, file_path: &Path) -> Optio
     Some(parts)
 }
 
-pub(super) fn format_mod_path(segs: &[String]) -> String {
+pub(crate) fn format_mod_path(segs: &[String]) -> String {
     if segs.is_empty() {
         "crate".to_string()
     } else {
@@ -257,7 +243,7 @@ pub(super) fn format_mod_path(segs: &[String]) -> String {
     }
 }
 
-pub(super) fn find_nearest_cargo_dir(file_path: &Path, workspace_root: &Path) -> Option<PathBuf> {
+pub(crate) fn find_nearest_cargo_dir(file_path: &Path, workspace_root: &Path) -> Option<PathBuf> {
     let mut cur = file_path.parent()?;
     loop {
         if cur.join("Cargo.toml").is_file() {
@@ -271,7 +257,7 @@ pub(super) fn find_nearest_cargo_dir(file_path: &Path, workspace_root: &Path) ->
     None
 }
 
-pub(super) fn read_package_name_ident(crate_root: &Path) -> Option<String> {
+pub(crate) fn read_package_name_ident(crate_root: &Path) -> Option<String> {
     let text = std::fs::read_to_string(crate_root.join("Cargo.toml")).ok()?;
     let mut in_pkg = false;
     for line in text.lines() {
@@ -294,7 +280,7 @@ pub(super) fn read_package_name_ident(crate_root: &Path) -> Option<String> {
     None
 }
 
-pub(super) fn contains_whole_word_ident(text: &str, word: &str) -> bool {
+pub(crate) fn contains_whole_word_ident(text: &str, word: &str) -> bool {
     let bytes = text.as_bytes();
     let wlen = word.len();
     let mut start = 0usize;
@@ -310,11 +296,11 @@ pub(super) fn contains_whole_word_ident(text: &str, word: &str) -> bool {
     false
 }
 
-pub(super) fn is_ident_byte(b: u8) -> bool {
+pub(crate) fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-pub(super) fn same_path_ci(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path_ci(a: &Path, b: &Path) -> bool {
     let sa = a.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
     let sb = b.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
     sa == sb

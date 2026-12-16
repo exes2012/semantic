@@ -3,27 +3,33 @@
 //! Decomposed cleanly by single responsibility:
 //! - `plan.rs`      — path/module resolution, visibility inference, private-helper analysis
 //! - `conflicts.rs` — AST declaration, unrelated `use`, and trait-`impl` conflict checks
-//! - `insert.rs`    — byte-exact insertion, minimal visibility promotion, used-only `use` copying/pruning
+//! - `insert.rs`    — byte-exact insertion and destination/source `use` wiring
 //! - `use_ast.rs`   — tree-sitter AST `use_declaration` flattening & rewriting
 //! - `refs.rs`      — workspace-wide caller discovery and code/macro path rewriting
 //! - `tx.rs`        — preview transaction & atomic apply/undo commit
 
 mod conflicts;
 mod insert;
-mod plan;
-mod refs;
+pub(crate) mod plan;
+pub(crate) mod refs;
 mod tx;
-mod use_ast;
+pub(crate) mod use_ast;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::backend::{get_arg_str, RustWorkspaceBackend};
+use crate::extract_module::visibility::{
+    min_visibility_for_caller, parse_visibility_arg, plan_and_promote_moved_items,
+    ExternalCallerSource, TargetVisibility,
+};
 use crate::extract_module::{
-    classify_relation, find_parent_mod_file, is_valid_ident, parse_bool_opt, parse_line_ranges,
-    parse_str_list, parse_top_level_rust_items, remove_byte_spans, select_items, TopItem,
+    classify_relation, find_parent_mod_file, format_change_summary_note, is_valid_ident,
+    parse_bool_opt, parse_line_ranges, parse_str_list, parse_top_level_rust_items,
+    parse_top_level_rust_items_with_status, prune_unused_uses_in_src, remove_byte_spans,
+    select_items, strip_top_level_uses, TopItem,
 };
 use crate::semantic_edit::insert_rust_mod_declaration;
 use crate::uri::{is_inside_workspace, normalize_path, resolve_existing_file};
@@ -32,14 +38,13 @@ use crate::AgentResult;
 use self::conflicts::check_destination_conflicts;
 use self::insert::{
     add_source_back_imports, build_existing_destination_content, build_new_destination_content,
-    promote_item_visibility, prune_unused_copied_uses_in_src,
 };
 use self::plan::{
-    check_external_module_visibility, contains_whole_word_ident, find_nearest_cargo_dir,
-    find_private_helper_dependencies, find_sibling_impl_warnings, infer_new_mod_is_pub,
-    minimal_cross_module_visibility, read_package_name_ident, rust_module_segments, same_path_ci,
+    check_external_module_visibility, find_nearest_cargo_dir, find_private_helper_dependencies,
+    find_sibling_impl_warnings, infer_new_mod_is_pub, read_package_name_ident,
+    rust_module_segments, same_path_ci,
 };
-use self::refs::plan_workspace_reference_updates;
+use self::refs::{plan_workspace_reference_updates, WorkspaceRefPlan};
 use self::tx::MoveOutcome;
 
 struct MoveOptions {
@@ -47,7 +52,7 @@ struct MoveOptions {
     re_export: bool,
     register_mod: bool,
     update_references: bool,
-    explicit_visibility: Option<String>,
+    explicit_visibility: Option<TargetVisibility>,
     wanted_items: Vec<String>,
     wanted_ranges: Vec<(usize, usize)>,
 }
@@ -91,7 +96,7 @@ impl RustWorkspaceBackend {
         };
         let line_ending = if src_content.contains("\r\n") { "\r\n" } else { "\n" };
 
-        let top_items = parse_top_level_rust_items(&src_content);
+        let (top_items, src_has_parse_error) = parse_top_level_rust_items_with_status(&src_content);
         if top_items.is_empty() {
             return AgentResult::error(format!(
                 "No top-level Rust items parsed in '{}'.",
@@ -127,6 +132,36 @@ impl RustWorkspaceBackend {
         let src_mod_segs = rust_module_segments(&crate_root, &src_path);
         let dst_mod_segs = rust_module_segments(&crate_root, &dst_candidate);
 
+        // Check destination conflicts before staging any edits.
+        let dst_existing_opt = if dst_exists {
+            let dst_existing = match tokio::fs::read_to_string(&dst_candidate).await {
+                Ok(s) => s,
+                Err(e) => {
+                    return AgentResult::error(format!(
+                        "Failed to read destination '{dst_rel}': {e}"
+                    ))
+                }
+            };
+            let dst_items = parse_top_level_rust_items(&dst_existing);
+            let conflicts = check_destination_conflicts(
+                &dst_existing,
+                &dst_items,
+                &selected,
+                &src_content,
+                src_mod_segs.as_deref(),
+                &dst_rel,
+            );
+            if !conflicts.is_empty() {
+                return AgentResult::error(format!(
+                    "Name conflict(s) in destination '{dst_rel}' (no files modified):\n  - {}",
+                    conflicts.join("\n  - ")
+                ));
+            }
+            Some(dst_existing)
+        } else {
+            None
+        };
+
         let moved_symbol_names: Vec<String> = selected
             .iter()
             .filter(|it| !it.is_cfg_test && !matches!(it.kind.as_str(), "impl" | "use"))
@@ -144,82 +179,48 @@ impl RustWorkspaceBackend {
             ));
         }
 
-        // Compute stripped source FIRST so we can detect private moved items still called by source
-        // and promote them automatically to minimal cross-module visibility (`pub(super)` / `pub(crate)`).
-        let src_stripped = remove_byte_spans(&src_content, &selected, line_ending);
-        let promo_vis = minimal_cross_module_visibility(
-            src_mod_segs.as_deref(),
-            dst_mod_segs.as_deref(),
-        );
-        let mut promoted_visibility: Vec<(String, String)> = Vec::new();
-        let moved_blocks: Vec<String> = selected
-            .iter()
-            .map(|it| {
-                let raw = &src_content[it.full_start_byte..it.end_byte];
-                let is_promotable_kind = matches!(
-                    it.kind.as_str(),
-                    "fn" | "struct" | "enum" | "trait" | "type" | "const" | "static"
-                );
-                if !it.is_cfg_test
-                    && it.visibility.is_empty()
-                    && is_promotable_kind
-                    && contains_whole_word_ident(&src_stripped, &it.name)
-                {
-                    let promoted = promote_item_visibility(raw, promo_vis);
-                    if promoted != raw {
-                        promoted_visibility.push((it.name.clone(), promo_vis.to_string()));
-                    }
-                    promoted
-                } else {
-                    raw.to_string()
-                }
-            })
-            .collect();
-
         let mut prepared: Vec<(PathBuf, String)> = Vec::new();
         let mut originals: Vec<(PathBuf, String)> = Vec::new();
         let mut created_files: Vec<PathBuf> = Vec::new();
 
-        let (copied_bindings, effective_new_mod_vis) = match self
-            .stage_destination(
-                &dst_candidate,
-                &dst_rel,
-                &dst_stem,
-                dst_exists,
-                &src_content,
-                &top_items,
-                &selected,
-                &moved_blocks,
-                &moved_name_set,
-                src_mod_segs.as_deref(),
-                dst_mod_segs.as_deref(),
-                crate_ident.as_deref(),
-                &opts,
-                line_ending,
-                &mut prepared,
-                &mut originals,
-                &mut created_files,
-            )
-            .await
-        {
-            Ok(res) => res,
-            Err(err) => return AgentResult::error(err),
+        // Reserve slot 0 for destination so diff order stays predictable.
+        prepared.push((dst_candidate.clone(), String::new()));
+
+        let effective_new_mod_vis = if dst_exists {
+            String::new()
+        } else {
+            let mut effective_vis = opts
+                .explicit_visibility
+                .map(|v| v.display_name().to_string())
+                .unwrap_or_else(|| "pub".to_string());
+            if opts.register_mod {
+                if let Some(parent_mod) = find_parent_mod_file(&dst_candidate) {
+                    if let Ok(parent_orig) = tokio::fs::read_to_string(&parent_mod).await {
+                        let is_pub = infer_new_mod_is_pub(
+                            &parent_mod,
+                            &parent_orig,
+                            opts.explicit_visibility.map(|v| v.display_name()),
+                        );
+                        effective_vis = if is_pub {
+                            "pub".to_string()
+                        } else {
+                            String::new()
+                        };
+                        let parent_updated =
+                            insert_rust_mod_declaration(&parent_orig, &dst_stem, is_pub);
+                        if parent_updated != parent_orig {
+                            originals.push((parent_mod.clone(), parent_orig));
+                            prepared.push((parent_mod, parent_updated));
+                        }
+                    }
+                }
+            }
+            effective_vis
         };
 
-        let src_pruned = prune_unused_copied_uses_in_src(&src_stripped, &copied_bindings, line_ending);
-        let src_remaining = add_source_back_imports(
-            &src_pruned,
-            &selected,
-            &moved_symbol_names,
-            dst_mod_segs.as_deref(),
-            opts.re_export,
-            line_ending,
-        );
-        originals.push((src_path.clone(), src_content.clone()));
-        prepared.push((src_path.clone(), src_remaining));
-
-        let updated_ref_files = match self
-            .apply_workspace_reference_updates(
+        // Plan workspace reference updates and verify external module visibility gate.
+        let ref_plan = match self
+            .plan_and_check_workspace_refs(
                 &crate_root,
                 crate_ident.as_deref(),
                 &src_path,
@@ -233,133 +234,190 @@ impl RustWorkspaceBackend {
                 &moved_name_set,
                 &opts,
                 &effective_new_mod_vis,
-                &mut prepared,
-                &mut originals,
-                &mut warnings,
+                &prepared,
             )
             .await
         {
-            Ok(files) => files,
+            Ok(plan) => plan,
             Err(err) => return AgentResult::error(err),
         };
 
-        self.finalize_move_outcome(MoveOutcome {
-            mode: mode.to_string(),
-            src_rel,
-            dst_rel,
-            dst_exists,
-            moved_names: MoveOutcome::format_moved_names(&selected),
-            moved_count: selected.len(),
-            prepared,
-            originals,
-            created_files,
-            updated_ref_files,
-            warnings,
-            private_deps,
-            promoted_visibility,
-        })
-        .await
-    }
+        // Strip moved spans FIRST so we inspect remaining code & workspace callers for visibility.
+        let src_stripped = remove_byte_spans(&src_content, &selected, line_ending);
+        let src_stripped_non_use = strip_top_level_uses(&src_stripped);
 
-    #[allow(clippy::too_many_arguments)]
-    async fn stage_destination(
-        &self,
-        dst_candidate: &Path,
-        dst_rel: &str,
-        dst_stem: &str,
-        dst_exists: bool,
-        src_content: &str,
-        top_items: &[TopItem],
-        selected: &[&TopItem],
-        moved_blocks: &[String],
-        moved_name_set: &HashSet<String>,
-        src_mod_segs: Option<&[String]>,
-        dst_mod_segs: Option<&[String]>,
-        crate_ident: Option<&str>,
-        opts: &MoveOptions,
-        line_ending: &str,
-        prepared: &mut Vec<(PathBuf, String)>,
-        originals: &mut Vec<(PathBuf, String)>,
-        created_files: &mut Vec<PathBuf>,
-    ) -> Result<(HashSet<String>, String), String> {
-        if dst_exists {
-            let dst_existing = tokio::fs::read_to_string(dst_candidate)
-                .await
-                .map_err(|e| format!("Failed to read destination '{dst_rel}': {e}"))?;
-            let dst_items = parse_top_level_rust_items(&dst_existing);
-            let conflicts = check_destination_conflicts(
-                &dst_existing,
-                &dst_items,
-                selected,
-                src_content,
-                src_mod_segs,
-                dst_rel,
-            );
-            if !conflicts.is_empty() {
-                return Err(format!(
-                    "Name conflict(s) in destination '{dst_rel}' (no files modified):\n  - {}",
-                    conflicts.join("\n  - ")
-                ));
-            }
-            let (dst_updated, copied_bindings) = build_existing_destination_content(
-                &dst_existing,
-                src_content,
-                top_items,
-                moved_blocks,
-                moved_name_set,
-                src_mod_segs,
-                dst_mod_segs,
-                crate_ident,
-                opts.copy_imports,
-            );
-            originals.push((dst_candidate.to_path_buf(), dst_existing));
-            prepared.push((dst_candidate.to_path_buf(), dst_updated));
-            return Ok((copied_bindings, String::new()));
+        let mut callers: Vec<ExternalCallerSource<'_>> = vec![ExternalCallerSource {
+            non_use_code: &src_stripped_non_use,
+            mod_segs: src_mod_segs.as_deref(),
+            is_external_crate: false,
+            is_direct_child_of_src: false,
+        }];
+        let mut rewritten_caller_bodies: Vec<(String, Option<Vec<String>>, bool)> = Vec::new();
+        for rw in &ref_plan.rewrites {
+            rewritten_caller_bodies.push((
+                strip_top_level_uses(&rw.rewritten),
+                rw.caller_mod_segs.clone(),
+                rw.is_external,
+            ));
+        }
+        for (body, mod_segs, is_ext) in &rewritten_caller_bodies {
+            callers.push(ExternalCallerSource {
+                non_use_code: body,
+                mod_segs: mod_segs.as_deref(),
+                is_external_crate: *is_ext,
+                is_direct_child_of_src: false,
+            });
         }
 
-        let (dst_content, copied_bindings) = build_new_destination_content(
-            src_content,
-            top_items,
-            moved_blocks,
-            moved_name_set,
-            dst_mod_segs,
-            opts.copy_imports,
-            line_ending,
-        );
-        created_files.push(dst_candidate.to_path_buf());
-        prepared.push((dst_candidate.to_path_buf(), dst_content));
-
-        let mut effective_vis = opts
-            .explicit_visibility
-            .clone()
-            .unwrap_or_else(|| "pub".to_string());
-        if opts.register_mod {
-            if let Some(parent_mod) = find_parent_mod_file(dst_candidate) {
-                if let Ok(parent_orig) = tokio::fs::read_to_string(&parent_mod).await {
-                    let is_pub = infer_new_mod_is_pub(
-                        &parent_mod,
-                        &parent_orig,
-                        opts.explicit_visibility.as_deref(),
+        let mut extra_min_needed = vec![TargetVisibility::Private; selected.len()];
+        if opts.re_export {
+            let src_parent_segs = src_mod_segs
+                .as_deref()
+                .filter(|sm| !sm.is_empty())
+                .map(|sm| &sm[..sm.len() - 1]);
+            for (i, it) in selected.iter().enumerate() {
+                if it.is_cfg_test || matches!(it.kind.as_str(), "impl" | "use" | "macro_rules") {
+                    continue;
+                }
+                if it.visibility == "pub" {
+                    extra_min_needed[i] = TargetVisibility::Pub;
+                } else if it.visibility.starts_with("pub(crate)") {
+                    extra_min_needed[i] = TargetVisibility::PubCrate;
+                } else if it.visibility.starts_with("pub(super)") {
+                    extra_min_needed[i] = min_visibility_for_caller(
+                        dst_mod_segs.as_deref(),
+                        src_parent_segs,
+                        false,
+                        false,
                     );
-                    effective_vis = if is_pub {
-                        "pub".to_string()
-                    } else {
-                        String::new()
-                    };
-                    let parent_updated =
-                        insert_rust_mod_declaration(&parent_orig, dst_stem, is_pub);
-                    if parent_updated != parent_orig {
-                        originals.push((parent_mod.clone(), parent_orig));
-                        prepared.push((parent_mod, parent_updated));
-                    }
                 }
             }
         }
-        Ok((copied_bindings, effective_vis))
+
+        let promo = plan_and_promote_moved_items(
+            &src_content,
+            &selected,
+            dst_mod_segs.as_deref(),
+            opts.explicit_visibility,
+            &callers,
+            &extra_min_needed,
+        );
+        warnings.extend(promo.warnings);
+        if !promo.skipped_fields.is_empty() {
+            warnings.push(format!(
+                "Skipped visibility promotion on accessed struct field(s) [{}].",
+                promo.skipped_fields.join(", ")
+            ));
+        }
+
+        let used_by_moved_bindings = if let Some(dst_existing) = dst_existing_opt {
+            let (dst_updated, used_bindings) = build_existing_destination_content(
+                &dst_existing,
+                &src_content,
+                src_has_parse_error,
+                &top_items,
+                &remaining_items,
+                &selected,
+                &promo.moved_blocks,
+                &moved_name_set,
+                src_mod_segs.as_deref(),
+                dst_mod_segs.as_deref(),
+                &dst_stem,
+                crate_ident.as_deref(),
+                opts.copy_imports,
+            );
+            originals.push((dst_candidate.clone(), dst_existing));
+            prepared[0].1 = dst_updated;
+            used_bindings
+        } else {
+            let (dst_content, used_bindings) = build_new_destination_content(
+                &src_content,
+                src_has_parse_error,
+                &top_items,
+                &remaining_items,
+                &selected,
+                &promo.moved_blocks,
+                &moved_name_set,
+                src_mod_segs.as_deref(),
+                dst_mod_segs.as_deref(),
+                &dst_stem,
+                opts.copy_imports,
+                line_ending,
+            );
+            created_files.push(dst_candidate.clone());
+            prepared[0].1 = dst_content;
+            used_bindings
+        };
+
+        let (src_pruned, removed_imports) =
+            prune_unused_uses_in_src(&src_stripped, &used_by_moved_bindings, line_ending);
+        let src_remaining = add_source_back_imports(
+            &src_pruned,
+            &selected,
+            &promo.effective_visibilities,
+            dst_mod_segs.as_deref(),
+            opts.re_export,
+            line_ending,
+        );
+        originals.push((src_path.clone(), src_content.clone()));
+        prepared.push((src_path.clone(), src_remaining));
+
+        warnings.extend(ref_plan.warnings);
+        let mut updated_ref_files = Vec::new();
+        for rw in ref_plan.rewrites {
+            updated_ref_files.push(rw.rel_path);
+            if let Some(idx) = prepared.iter().position(|(p, _)| same_path_ci(p, &rw.path)) {
+                prepared[idx].1 = rw.rewritten;
+            } else {
+                originals.push((rw.path.clone(), rw.original));
+                prepared.push((rw.path, rw.rewritten));
+            }
+        }
+
+        let mut res = self
+            .finalize_move_outcome(MoveOutcome {
+                mode: mode.to_string(),
+                src_rel,
+                dst_rel,
+                dst_exists,
+                moved_names: MoveOutcome::format_moved_names(&selected),
+                moved_count: selected.len(),
+                prepared,
+                originals,
+                created_files,
+                updated_ref_files,
+                warnings,
+                private_deps,
+                promoted_visibility: promo.promoted_entries.clone(),
+            })
+            .await;
+
+        if res.status == "ok" {
+            if let Some(Value::Object(ref mut map)) = res.data {
+                map.insert("removedImports".to_string(), json!(removed_imports));
+                if !promo.skipped_fields.is_empty() {
+                    map.insert(
+                        "skippedStructFields".to_string(),
+                        json!(promo.skipped_fields),
+                    );
+                }
+            }
+            let note = format_change_summary_note(
+                &promo.promoted_entries,
+                &removed_imports,
+                &promo.skipped_fields,
+                None,
+            );
+            if !note.is_empty() {
+                res.summary.push_str(&note);
+            }
+        }
+
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn apply_workspace_reference_updates(
+    async fn plan_and_check_workspace_refs(
         &self,
         crate_root: &Path,
         crate_ident: Option<&str>,
@@ -374,16 +432,19 @@ impl RustWorkspaceBackend {
         moved_name_set: &HashSet<String>,
         opts: &MoveOptions,
         effective_new_mod_vis: &str,
-        prepared: &mut Vec<(PathBuf, String)>,
-        originals: &mut Vec<(PathBuf, String)>,
-        warnings: &mut Vec<String>,
-    ) -> Result<Vec<String>, String> {
-        let mut updated_ref_files = Vec::new();
+        prepared: &[(PathBuf, String)],
+    ) -> Result<WorkspaceRefPlan, String> {
         let (Some(sm), Some(dm)) = (src_mod_segs, dst_mod_segs) else {
-            return Ok(updated_ref_files);
+            return Ok(WorkspaceRefPlan {
+                rewrites: Vec::new(),
+                warnings: Vec::new(),
+            });
         };
         if !opts.update_references || moved_name_set.is_empty() || sm == dm {
-            return Ok(updated_ref_files);
+            return Ok(WorkspaceRefPlan {
+                rewrites: Vec::new(),
+                warnings: Vec::new(),
+            });
         }
 
         let ref_plan = plan_workspace_reference_updates(
@@ -430,17 +491,7 @@ impl RustWorkspaceBackend {
             }
         }
 
-        warnings.extend(ref_plan.warnings);
-        for rw in ref_plan.rewrites {
-            updated_ref_files.push(rw.rel_path);
-            if let Some(idx) = prepared.iter().position(|(p, _)| same_path_ci(p, &rw.path)) {
-                prepared[idx].1 = rw.rewritten;
-            } else {
-                originals.push((rw.path.clone(), rw.original));
-                prepared.push((rw.path, rw.rewritten));
-            }
-        }
-        Ok(updated_ref_files)
+        Ok(ref_plan)
     }
 
     fn validate_move_paths(&self, target: &str, params: &Value) -> Result<(PathBuf, PathBuf), String> {
@@ -500,10 +551,7 @@ fn parse_move_options(params: &Value, dst_exists: bool) -> Result<MoveOptions, S
     let re_export = parse_bool_opt(params, "reExport").unwrap_or(false);
     let register_mod = parse_bool_opt(params, "registerMod").unwrap_or(!dst_exists);
     let update_references = parse_bool_opt(params, "updateReferences").unwrap_or(!re_export);
-    let explicit_visibility = get_arg_str(params, "visibility")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let explicit_visibility = parse_visibility_arg(params)?;
 
     Ok(MoveOptions {
         copy_imports,
@@ -514,4 +562,86 @@ fn parse_move_options(params: &Value, dst_exists: bool) -> Result<MoveOptions, S
         wanted_items,
         wanted_ranges,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use crate::extract_module::visibility::{
+        min_visibility_for_caller, resolve_target_visibility, TargetVisibility,
+    };
+    use crate::extract_module::{parse_top_level_rust_items, prune_unused_uses_in_src};
+
+    use super::use_ast::collect_flat_use_entries_in_snippet;
+
+    #[test]
+    fn use_ast_self_binding_resolves_parent_segment() {
+        let entries = collect_flat_use_entries_in_snippet("use symphonia::core::{self, probe::Hint};");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].binding_name(), "core");
+        assert_eq!(entries[1].binding_name(), "Hint");
+    }
+
+    #[test]
+    fn target_visibility_never_lowers_and_applies_explicit_to_private() {
+        let (vis_pub, _) = resolve_target_visibility(
+            "pub",
+            TargetVisibility::PubSuper,
+            Some(TargetVisibility::PubSuper),
+            "f",
+        );
+        assert!(vis_pub.is_none(), "must never lower existing pub");
+
+        let (vis_priv_explicit, _) = resolve_target_visibility(
+            "",
+            TargetVisibility::Private,
+            Some(TargetVisibility::PubSuper),
+            "g",
+        );
+        assert_eq!(vis_priv_explicit, Some(TargetVisibility::PubSuper));
+
+        let (vis_priv_omitted, _) =
+            resolve_target_visibility("", TargetVisibility::Private, None, "h");
+        assert!(vis_priv_omitted.is_none());
+    }
+
+    #[test]
+    fn min_visibility_handles_root_and_cross_branch_callers() {
+        assert_eq!(
+            min_visibility_for_caller(Some(&["math".into()]), Some(&[]), false, true),
+            TargetVisibility::PubSuper
+        );
+        assert_eq!(
+            min_visibility_for_caller(
+                Some(&["b".into(), "y".into()]),
+                Some(&["a".into(), "x".into()]),
+                false,
+                false
+            ),
+            TargetVisibility::PubCrate
+        );
+    }
+
+    #[test]
+    fn prune_grouped_use_keeps_pub_use_and_cfg_untouched() {
+        let src = "\
+use a::{X, Y};
+pub use a::Z;
+#[cfg(unix)]
+use a::UnixOnly;
+
+fn stay() {
+    let _ = X;
+}
+";
+        let mut used_by_moved = HashSet::new();
+        used_by_moved.insert("Y".to_string());
+        let (pruned, removed) = prune_unused_uses_in_src(src, &used_by_moved, "\n");
+        assert!(pruned.contains("use a::X;") && !pruned.contains("use a::{X, Y};"));
+        assert!(pruned.contains("pub use a::Z;"));
+        assert!(pruned.contains("#[cfg(unix)]\nuse a::UnixOnly;"));
+        assert_eq!(removed, vec!["a::Y".to_string()]);
+        assert!(!parse_top_level_rust_items(&pruned).is_empty());
+    }
 }

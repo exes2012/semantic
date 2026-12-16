@@ -10,24 +10,25 @@ use super::use_ast::{collect_use_declarations, rewrite_use_declaration, UseDeclS
 
 /// Planned reference rewrite for one caller file across the workspace.
 #[derive(Debug, Clone)]
-pub(super) struct CallerRewrite {
-    pub path: PathBuf,
-    pub rel_path: String,
-    pub original: String,
-    pub rewritten: String,
-    pub is_external: bool,
+pub(crate) struct CallerRewrite {
+    pub(crate) path: PathBuf,
+    pub(crate) rel_path: String,
+    pub(crate) original: String,
+    pub(crate) rewritten: String,
+    pub(crate) is_external: bool,
+    pub(crate) caller_mod_segs: Option<Vec<String>>,
 }
 
 /// Aggregated workspace reference update plan.
-pub(super) struct WorkspaceRefPlan {
-    pub rewrites: Vec<CallerRewrite>,
-    pub warnings: Vec<String>,
+pub(crate) struct WorkspaceRefPlan {
+    pub(crate) rewrites: Vec<CallerRewrite>,
+    pub(crate) warnings: Vec<String>,
 }
 
 /// Scans ALL `.rs` files across `workspace_root` (including sibling workspace crates and
 /// `tests/*.rs`) to plan reference updates for moved symbols.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn plan_workspace_reference_updates(
+pub(crate) async fn plan_workspace_reference_updates(
     workspace_root: &Path,
     crate_root: &Path,
     crate_ident: Option<&str>,
@@ -122,6 +123,7 @@ pub(super) async fn plan_workspace_reference_updates(
                 original: current_text,
                 rewritten,
                 is_external,
+                caller_mod_segs: f_mod_segs,
             });
         }
     }
@@ -130,7 +132,7 @@ pub(super) async fn plan_workspace_reference_updates(
 }
 
 /// Computes all `(src_prefix, dst_prefix)` spelling pairs valid inside `caller_file`.
-pub(super) fn compute_src_prefixes_for_file(
+pub(crate) fn compute_src_prefixes_for_file(
     src_segs: &[String],
     dst_segs: &[String],
     caller_segs: Option<&[String]>,
@@ -162,14 +164,26 @@ pub(super) fn compute_src_prefixes_for_file(
             push_pair(rel_src, rel_dst);
         }
 
-        // Sibling relative `super::<src_leaf>` -> `super::<dst_leaf>`.
-        if !c_segs.is_empty() && !src_segs.is_empty() && !dst_segs.is_empty() {
-            let c_parent = &c_segs[..c_segs.len() - 1];
-            let s_parent = &src_segs[..src_segs.len() - 1];
-            let d_parent = &dst_segs[..dst_segs.len() - 1];
-            if c_parent == s_parent && s_parent == d_parent {
+        // Sibling relative `super::<src_leaf>` -> `super::<dst_leaf>`, plus child-of-src `super::` -> `super::<dst_leaf>`.
+        if !c_segs.is_empty() && !dst_segs.is_empty() {
+            if !src_segs.is_empty() {
+                let c_parent = &c_segs[..c_segs.len() - 1];
+                let s_parent = &src_segs[..src_segs.len() - 1];
+                let d_parent = &dst_segs[..dst_segs.len() - 1];
+                if c_parent == s_parent && s_parent == d_parent {
+                    push_pair(
+                        format!("super::{}", src_segs.last().unwrap()),
+                        format!("super::{}", dst_segs.last().unwrap()),
+                    );
+                }
+            }
+            if c_segs.len() == src_segs.len() + 1
+                && c_segs[..src_segs.len()] == *src_segs
+                && dst_segs.len() == src_segs.len() + 1
+                && dst_segs[..src_segs.len()] == *src_segs
+            {
                 push_pair(
-                    format!("super::{}", src_segs.last().unwrap()),
+                    "super".to_string(),
                     format!("super::{}", dst_segs.last().unwrap()),
                 );
             }
@@ -198,7 +212,7 @@ pub(super) fn compute_src_prefixes_for_file(
 
 /// Strips stale `use <src_prefix>::<MovedSym>;` imports inside the destination file itself
 /// and replaces `<src_prefix>::<MovedSym>` calls with bare `<MovedSym>`.
-pub(super) fn strip_moved_imports_and_qualifiers_in_dst(
+pub(crate) fn strip_moved_imports_and_qualifiers_in_dst(
     source: &str,
     src_prefix: &str,
     moved: &HashSet<String>,
@@ -208,7 +222,7 @@ pub(super) fn strip_moved_imports_and_qualifiers_in_dst(
 }
 
 /// Rewrites AST `use_declaration` spans and qualified code/macro paths in one Rust file.
-pub(super) fn rewrite_references_in_file(
+pub(crate) fn rewrite_references_in_file(
     source: &str,
     src_prefix: &str,
     dst_prefix: &str,
