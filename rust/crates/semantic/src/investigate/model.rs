@@ -1,0 +1,157 @@
+use std::collections::BTreeMap;
+
+/// Dense identifier for a definition inside a [`crate::investigate::FactIndex`].
+pub type DefId = u32;
+
+/// Kind of indexed code definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DefKind {
+    Fn,
+    Method,
+    Struct,
+    Enum,
+    Union,
+    Trait,
+    Class,
+    Interface,
+    Record,
+    Field,
+    Property,
+    Variant,
+    Const,
+    Static,
+    Macro,
+    TypeAlias,
+}
+
+/// An indexed code definition (type, function, method, field, variant, etc.).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Def {
+    pub id: DefId,
+    pub kind: DefKind,
+    pub name: String,
+    pub qualified: String,
+    pub container: Option<String>,
+    pub file: String,
+    pub line: usize,
+    pub end_line: usize,
+    pub decl_type: Option<String>,
+    pub attrs: Vec<String>,
+    pub test: bool,
+}
+
+/// Kind of syntactic occurrence inside a definition body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OccKind {
+    Call,
+    FieldRead,
+    FieldWrite,
+    Construct,
+    Pattern,
+    TypeUse,
+    Literal,
+}
+
+/// A syntactic reference/occurrence inside an enclosing definition body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Occ {
+    pub kind: OccKind,
+    pub name: String,
+    pub qualifier: Option<String>,
+    pub key_arg: bool,
+    pub construct_fields: Vec<String>,
+    pub file: String,
+    pub line: usize,
+    pub enclosing_def: DefId,
+    pub test: bool,
+}
+
+/// Kind of extracted config file token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConfigTokKind {
+    Key,
+    Value,
+}
+
+/// A key or identifier-like value token extracted from a config file (`.yaml/.yml/.json/.toml`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigTok {
+    pub file: String,
+    pub line: usize,
+    pub key_path: String,
+    pub token: String,
+    pub kind: ConfigTokKind,
+}
+
+/// Summary statistics returned by [`crate::investigate::FactIndex::refresh`] and
+/// [`crate::investigate::FactIndex::stats`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexStats {
+    pub rust_files: usize,
+    pub csharp_files: usize,
+    pub config_files: usize,
+    pub total_files: usize,
+    pub defs: usize,
+    pub occs: usize,
+    pub config_tokens: usize,
+    pub build_ms: u64,
+    pub reparsed_files: usize,
+    pub removed_files: usize,
+    pub parse_errors: usize,
+    pub skipped_by_language: BTreeMap<String, usize>,
+}
+
+/// Language classification for indexed files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FileLang {
+    Rust,
+    CSharp,
+    Json,
+    Yaml,
+    Toml,
+}
+
+/// File stamp for incremental mtime + size invalidation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FileStamp {
+    pub mtime_ns: u128,
+    pub size: u64,
+}
+
+/// Per-file definition before global `DefId` assignment.
+#[derive(Debug, Clone)]
+pub(super) struct LocalDef {
+    pub kind: DefKind,
+    pub name: String,
+    pub qualified: String,
+    pub container: Option<String>,
+    pub line: usize,
+    pub end_line: usize,
+    pub decl_type: Option<String>,
+    pub attrs: Vec<String>,
+    pub test: bool,
+}
+
+/// Per-file occurrence referencing a local definition index within the same file.
+#[derive(Debug, Clone)]
+pub(super) struct LocalOcc {
+    pub kind: OccKind,
+    pub name: String,
+    pub qualifier: Option<String>,
+    pub key_arg: bool,
+    pub construct_fields: Vec<String>,
+    pub line: usize,
+    pub local_enclosing_def: usize,
+    pub test: bool,
+}
+
+/// Cached per-file parse output stored inside `FactIndex` for incremental refreshes.
+#[derive(Debug, Clone)]
+pub(super) struct IndexedFile {
+    pub stamp: FileStamp,
+    pub lang: FileLang,
+    pub had_error: bool,
+    pub defs: Vec<LocalDef>,
+    pub occs: Vec<LocalOcc>,
+    pub config_toks: Vec<ConfigTok>,
+}

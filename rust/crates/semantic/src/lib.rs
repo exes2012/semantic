@@ -10,6 +10,7 @@ pub mod file_cache;
 pub mod format;
 pub mod hub;
 pub mod intent_context;
+pub mod investigate;
 pub mod mcp;
 pub mod normalize;
 pub mod routing;
