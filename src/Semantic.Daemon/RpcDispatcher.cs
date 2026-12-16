@@ -31,22 +31,78 @@ internal sealed class RpcDispatcher
 
     private readonly WorkspaceHost _host;
     private readonly Action _onActivity;
+    private readonly DaemonLeaseManager _leases;
+    private int _inFlight;
 
-    public RpcDispatcher(WorkspaceHost host, Action onActivity)
+    public RpcDispatcher(WorkspaceHost host, Action onActivity, DaemonLeaseManager? leases = null)
     {
         _host = host;
         _onActivity = onActivity;
+        _leases = leases ?? new DaemonLeaseManager(TimeSpan.FromSeconds(90), TimeSpan.FromMinutes(30));
     }
+
+    public int InFlightCount => Volatile.Read(ref _inFlight);
 
     public async Task<(RpcResponse Response, bool ShutdownRequested)> DispatchAsync(RpcRequest request, CancellationToken ct)
     {
-        _onActivity();
-        string? method = request.Method?.Trim().ToLowerInvariant();
-        if (string.IsNullOrEmpty(method))
-            return (new RpcResponse(request.Id, Error: new RpcError(-32600, "Missing RPC method.")), false);
+        Interlocked.Increment(ref _inFlight);
+        try
+        {
+            _onActivity();
+            string? method = request.Method?.Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(method))
+                return (new RpcResponse(request.Id, Error: new RpcError(-32600, "Missing RPC method.")), false);
 
-        JsonElement p = UnwrapParams(request.Params);
+            JsonElement p = UnwrapParams(request.Params);
 
+            if (TryDispatchControl(request.Id, method, p, out var controlResult))
+                return controlResult;
+
+            try
+            {
+                if (_host.DeferredAutoRestore && !IsPreviewCall(method, p))
+                {
+                    await _host.EnsureAutoRestoredIfDeferredAsync(ct).ConfigureAwait(false);
+                }
+
+                AgentResult? result = method switch
+                {
+                    "workspace" => await _host.WorkspaceAsync(BuildWorkspaceRequest(p), ct).ConfigureAwait(false),
+                    "search" => await _host.SearchAsync(BuildSearchRequest(p), ct).ConfigureAwait(false),
+                    "read" => await _host.ReadAsync(BuildReadRequest(p), ct).ConfigureAwait(false),
+                    "context" => await _host.ContextAsync(BuildContextRequest(p), ct).ConfigureAwait(false),
+                    "refactor" => await _host.RefactorAsync(BuildRefactorRequest(p), ct).ConfigureAwait(false),
+                    "cleanup" => await _host.CleanupAsync(BuildCleanupRequest(p), ct).ConfigureAwait(false),
+                    "verify" => await _host.VerifyAsync(BuildVerifyRequest(p), ct).ConfigureAwait(false),
+                    "build" => await _host.BuildAsync(BuildBuildRequest(p), ct).ConfigureAwait(false),
+                    _ => null,
+                };
+
+                if (result is null)
+                    return (new RpcResponse(request.Id, Error: new RpcError(-32601, $"Unknown method '{request.Method}'.")), false);
+
+                return (new RpcResponse(request.Id, Result: AttachCompletedBackgroundBuilds(result)), false);
+            }
+#pragma warning disable CA1031 // RPC boundary converts unhandled exceptions into JSON-RPC error responses without killing the daemon.
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                await Console.Error.WriteLineAsync($"[rpc] {method} failed: {ex.GetType().Name}: {ex.Message}").ConfigureAwait(false);
+                return (new RpcResponse(request.Id, Result: AgentResult.Error($"{method} failed: {ex.Message}")), false);
+            }
+#pragma warning restore CA1031
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _inFlight);
+        }
+    }
+
+    private bool TryDispatchControl(
+        JsonElement? requestId,
+        string method,
+        JsonElement p,
+        out (RpcResponse Response, bool ShutdownRequested) controlResult)
+    {
         if (method == "health")
         {
             var health = AttachCompletedBackgroundBuilds(new AgentResult("ok", "Daemon is warm.", new
@@ -64,52 +120,79 @@ internal sealed class RpcDispatcher
                 degraded = _host.Degraded,
                 autoRestore = _host.AutoRestore,
                 activeBgBuilds = _host.ActiveBackgroundBuildCount,
+                leases = _leases.ActiveHubCount,
+                pid = Environment.ProcessId,
                 projects = _host.ProjectCount,
                 epoch = _host.SolutionEpoch,
             }, new VersionStamp(_host.SolutionEpoch), Degraded: _host.Degraded));
-            return (new RpcResponse(request.Id, Result: health), false);
+            controlResult = (new RpcResponse(requestId, Result: health), false);
+            return true;
         }
-
+        if (method == "lease")
+        {
+            if (!TryParseHubPid(p, out int hubPid, out string? error))
+            {
+                controlResult = (new RpcResponse(requestId, Result: AgentResult.Error(error!)), false);
+                return true;
+            }
+            int count = _leases.AcquireHub(hubPid);
+            var ack = new AgentResult("ok", $"Registered lease for hub PID {hubPid} (leases={count}).",
+                new { ok = true, leases = count },
+                new VersionStamp(_host.SolutionEpoch), Degraded: _host.Degraded);
+            controlResult = (new RpcResponse(requestId, Result: ack), false);
+            return true;
+        }
+        if (method == "release")
+        {
+            if (!TryParseHubPid(p, out int hubPid, out string? error))
+            {
+                controlResult = (new RpcResponse(requestId, Result: AgentResult.Error(error!)), false);
+                return true;
+            }
+            int count = _leases.ReleaseHub(hubPid);
+            var ack = new AgentResult("ok", $"Released lease for hub PID {hubPid} (leases={count}).",
+                new { ok = true },
+                new VersionStamp(_host.SolutionEpoch), Degraded: _host.Degraded);
+            controlResult = (new RpcResponse(requestId, Result: ack), false);
+            return true;
+        }
         if (method == "shutdown")
         {
             var ack = new AgentResult("ok", "Daemon shutting down.",
                 new { solutionPath = _host.SolutionPath, pid = Environment.ProcessId },
                 new VersionStamp(_host.SolutionEpoch), Degraded: _host.Degraded);
-            return (new RpcResponse(request.Id, Result: ack), true);
+            controlResult = (new RpcResponse(requestId, Result: ack), true);
+            return true;
         }
+        controlResult = default;
+        return false;
+    }
 
-        try
+    private static bool TryParseHubPid(JsonElement obj, out int hubPid, out string? error)
+    {
+        hubPid = 0;
+        if (obj.ValueKind == JsonValueKind.Object)
         {
-            if (_host.DeferredAutoRestore && !IsPreviewCall(method, p))
+            foreach (JsonProperty prop in obj.EnumerateObject())
             {
-                await _host.EnsureAutoRestoredIfDeferredAsync(ct).ConfigureAwait(false);
+                if (!string.Equals(prop.Name, "hubPid", StringComparison.OrdinalIgnoreCase)) continue;
+                if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt64(out long raw))
+                {
+                    if (raw <= 0 || raw > int.MaxValue)
+                    {
+                        error = "lease/release 'hubPid' must be a positive 32-bit process ID.";
+                        return false;
+                    }
+                    hubPid = (int)raw;
+                    error = null;
+                    return true;
+                }
+                error = "lease/release requires numeric 'hubPid'.";
+                return false;
             }
-
-            AgentResult? result = method switch
-            {
-                "workspace" => await _host.WorkspaceAsync(BuildWorkspaceRequest(p), ct).ConfigureAwait(false),
-                "search" => await _host.SearchAsync(BuildSearchRequest(p), ct).ConfigureAwait(false),
-                "read" => await _host.ReadAsync(BuildReadRequest(p), ct).ConfigureAwait(false),
-                "context" => await _host.ContextAsync(BuildContextRequest(p), ct).ConfigureAwait(false),
-                "refactor" => await _host.RefactorAsync(BuildRefactorRequest(p), ct).ConfigureAwait(false),
-                "cleanup" => await _host.CleanupAsync(BuildCleanupRequest(p), ct).ConfigureAwait(false),
-                "verify" => await _host.VerifyAsync(BuildVerifyRequest(p), ct).ConfigureAwait(false),
-                "build" => await _host.BuildAsync(BuildBuildRequest(p), ct).ConfigureAwait(false),
-                _ => null,
-            };
-
-            if (result is null)
-                return (new RpcResponse(request.Id, Error: new RpcError(-32601, $"Unknown method '{request.Method}'.")), false);
-
-            return (new RpcResponse(request.Id, Result: AttachCompletedBackgroundBuilds(result)), false);
         }
-#pragma warning disable CA1031 // RPC boundary converts unhandled exceptions into JSON-RPC error responses without killing the daemon.
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            await Console.Error.WriteLineAsync($"[rpc] {method} failed: {ex.GetType().Name}: {ex.Message}").ConfigureAwait(false);
-            return (new RpcResponse(request.Id, Result: AgentResult.Error($"{method} failed: {ex.Message}")), false);
-        }
-#pragma warning restore CA1031
+        error = "lease/release requires numeric 'hubPid'.";
+        return false;
     }
 
     private AgentResult AttachCompletedBackgroundBuilds(AgentResult result)

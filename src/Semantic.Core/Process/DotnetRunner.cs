@@ -240,10 +240,17 @@ internal static class DotnetRunner
 
     public static async Task CaptureBuildLogAsync(System.Diagnostics.Process process, string logPath)
     {
-        Task<string> stdout = process.StandardOutput.ReadToEndAsync();
-        Task<string> stderr = process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync();
-        await File.WriteAllTextAsync(logPath, (await stdout) + Environment.NewLine + (await stderr));
+        try
+        {
+            Task<string> stdout = process.StandardOutput.ReadToEndAsync();
+            Task<string> stderr = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync().ConfigureAwait(false);
+            await File.WriteAllTextAsync(logPath, (await stdout.ConfigureAwait(false)) + Environment.NewLine + (await stderr.ConfigureAwait(false))).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException or InvalidOperationException or IOException)
+        {
+            await Console.Error.WriteLineAsync($"[build-log] capture stopped for '{logPath}': {ex.Message}").ConfigureAwait(false);
+        }
     }
 
     private static string Clip(string text, int max) => text.Length <= max ? text : text[..max] + "…";

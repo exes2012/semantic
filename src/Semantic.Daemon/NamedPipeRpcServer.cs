@@ -16,6 +16,7 @@ internal sealed class NamedPipeRpcServer : IAsyncDisposable
     private readonly RpcDispatcher _dispatcher;
     private readonly Action _onShutdown;
     private readonly CancellationTokenSource _cts = new();
+    private readonly ClientTaskTracker _clients = new();
     private Task? _acceptLoop;
 
     public NamedPipeRpcServer(string pipeName, RpcDispatcher dispatcher, Action onShutdown)
@@ -83,7 +84,7 @@ internal sealed class NamedPipeRpcServer : IAsyncDisposable
                     }
                 }
 
-                _ = Task.Run(() => HandleClientAsync(server, ct), CancellationToken.None);
+                _clients.Run(() => HandleClientAsync(server, ct));
             }
         }
         finally
@@ -146,12 +147,14 @@ internal sealed class NamedPipeRpcServer : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (!_clients.TryBeginDispose()) return;
         await _cts.CancelAsync().ConfigureAwait(false);
         if (_acceptLoop is not null)
         {
             try { await _acceptLoop.ConfigureAwait(false); }
             catch (OperationCanceledException) { }
         }
+        await _clients.DrainAsync().ConfigureAwait(false);
         _cts.Dispose();
     }
 }

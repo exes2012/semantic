@@ -22,18 +22,70 @@ public sealed record BackgroundBuildReport(
 /// Tracks in-flight and completed soft-timeout background builds per <see cref="WorkspaceHost"/>,
 /// updates their durable artifact log atomically, and delivers completion reports once on the next RPC call.
 /// </summary>
-internal sealed class BackgroundBuildTracker
+internal sealed class BackgroundBuildTracker : IDisposable
 {
     private static readonly UTF8Encoding _utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private readonly ConcurrentQueue<BackgroundBuildReport> _completed = new();
+    private readonly ConcurrentDictionary<long, ActiveHandleSlot> _active = new();
+    private long _nextId;
     private int _inFlight;
+    private int _disposed;
 
     public int InFlightCount => Volatile.Read(ref _inFlight);
+    public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     public IDisposable BeginInFlight()
     {
         Interlocked.Increment(ref _inFlight);
         return new InFlightLease(this);
+    }
+
+    public ActiveBuildRegistration RegisterActive(RunningProcessHandle handle)
+    {
+        long id = Interlocked.Increment(ref _nextId);
+        var slot = new ActiveHandleSlot(handle);
+        _active[id] = slot;
+        Interlocked.Increment(ref _inFlight);
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            handle.CancelAndKill();
+        }
+        return new ActiveBuildRegistration(this, id, slot);
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+        var tasks = new List<Task>();
+        var handles = new List<RunningProcessHandle>();
+        foreach (ActiveHandleSlot slot in _active.Values)
+        {
+            slot.Handle.CancelAndKill();
+            handles.Add(slot.Handle);
+            if (slot.CompletionTask is { } task)
+            {
+                tasks.Add(task);
+            }
+        }
+        if (tasks.Count > 0)
+        {
+            try
+            {
+                Task.WaitAll(tasks.ToArray(), TimeSpan.FromSeconds(1));
+            }
+            catch (AggregateException ex)
+            {
+                Console.Error.WriteLine($"[bg-build] background build wait on dispose completed with error: {ex.GetBaseException().Message}");
+            }
+        }
+        foreach (RunningProcessHandle handle in handles)
+        {
+            handle.Dispose();
+        }
+        _active.Clear();
     }
 
     public void RecordCompleted(BackgroundBuildReport report)
@@ -134,6 +186,37 @@ internal sealed class BackgroundBuildTracker
         sb.Append("=== FINAL RESULT: ").Append(summary).Append(" ===");
         sb.AppendLine();
         return sb.ToString();
+    }
+
+    internal sealed class ActiveHandleSlot(RunningProcessHandle handle)
+    {
+        public RunningProcessHandle Handle { get; } = handle;
+        public Task? CompletionTask { get; set; }
+    }
+
+    internal sealed class ActiveBuildRegistration(
+        BackgroundBuildTracker owner,
+        long id,
+        ActiveHandleSlot slot) : IDisposable
+    {
+        private int _disposed;
+
+        public void AttachTask(Task task)
+        {
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                slot.CompletionTask = task;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                owner._active.TryRemove(id, out _);
+                Interlocked.Decrement(ref owner._inFlight);
+            }
+        }
     }
 
     private sealed class InFlightLease(BackgroundBuildTracker owner) : IDisposable

@@ -84,20 +84,32 @@ public sealed partial class WorkspaceHost
     private async Task<List<string>> QueryGitModifiedCSharpFilesAsync(CancellationToken ct)
     {
         var results = new List<string>();
+        System.Diagnostics.Process? process = null;
+        bool started = false;
         try
         {
-            using var process = new System.Diagnostics.Process
+            process = new System.Diagnostics.Process
             {
                 StartInfo = new ProcessStartInfo("git", "status --porcelain")
                 {
                     WorkingDirectory = SolutionDirectory,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
+                    RedirectStandardInput = true,
                     UseShellExecute = false,
                     CreateNoWindow = true,
                 },
             };
             if (!process.Start()) return results;
+            started = true;
+            try
+            {
+                process.StandardInput.Close();
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException or IOException)
+            {
+                await Console.Error.WriteLineAsync($"[verify] git stdin close skipped: {ex.Message}").ConfigureAwait(false);
+            }
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(2));
             string stdout = await process.StandardOutput.ReadToEndAsync(timeoutCts.Token).ConfigureAwait(false);
@@ -120,9 +132,29 @@ public sealed partial class WorkspaceHost
 #pragma warning disable CA1031 // Best-effort git detection falls back to file-stamp / epoch history cleanly.
         catch (Exception ex)
         {
+            if (started && process is not null)
+            {
+                try
+                {
+                    if (!process.HasExited)
+                    {
+                        await Console.Error.WriteLineAsync($"[verify] killing timed-out/failed git status process tree: {ex.Message}").ConfigureAwait(false);
+                        process.Kill(entireProcessTree: true);
+                        await Semantic.Core.Process.BoundedProcessRunner.WaitBrieflyForExitAsync(process).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception killEx) when (killEx is InvalidOperationException or System.ComponentModel.Win32Exception or AggregateException or NotSupportedException)
+                {
+                    await Console.Error.WriteLineAsync($"[verify] git status tree kill skipped: {killEx.Message}").ConfigureAwait(false);
+                }
+            }
             await Console.Error.WriteLineAsync($"[verify] git status skipped: {ex.Message}").ConfigureAwait(false);
         }
 #pragma warning restore CA1031
+        finally
+        {
+            process?.Dispose();
+        }
         return results;
     }
 

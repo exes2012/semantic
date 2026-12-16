@@ -29,6 +29,9 @@ internal sealed class RunningProcessHandle : IDisposable
     private readonly TimeSpan _pipeGrace;
     private readonly IDisposable? _ownedLease1;
     private readonly IDisposable? _ownedLease2;
+    private readonly object _disposeGate = new();
+    private readonly CancellationTokenSource _cancelCts = new();
+    private int _cancelled;
     private int _disposed;
 
     internal RunningProcessHandle(
@@ -59,13 +62,34 @@ internal sealed class RunningProcessHandle : IDisposable
         _ownedLease2 = ownedLease2;
     }
 
+    public void CancelAndKill()
+    {
+        Interlocked.Exchange(ref _cancelled, 1);
+        lock (_disposeGate)
+        {
+            if (_disposed != 0)
+            {
+                return;
+            }
+            try
+            {
+                _cancelCts.Cancel();
+            }
+            catch (ObjectDisposedException ex)
+            {
+                Console.Error.WriteLine($"[process] background cancel skipped: {ex.Message}");
+            }
+            BoundedProcessRunner.TryKillProcessTree(_process);
+        }
+    }
+
     public async Task<(BoundedProcessResult Result, double DurationSeconds)> WaitToCompletionAsync()
     {
         try
         {
             TimeSpan remaining = _hardTimeout - _started.Elapsed;
-            bool timedOut = false;
-            if (remaining <= TimeSpan.Zero)
+            bool timedOut = Volatile.Read(ref _cancelled) != 0;
+            if (timedOut || remaining <= TimeSpan.Zero)
             {
                 timedOut = true;
                 BoundedProcessRunner.TryKillProcessTree(_process);
@@ -74,27 +98,36 @@ internal sealed class RunningProcessHandle : IDisposable
             else
             {
                 using var hardCts = new CancellationTokenSource(remaining);
-                try
-                {
-                    await _process.WaitForExitAsync(hardCts.Token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
+                using CancellationTokenSource? linkedCts = CreateLinkedWaitCts(hardCts.Token);
+                if (linkedCts is null)
                 {
                     timedOut = true;
                     BoundedProcessRunner.TryKillProcessTree(_process);
                     await BoundedProcessRunner.WaitBrieflyForExitAsync(_process).ConfigureAwait(false);
                 }
+                else
+                {
+                    try
+                    {
+                        await _process.WaitForExitAsync(linkedCts.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        timedOut = true;
+                        BoundedProcessRunner.TryKillProcessTree(_process);
+                        await BoundedProcessRunner.WaitBrieflyForExitAsync(_process).ConfigureAwait(false);
+                    }
+                }
             }
 
-            Task allReaders = Task.WhenAll(_stdoutTask, _stderrTask);
-            TimeSpan grace = timedOut ? TimeSpan.FromMilliseconds(150) : _pipeGrace;
-            Task finished = await Task.WhenAny(allReaders, Task.Delay(grace, CancellationToken.None))
-                .ConfigureAwait(false);
-            bool pipeForceClosed = finished != allReaders;
-            if (pipeForceClosed)
+            if (Volatile.Read(ref _cancelled) != 0)
             {
-                BoundedProcessRunner.TryClosePipes(_process);
+                timedOut = true;
             }
+
+            TimeSpan grace = timedOut ? TimeSpan.FromMilliseconds(150) : _pipeGrace;
+            bool pipeForceClosed = await BoundedProcessRunner.DrainAndClosePipesAsync(
+                _process, _stdoutTask, _stderrTask, grace).ConfigureAwait(false);
 
             int exitCode = timedOut ? -1 : BoundedProcessRunner.SafeExitCode(_process);
             string combined = BoundedProcessRunner.Snapshot(_stdoutBuf, _stdoutGate)
@@ -109,13 +142,30 @@ internal sealed class RunningProcessHandle : IDisposable
         }
     }
 
+    private CancellationTokenSource? CreateLinkedWaitCts(CancellationToken hardToken)
+    {
+        lock (_disposeGate)
+        {
+            if (_disposed != 0)
+            {
+                return null;
+            }
+            return CancellationTokenSource.CreateLinkedTokenSource(hardToken, _cancelCts.Token);
+        }
+    }
+
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        lock (_disposeGate)
         {
-            return;
+            if (_disposed != 0)
+            {
+                return;
+            }
+            _disposed = 1;
+            _process.Dispose();
+            _cancelCts.Dispose();
         }
-        _process.Dispose();
         _ownedLease1?.Dispose();
         _ownedLease2?.Dispose();
     }
@@ -152,6 +202,7 @@ internal static class BoundedProcessRunner
         TimeSpan pipeGrace,
         CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         using System.Diagnostics.Process process = System.Diagnostics.Process.Start(psi)
             ?? throw new InvalidOperationException($"Could not start process '{psi.FileName}'.");
         TryCloseStandardInput(process, psi);
@@ -172,23 +223,21 @@ internal static class BoundedProcessRunner
         {
             await process.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            await KillOnExternalCancelAsync(process, psi.FileName, stdoutTask, stderrTask).ConfigureAwait(false);
+            throw;
+        }
+        catch (OperationCanceledException)
         {
             timedOut = true;
             TryKillProcessTree(process);
             await WaitBrieflyForExitAsync(process).ConfigureAwait(false);
         }
 
-        Task allReaders = Task.WhenAll(stdoutTask, stderrTask);
         TimeSpan grace = timedOut ? TimeSpan.FromMilliseconds(150) : pipeGrace;
-        Task finished = await Task.WhenAny(allReaders, Task.Delay(grace, CancellationToken.None))
+        bool pipeForceClosed = await DrainAndClosePipesAsync(process, stdoutTask, stderrTask, grace)
             .ConfigureAwait(false);
-        bool pipeForceClosed = finished != allReaders;
-
-        if (pipeForceClosed)
-        {
-            TryClosePipes(process);
-        }
 
         int exitCode = timedOut ? -1 : SafeExitCode(process);
         string combined = Snapshot(stdoutBuf, stdoutGate) + Environment.NewLine + Snapshot(stderrBuf, stderrGate);
@@ -210,9 +259,12 @@ internal static class BoundedProcessRunner
         CancellationToken ct)
     {
         System.Diagnostics.Process? process = null;
+        Task? stdoutTask = null;
+        Task? stderrTask = null;
         bool transferredOwnership = false;
         try
         {
+            ct.ThrowIfCancellationRequested();
             var started = Stopwatch.StartNew();
             process = System.Diagnostics.Process.Start(psi)
                 ?? throw new InvalidOperationException($"Could not start process '{psi.FileName}'.");
@@ -223,8 +275,8 @@ internal static class BoundedProcessRunner
             object stdoutGate = new();
             object stderrGate = new();
 
-            Task stdoutTask = DrainReaderAsync(process.StandardOutput, stdoutBuf, stdoutGate);
-            Task stderrTask = DrainReaderAsync(process.StandardError, stderrBuf, stderrGate);
+            stdoutTask = DrainReaderAsync(process.StandardOutput, stdoutBuf, stdoutGate);
+            stderrTask = DrainReaderAsync(process.StandardError, stderrBuf, stderrGate);
 
             bool canHandoff = softTimeout < hardTimeout;
             TimeSpan waitLimit = canHandoff ? softTimeout : hardTimeout;
@@ -250,10 +302,19 @@ internal static class BoundedProcessRunner
             double dur = Math.Round(started.Elapsed.TotalSeconds, 1);
             return new SoftBoundedProcessResult(false, completed, null, dur, null);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            await KillOnExternalCancelAsync(process, psi.FileName, stdoutTask, stderrTask).ConfigureAwait(false);
+            throw;
+        }
         finally
         {
             if (!transferredOwnership)
             {
+                if (process is not null)
+                {
+                    TryKillProcessTree(process);
+                }
                 process?.Dispose();
                 ownedLease1?.Dispose();
                 ownedLease2?.Dispose();
@@ -296,15 +357,9 @@ internal static class BoundedProcessRunner
             await WaitBrieflyForExitAsync(process).ConfigureAwait(false);
         }
 
-        Task allReaders = Task.WhenAll(stdoutTask, stderrTask);
         TimeSpan grace = timedOut ? TimeSpan.FromMilliseconds(150) : pipeGrace;
-        Task finished = await Task.WhenAny(allReaders, Task.Delay(grace, CancellationToken.None))
+        bool pipeForceClosed = await DrainAndClosePipesAsync(process, stdoutTask, stderrTask, grace)
             .ConfigureAwait(false);
-        bool pipeForceClosed = finished != allReaders;
-        if (pipeForceClosed)
-        {
-            TryClosePipes(process);
-        }
 
         int exitCode = timedOut ? -1 : SafeExitCode(process);
         string combined = Snapshot(stdoutBuf, stdoutGate) + Environment.NewLine + Snapshot(stderrBuf, stderrGate);
@@ -368,6 +423,46 @@ internal static class BoundedProcessRunner
         }
     }
 
+    private static async Task KillOnExternalCancelAsync(
+        System.Diagnostics.Process? process,
+        string fileName,
+        Task? stdoutTask,
+        Task? stderrTask)
+    {
+        if (process is null) return;
+        await Console.Error.WriteLineAsync(
+            $"[process] cancelling '{fileName}' (pid {SafePid(process)}): external cancellation requested; killing process tree.")
+            .ConfigureAwait(false);
+        TryKillProcessTree(process);
+        await WaitBrieflyForExitAsync(process).ConfigureAwait(false);
+        if (stdoutTask is not null && stderrTask is not null)
+        {
+            await DrainAndClosePipesAsync(process, stdoutTask, stderrTask, TimeSpan.FromMilliseconds(150))
+                .ConfigureAwait(false);
+        }
+        else
+        {
+            TryClosePipes(process);
+        }
+    }
+
+    internal static async Task<bool> DrainAndClosePipesAsync(
+        System.Diagnostics.Process process,
+        Task stdoutTask,
+        Task stderrTask,
+        TimeSpan grace)
+    {
+        Task allReaders = Task.WhenAll(stdoutTask, stderrTask);
+        Task finished = await Task.WhenAny(allReaders, Task.Delay(grace, CancellationToken.None))
+            .ConfigureAwait(false);
+        bool pipeForceClosed = finished != allReaders;
+        if (pipeForceClosed)
+        {
+            TryClosePipes(process);
+        }
+        return pipeForceClosed;
+    }
+
     internal static void TryKillProcessTree(System.Diagnostics.Process process)
     {
         try
@@ -377,9 +472,22 @@ internal static class BoundedProcessRunner
                 process.Kill(entireProcessTree: true);
             }
         }
-        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or AggregateException or ObjectDisposedException)
         {
             Console.Error.WriteLine($"[process] tree kill skipped: {ex.Message}");
+        }
+    }
+
+    private static int SafePid(System.Diagnostics.Process process)
+    {
+        try
+        {
+            return process.Id;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+        {
+            Console.Error.WriteLine($"[process] pid lookup skipped: {ex.Message}");
+            return -1;
         }
     }
 

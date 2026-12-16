@@ -42,19 +42,87 @@ function Get-InstalledProcesses {
         }
 }
 
+function Get-ProcessTreeDescendants {
+    param(
+        [int]$RootPid,
+        $RootCreationDate,
+        [hashtable]$ByParent
+    )
+    $result = @()
+    $visited = New-Object 'System.Collections.Generic.HashSet[int]'
+    [void]$visited.Add($RootPid)
+    $queue = New-Object 'System.Collections.Generic.Queue[object]'
+    $queue.Enqueue(@{ Pid = $RootPid; Created = $RootCreationDate })
+    while ($queue.Count -gt 0) {
+        $current = $queue.Dequeue()
+        $children = $ByParent[[int]$current.Pid]
+        if (-not $children) { continue }
+        foreach ($child in $children) {
+            $childPid = [int]$child.ProcessId
+            if ($childPid -eq $PID -or $visited.Contains($childPid)) { continue }
+            if ($current.Created -and $child.CreationDate -and ($child.CreationDate -lt $current.Created)) {
+                continue
+            }
+            [void]$visited.Add($childPid)
+            $result += $child
+            $queue.Enqueue(@{ Pid = $childPid; Created = $child.CreationDate })
+        }
+    }
+    return $result
+}
+
 function Stop-InstalledDaemons {
     $daemons = @(Get-InstalledProcesses | Where-Object {
         $_.Name -eq 'Semantic.Daemon.exe' -or
         ($_.CommandLine -and $_.CommandLine -like '*Semantic.Daemon*') -or
         ($_.Name -eq 'semantic.exe' -and $_.CommandLine -and $_.CommandLine -like '*--rust-daemon*')
     })
+    if ($daemons.Count -eq 0) {
+        return
+    }
+
+    $allProcs = @(Get-CimInstance Win32_Process)
+    $byParent = @{}
+    foreach ($proc in $allProcs) {
+        $ppid = [int]$proc.ParentProcessId
+        if (-not $byParent.ContainsKey($ppid)) {
+            $byParent[$ppid] = New-Object 'System.Collections.ArrayList'
+        }
+        [void]$byParent[$ppid].Add($proc)
+    }
+
     foreach ($daemon in $daemons) {
-        Write-Host "Stopping installed daemon pid $($daemon.ProcessId)"
-        Stop-Process -Id $daemon.ProcessId -Force -ErrorAction SilentlyContinue
+        $daemonPid = [int]$daemon.ProcessId
+        $descendants = @(Get-ProcessTreeDescendants -RootPid $daemonPid -RootCreationDate $daemon.CreationDate -ByParent $byParent)
+        if ($descendants.Count -gt 0) {
+            $childSummary = ($descendants | ForEach-Object { "$($_.Name) ($($_.ProcessId))" }) -join ', '
+            Write-Host "Stopping installed daemon $($daemon.Name) (pid $daemonPid) with child process tree: $childSummary"
+        } else {
+            Write-Host "Stopping installed daemon $($daemon.Name) (pid $daemonPid)"
+        }
+
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & taskkill.exe /T /F /PID $daemonPid 2>&1 | Out-Null
+        }
+        finally {
+            $ErrorActionPreference = $prevEap
+        }
+
+        for ($i = $descendants.Count - 1; $i -ge 0; $i--) {
+            $childPid = [int]$descendants[$i].ProcessId
+            if (Get-Process -Id $childPid -ErrorAction SilentlyContinue) {
+                Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue
+                Write-Host "  Stopped lingering child $($descendants[$i].Name) (pid $childPid)"
+            }
+        }
+        if (Get-Process -Id $daemonPid -ErrorAction SilentlyContinue) {
+            Stop-Process -Id $daemonPid -Force -ErrorAction SilentlyContinue
+        }
     }
-    if ($daemons.Count -gt 0) {
-        Start-Sleep -Milliseconds 500
-    }
+
+    Start-Sleep -Milliseconds 500
 }
 
 Stop-InstalledDaemons

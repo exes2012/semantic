@@ -67,12 +67,13 @@ TimeSpan idleTimeout = TimeSpan.FromMinutes(
     double.TryParse(Environment.GetEnvironmentVariable("SEMANTIC_IDLE_TIMEOUT_MINUTES"), out double idleMinutes) && idleMinutes > 0
         ? idleMinutes
         : 30);
-var leases = new DaemonLeaseManager(TimeSpan.FromSeconds(90), idleTimeout);
+TimeSpan orphanGrace = DaemonLeaseManager.ResolveOrphanGrace();
+var leases = new DaemonLeaseManager(TimeSpan.FromSeconds(90), idleTimeout, orphanGrace);
 
 string pipeName = DaemonRegistry.PipeName(slnPath);
 string buildId = DaemonRegistry.ComputeBuildId(typeof(RpcDispatcher).Assembly.Location);
 
-var dispatcher = new RpcDispatcher(host, leases.RecordActivity);
+var dispatcher = new RpcDispatcher(host, leases.RecordActivity, leases);
 await using var server = new NamedPipeRpcServer(pipeName, dispatcher, () => shutdownCts.Cancel());
 
 // Bind the named pipe listener BEFORE publishing the registry file or clearing the loading marker.
@@ -98,14 +99,8 @@ _ = Task.Run(async () =>
 #pragma warning restore CA1031
 });
 
-using var lifecycle = new Timer(_ =>
-{
-    if (leases.SweepAndShouldStop())
-    {
-        Console.Error.WriteLine($"[daemon] idle timeout ({idleTimeout}); stopping");
-        shutdownCts.Cancel();
-    }
-}, null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
+TimeSpan sweepInterval = DaemonLifecycle.ComputeSweepInterval(idleTimeout, orphanGrace);
+using var lifecycle = DaemonLifecycle.CreateLifecycleTimer(host, dispatcher, leases, idleTimeout, orphanGrace, sweepInterval, shutdownCts);
 
 using var watcher = new WorkspaceFileWatcher(
     Path.GetDirectoryName(slnPath)!,
@@ -119,7 +114,9 @@ try
 catch (OperationCanceledException) { }
 finally
 {
+    lifecycle.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
     watcher.Dispose();
+    await server.DisposeAsync();
     host.IndexStore.SaveCacheNow();
     DaemonRegistry.Unregister(slnPath);
     DaemonStartup.ClearLoading(slnPath, Environment.ProcessId);
@@ -128,3 +125,66 @@ finally
 }
 
 #pragma warning restore CA1506
+
+internal static class DaemonLifecycle
+{
+    public static TimeSpan ComputeSweepInterval(TimeSpan idleTimeout, TimeSpan orphanGrace)
+    {
+        TimeSpan interval = DaemonLeaseManager.HubSweepInterval;
+        if (orphanGrace < TimeSpan.FromSeconds(20))
+        {
+            double ms = Math.Clamp(orphanGrace.TotalMilliseconds / 4.0, 100.0, interval.TotalMilliseconds);
+            interval = TimeSpan.FromMilliseconds(ms);
+        }
+        if (idleTimeout < TimeSpan.FromSeconds(40))
+        {
+            double ms = Math.Clamp(idleTimeout.TotalMilliseconds / 4.0, 100.0, interval.TotalMilliseconds);
+            interval = TimeSpan.FromMilliseconds(ms);
+        }
+        return interval;
+    }
+
+    public static Timer CreateLifecycleTimer(
+        WorkspaceHost host,
+        RpcDispatcher dispatcher,
+        DaemonLeaseManager leases,
+        TimeSpan idleTimeout,
+        TimeSpan orphanGrace,
+        TimeSpan sweepInterval,
+        CancellationTokenSource shutdownCts)
+    {
+        int sweeping = 0;
+        return new Timer(_ =>
+        {
+            if (Interlocked.Exchange(ref sweeping, 1) != 0) return;
+            try
+            {
+                bool activeBuilds = host.HasActiveBuilds || dispatcher.InFlightCount > 0;
+                if (!leases.SweepAndShouldStop(activeBuilds)) return;
+
+                string reason = leases.EverLeasedHub
+                    ? FormattableString.Invariant($"all hub leases empty for >= {orphanGrace.TotalSeconds:F0}s")
+                    : $"idle timeout ({idleTimeout})";
+                Console.Error.WriteLine($"[daemon] {reason}; stopping");
+                try
+                {
+                    shutdownCts.Cancel();
+                }
+                catch (ObjectDisposedException ex)
+                {
+                    Console.Error.WriteLine($"[daemon] shutdown signal skipped: {ex.Message}");
+                }
+            }
+#pragma warning disable CA1031 // Keep periodic sweep alive and diagnostic on unexpected failures.
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[daemon] lifecycle sweep error: {ex.GetType().Name}: {ex.Message}");
+            }
+#pragma warning restore CA1031
+            finally
+            {
+                Interlocked.Exchange(ref sweeping, 0);
+            }
+        }, null, sweepInterval, sweepInterval);
+    }
+}

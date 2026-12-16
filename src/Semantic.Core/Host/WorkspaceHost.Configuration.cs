@@ -92,9 +92,13 @@ public sealed partial class WorkspaceHost
             .SelectMany(directory => Directory.EnumerateFiles(directory, "*.dll", _shallow)
                 .Concat(Directory.EnumerateFiles(directory, "*.exe", _shallow)));
 
-    /// <summary>Releases workspace, index store, and analyzer resources.</summary>
+    private int _disposed;
+
+    /// <summary>Releases workspace, index store, running builds, and analyzer resources.</summary>
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        StopAndDisposeBuilds();
         _indexStore.Dispose();
         _workspace.Dispose();
         foreach (Microsoft.CodeAnalysis.Workspace workspace in _retiredWorkspaces) workspace.Dispose();

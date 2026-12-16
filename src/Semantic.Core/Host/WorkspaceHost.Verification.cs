@@ -12,6 +12,54 @@ public sealed partial class WorkspaceHost
     /// <summary>Gets the number of soft-timeout background builds currently still executing.</summary>
     public int ActiveBackgroundBuildCount => _bgBuilds.InFlightCount;
 
+    internal bool HasActiveBuilds
+    {
+        get
+        {
+            if (_bgBuilds.InFlightCount > 0) return true;
+            foreach (var tracked in _builds.Values)
+            {
+                try
+                {
+                    if (!tracked.Process.HasExited) return true;
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or ObjectDisposedException)
+                {
+                    Console.Error.WriteLine($"[build] build liveness check skipped: {ex.Message}");
+                }
+            }
+            return false;
+        }
+    }
+
+    private void StopAndDisposeBuilds()
+    {
+        _bgBuilds.Dispose();
+        foreach (string handle in _builds.Keys.ToArray())
+        {
+            if (!_builds.TryRemove(handle, out var tracked))
+                continue;
+            Semantic.Core.Process.BoundedProcessRunner.TryKillProcessTree(tracked.Process);
+            try
+            {
+                if (!tracked.Process.HasExited)
+                    tracked.Process.WaitForExit(500);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or ObjectDisposedException)
+            {
+                Console.Error.WriteLine($"[dispose] build process wait skipped for '{handle}': {ex.Message}");
+            }
+            try
+            {
+                tracked.Process.Dispose();
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+            {
+                Console.Error.WriteLine($"[dispose] build process dispose skipped for '{handle}': {ex.Message}");
+            }
+        }
+    }
+
     /// <summary>Drains one-shot completion reports of background builds that surpassed the soft timeout.</summary>
     public IReadOnlyList<Semantic.Core.Process.BackgroundBuildReport> DrainCompletedBackgroundBuilds() =>
         _bgBuilds.DrainCompleted();
@@ -481,11 +529,11 @@ public sealed partial class WorkspaceHost
 
         if (soft.BackgroundHandle is { } bgHandle)
         {
-            IDisposable inFlightLease = _bgBuilds.BeginInFlight();
+            Semantic.Core.Process.BackgroundBuildTracker.ActiveBuildRegistration reg = _bgBuilds.RegisterActive(bgHandle);
             string? trxPath = soft.TrxPath;
-            _ = Task.Run(async () =>
+            Task bgTask = Task.Run(async () =>
             {
-                using (inFlightLease)
+                using (reg)
                 {
                     (Semantic.Core.Process.BoundedProcessResult procRes, double dur) =
                         await bgHandle.WaitToCompletionAsync().ConfigureAwait(false);
@@ -500,7 +548,7 @@ public sealed partial class WorkspaceHost
                     string fullLog = Semantic.Core.Process.BackgroundBuildTracker.FormatCompletedLog(fullBody, finalSummary);
                     Semantic.Core.Process.BackgroundBuildTracker.UpdateBuildArtifactAtomic(artifactId, fullLog);
 
-                    if (finalRun.ExitCode == 0 && !finalRun.TimedOut)
+                    if (finalRun.ExitCode == 0 && !finalRun.TimedOut && !_bgBuilds.IsDisposed)
                     {
                         await TryRecoverDegradedAfterBuildAsync(configuration, CancellationToken.None).ConfigureAwait(false);
                     }
@@ -509,6 +557,7 @@ public sealed partial class WorkspaceHost
                         label, artifactHandle, finalRun.ExitCode, finalRun.TimedOut, dur, finalSummary));
                 }
             });
+            reg.AttachTask(bgTask);
         }
 
         string handoffSummary = FormattableString.Invariant(
