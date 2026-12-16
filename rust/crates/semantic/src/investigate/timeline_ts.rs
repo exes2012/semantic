@@ -1,8 +1,9 @@
 use tree_sitter::Node;
 
+use super::body_summary::format_chain_call_text;
 use super::extract_ts::unwrap_ts_expr;
 use super::normalize::compact_ws;
-use super::resolve::{clip_chars, first_named_child, node_text};
+use super::resolve::{first_named_child, node_text};
 use super::timeline::{
     format_call_text, is_trivial_timeline_call, shorten_receiver_text, EventCollector,
     MAX_TIMELINE_TEXT_CHARS,
@@ -34,6 +35,9 @@ pub(super) fn visit_ts(
                 .child_by_field_name("condition")
                 .map(|c| compact_ws(node_text(c, bytes)))
                 .unwrap_or_default();
+            let (cond_id, clean_c) = collector
+                .summary
+                .push_branch_cond(line, "if ", &cond_txt, true);
             let if_idx = collector.push_event(
                 line,
                 stmt_id,
@@ -49,8 +53,10 @@ pub(super) fn visit_ts(
                 visit_ts(collector, cond, bytes, depth + 1, stmt_id, Some(if_idx));
             }
             if let Some(cons) = node.child_by_field_name("consequence") {
+                let pushed = collector.summary.enter_body(cond_id, Some(&clean_c));
                 let cons_stmt = collector.alloc_stmt();
                 visit_ts(collector, cons, bytes, depth + 1, cons_stmt, Some(if_idx));
+                collector.summary.leave_body(pushed);
             }
             if let Some(alt) = node.child_by_field_name("alternative") {
                 let alt_stmt = collector.alloc_stmt();
@@ -66,6 +72,9 @@ pub(super) fn visit_ts(
             if let Some(val) = node.child_by_field_name("value") {
                 visit_ts(collector, val, bytes, depth, stmt_id, parent);
             }
+            let sw_cond = collector
+                .summary
+                .push_switch_cond(line, "switch ", &val_txt, true);
             let sw_idx = collector.push_event(
                 line,
                 stmt_id,
@@ -77,6 +86,7 @@ pub(super) fn visit_ts(
                 Vec::new(),
                 parent,
             );
+            let pushed_sw = collector.summary.enter_body(sw_cond, None);
             if let Some(body) = node.child_by_field_name("body") {
                 let mut sc = body.walk();
                 for sec in body.children(&mut sc) {
@@ -136,6 +146,7 @@ pub(super) fn visit_ts(
                     }
                 }
             }
+            collector.summary.leave_body(pushed_sw);
             return;
         }
         "for_statement" => {
@@ -203,6 +214,9 @@ pub(super) fn visit_ts(
                 .child_by_field_name("condition")
                 .map(|c| compact_ws(node_text(c, bytes)))
                 .unwrap_or_default();
+            let (cond_id, _) = collector
+                .summary
+                .push_branch_cond(line, "while ", &cond_txt, true);
             let loop_idx = collector.push_event(
                 line,
                 stmt_id,
@@ -218,8 +232,10 @@ pub(super) fn visit_ts(
                 visit_ts(collector, cond, bytes, depth + 1, stmt_id, Some(loop_idx));
             }
             if let Some(body) = node.child_by_field_name("body") {
+                let pushed = collector.summary.enter_body(cond_id, None);
                 let body_stmt = collector.alloc_stmt();
                 visit_ts(collector, body, bytes, depth + 1, body_stmt, Some(loop_idx));
+                collector.summary.leave_body(pushed);
             }
             return;
         }
@@ -228,6 +244,9 @@ pub(super) fn visit_ts(
                 .child_by_field_name("condition")
                 .map(|c| compact_ws(node_text(c, bytes)))
                 .unwrap_or_default();
+            let (cond_id, _) = collector
+                .summary
+                .push_branch_cond(line, "while ", &cond_txt, true);
             let loop_idx = collector.push_event(
                 line,
                 stmt_id,
@@ -240,8 +259,10 @@ pub(super) fn visit_ts(
                 parent,
             );
             if let Some(body) = node.child_by_field_name("body") {
+                let pushed = collector.summary.enter_body(cond_id, None);
                 let body_stmt = collector.alloc_stmt();
                 visit_ts(collector, body, bytes, depth + 1, body_stmt, Some(loop_idx));
+                collector.summary.leave_body(pushed);
             }
             if let Some(cond) = node.child_by_field_name("condition") {
                 visit_ts(collector, cond, bytes, depth + 1, stmt_id, Some(loop_idx));
@@ -391,6 +412,8 @@ pub(super) fn visit_ts(
             return;
         }
         "assignment_expression" | "augmented_assignment_expression" => {
+            collector.summary.record_ts_set(node, bytes);
+            collector.summary.mark_action();
             if let Some(right) = node.child_by_field_name("right") {
                 visit_ts(collector, right, bytes, depth, stmt_id, parent);
             }
@@ -420,6 +443,7 @@ pub(super) fn visit_ts(
             if let Some(arg) = node.child_by_field_name("argument") {
                 let unwrapped = unwrap_ts_expr(arg);
                 if unwrapped.kind() == "member_expression" {
+                    collector.summary.mark_action();
                     let raw = compact_ws(node_text(node, bytes));
                     collector.push_event(
                         line,
@@ -441,6 +465,7 @@ pub(super) fn visit_ts(
             for ch in node.named_children(&mut cursor) {
                 visit_ts(collector, ch, bytes, depth, stmt_id, parent);
             }
+            collector.summary.mark_action();
             let raw = compact_ws(node_text(node, bytes));
             collector.push_event(
                 line,
@@ -456,6 +481,7 @@ pub(super) fn visit_ts(
             return;
         }
         "throw_statement" => {
+            collector.summary.mark_action();
             let raw = compact_ws(node_text(node, bytes));
             collector.push_event(
                 line,
@@ -500,6 +526,9 @@ pub(super) fn visit_ts(
             );
             return;
         }
+        "variable_declarator" | "object" => {
+            collector.summary.record_ts_set(node, bytes);
+        }
         _ => {}
     }
 
@@ -526,6 +555,9 @@ fn visit_ts_else(
             .child_by_field_name("condition")
             .map(|c| compact_ws(node_text(c, bytes)))
             .unwrap_or_default();
+        let (cond_id, clean_c) = collector
+            .summary
+            .push_branch_cond(line, "else if ", &cond_txt, true);
         let elif_idx = collector.push_event(
             line,
             stmt_id,
@@ -541,8 +573,10 @@ fn visit_ts_else(
             visit_ts(collector, c, bytes, depth + 1, stmt_id, Some(elif_idx));
         }
         if let Some(cons) = inner.child_by_field_name("consequence") {
+            let pushed = collector.summary.enter_body(cond_id, Some(&clean_c));
             let cons_stmt = collector.alloc_stmt();
             visit_ts(collector, cons, bytes, depth + 1, cons_stmt, Some(elif_idx));
+            collector.summary.leave_body(pushed);
         }
         if let Some(next_alt) = inner.child_by_field_name("alternative") {
             let next_stmt = collector.alloc_stmt();
@@ -665,9 +699,18 @@ fn visit_ts_call_chain(
         visit_ts(collector, unrec, bytes, depth, stmt_id, parent);
     }
 
+    for link in &chain {
+        collector
+            .summary
+            .record_call_guard(link.line, link.tail_name.clone());
+    }
+
     let last_meaningful = chain.iter().rposition(|l| !l.is_trivial);
     let chosen_idx = last_meaningful.unwrap_or(chain.len() - 1);
     let all_trivial = last_meaningful.is_none();
+    if !all_trivial {
+        collector.summary.mark_action();
+    }
 
     let mut match_names = Vec::with_capacity(chain.len() * 2 + 1);
     for l in &chain {
@@ -687,22 +730,8 @@ fn visit_ts_call_chain(
     } else {
         let chosen_node = chain[chosen_idx].call_node;
         let raw_chosen = compact_ws(node_text(chosen_node, bytes));
-        if raw_chosen.chars().count() <= MAX_TIMELINE_TEXT_CHARS {
-            raw_chosen
-        } else if let Some((ref root_raw, _)) = chain[0].root_receiver {
-            let short = shorten_receiver_text(root_raw);
-            if short != *root_raw {
-                if let Some(rest) = raw_chosen.strip_prefix(root_raw.as_str()) {
-                    clip_chars(&format!("{short}{rest}"), MAX_TIMELINE_TEXT_CHARS)
-                } else {
-                    clip_chars(&raw_chosen, MAX_TIMELINE_TEXT_CHARS)
-                }
-            } else {
-                clip_chars(&raw_chosen, MAX_TIMELINE_TEXT_CHARS)
-            }
-        } else {
-            clip_chars(&raw_chosen, MAX_TIMELINE_TEXT_CHARS)
-        }
+        let root_raw = chain[0].root_receiver.as_ref().map(|(r, _)| r.as_str());
+        format_chain_call_text(raw_chosen, root_raw, MAX_TIMELINE_TEXT_CHARS)
     };
 
     collector.push_event(

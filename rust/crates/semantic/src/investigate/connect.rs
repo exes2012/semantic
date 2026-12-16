@@ -12,7 +12,8 @@ use super::artifact::{
     ResolvedTargetRecord,
 };
 use super::connect_summary::{
-    append_extra_evidence, collect_connect_extras, render_connect_text, SummaryRequest,
+    append_extra_evidence, build_connect_extras, collect_connect_index_data, render_connect_text,
+    ConnectExtras, SummaryRequest,
 };
 use super::connect_verify::{verify_call_edges, VerifySummary};
 use super::graph::{
@@ -222,20 +223,35 @@ pub(super) async fn run_connect(params: &Value, ctx: &WorkspaceContext) -> Agent
     let tree_cfg_locs = built.tree_config_locs.clone();
     let exclude_tests = parsed.exclude_tests;
     let graph_gen = graph.generation;
-    let extras = match super::views::inspect_cached_index(&ctx.anchor().root, move |index| {
-        collect_connect_extras(
+    let index_data = match super::views::inspect_cached_index(&ctx.anchor().root, move |index| {
+        collect_connect_index_data(
             index,
             graph_gen,
             &summary_requests,
             &raw_targets_clone,
             &tree_cfg_locs,
-            exclude_tests,
         )
     })
     .await
     {
-        Ok(ex) => ex,
+        Ok(data) => data,
         Err(msg) => return AgentResult::error(msg),
+    };
+    let extras = if index_data.inputs.is_empty() {
+        ConnectExtras {
+            summaries: Vec::new(),
+            config_hits: index_data.config_hits,
+        }
+    } else {
+        let root_clone = ctx.anchor().root.clone();
+        match tokio::task::spawn_blocking(move || {
+            build_connect_extras(&root_clone, index_data, exclude_tests)
+        })
+        .await
+        {
+            Ok(ex) => ex,
+            Err(err) => return AgentResult::error(format!("Connect summary AST worker failed: {err}")),
+        }
     };
     let mut extra_snippets = HashMap::new();
     let config_lines = append_extra_evidence(

@@ -1,10 +1,11 @@
 use tree_sitter::Node;
 
+use super::body_summary::{clean_cond_text, format_arm_guard_when};
 use super::normalize::compact_ws;
-use super::resolve::{clip_chars, extract_cs_simple_ident, first_named_child, node_text};
-use super::timeline::{
-    format_call_text, is_trivial_timeline_call, shorten_receiver_text, EventCollector,
-    MAX_TIMELINE_TEXT_CHARS,
+use super::resolve::{first_named_child, node_text};
+use super::timeline::EventCollector;
+use super::timeline_csharp_calls::{
+    find_cs_when_clause, summarize_cs_switch_section, visit_csharp_invocation_chain,
 };
 
 pub(super) fn visit_csharp(
@@ -33,6 +34,9 @@ pub(super) fn visit_csharp(
                 .child_by_field_name("condition")
                 .map(|c| compact_ws(node_text(c, bytes)))
                 .unwrap_or_default();
+            let (cond_id, clean_c) = collector
+                .summary
+                .push_branch_cond(line, "if ", &cond_txt, true);
             let if_idx = collector.push_event(
                 line,
                 stmt_id,
@@ -48,8 +52,10 @@ pub(super) fn visit_csharp(
                 visit_csharp(collector, cond, bytes, depth + 1, stmt_id, Some(if_idx));
             }
             if let Some(cons) = node.child_by_field_name("consequence") {
+                let pushed = collector.summary.enter_body(cond_id, Some(&clean_c));
                 let cons_stmt = collector.alloc_stmt();
                 visit_csharp(collector, cons, bytes, depth + 1, cons_stmt, Some(if_idx));
+                collector.summary.leave_body(pushed);
             }
             if let Some(alt) = node.child_by_field_name("alternative") {
                 let alt_stmt = collector.alloc_stmt();
@@ -65,6 +71,9 @@ pub(super) fn visit_csharp(
             if let Some(val) = node.child_by_field_name("value") {
                 visit_csharp(collector, val, bytes, depth, stmt_id, parent);
             }
+            let sw_cond = collector
+                .summary
+                .push_switch_cond(line, "switch ", &val_txt, true);
             let sw_idx = collector.push_event(
                 line,
                 stmt_id,
@@ -76,6 +85,7 @@ pub(super) fn visit_csharp(
                 Vec::new(),
                 parent,
             );
+            let pushed_sw = collector.summary.enter_body(sw_cond, None);
             if let Some(body) = node.child_by_field_name("body") {
                 let mut sc = body.walk();
                 for sec in body.children(&mut sc) {
@@ -86,27 +96,30 @@ pub(super) fn visit_csharp(
                     let pat = summarize_cs_switch_section(sec, bytes);
                     let arm_stmt = collector.alloc_stmt();
                     let arm_idx = collector.push_event(
-                        arm_line,
-                        arm_stmt,
-                        depth + 1,
-                        "ARM",
-                        pat,
-                        false,
-                        false,
-                        Vec::new(),
+                        arm_line, arm_stmt, depth + 1, "ARM", pat.clone(), false, false, Vec::new(),
                         Some(sw_idx),
                     );
+                    let mut guard_info: Option<(usize, String)> = None;
+                    if let Some((wc, g_clean)) = find_cs_when_clause(sec, bytes) {
+                        let pat_only = pat.split(" when ").next().unwrap_or(&pat);
+                        let g_id = collector.summary.push_cond(
+                            arm_line,
+                            format_arm_guard_when(pat_only, &g_clean, "when"),
+                            false,
+                        );
+                        visit_csharp(collector, wc, bytes, depth + 2, arm_stmt, Some(arm_idx));
+                        guard_info = Some((g_id, g_clean));
+                    }
+                    let pushed_g = guard_info
+                        .as_ref()
+                        .map(|(gid, gc)| collector.summary.enter_body(*gid, Some(gc)));
                     let mut sec_c = sec.walk();
                     for ch in sec.children(&mut sec_c) {
                         if ch.kind() == "break_statement"
                             || (!matches!(
                                 ch.kind(),
-                                "case"
-                                    | "default"
-                                    | ":"
-                                    | "when_clause"
-                                    | "case_switch_label"
-                                    | "case_pattern_switch_label"
+                                "case" | "default" | ":" | "when_clause"
+                                    | "case_switch_label" | "case_pattern_switch_label"
                                     | "default_switch_label"
                             ) && ch.is_named())
                         {
@@ -114,8 +127,12 @@ pub(super) fn visit_csharp(
                             visit_csharp(collector, ch, bytes, depth + 2, body_stmt, Some(arm_idx));
                         }
                     }
+                    if let Some(pg) = pushed_g {
+                        collector.summary.leave_body(pg);
+                    }
                 }
             }
+            collector.summary.leave_body(pushed_sw);
             return;
         }
         "switch_expression" => {
@@ -129,17 +146,14 @@ pub(super) fn visit_csharp(
                 visit_csharp(collector, val, bytes, depth, stmt_id, parent);
                 named.remove(0);
             }
+            let sw_cond = collector
+                .summary
+                .push_switch_cond(line, "switch ", &val_txt, true);
             let sw_idx = collector.push_event(
-                line,
-                stmt_id,
-                depth,
-                "MATCH",
-                format!("{val_txt} switch"),
-                false,
-                false,
-                Vec::new(),
-                parent,
+                line, stmt_id, depth, "MATCH", format!("{val_txt} switch"), false, false,
+                Vec::new(), parent,
             );
+            let pushed_sw = collector.summary.enter_body(sw_cond, None);
             for arm in named {
                 if arm.kind() != "switch_expression_arm" {
                     continue;
@@ -153,21 +167,32 @@ pub(super) fn visit_csharp(
                     .map(|p| format!("{} =>", compact_ws(node_text(*p, bytes))))
                     .unwrap_or_else(|| "_ =>".to_string());
                 let arm_idx = collector.push_event(
-                    arm_line,
-                    arm_stmt,
-                    depth + 1,
-                    "ARM",
-                    pat,
-                    false,
-                    false,
-                    Vec::new(),
+                    arm_line, arm_stmt, depth + 1, "ARM", pat.clone(), false, false, Vec::new(),
                     Some(sw_idx),
                 );
+                let mut pushed_g = None;
                 for part in parts.into_iter().skip(1) {
+                    if part.kind() == "when_clause" {
+                        if let Some(expr) = first_named_child(part) {
+                            let gc = clean_cond_text(node_text(expr, bytes), true);
+                            let g_id = collector.summary.push_cond(
+                                arm_line,
+                                format_arm_guard_when(&pat, &gc, "when"),
+                                false,
+                            );
+                            visit_csharp(collector, part, bytes, depth + 2, arm_stmt, Some(arm_idx));
+                            pushed_g = Some(collector.summary.enter_body(g_id, Some(&gc)));
+                        }
+                        continue;
+                    }
                     let p_stmt = collector.alloc_stmt();
                     visit_csharp(collector, part, bytes, depth + 2, p_stmt, Some(arm_idx));
                 }
+                if let Some(pg) = pushed_g {
+                    collector.summary.leave_body(pg);
+                }
             }
+            collector.summary.leave_body(pushed_sw);
             return;
         }
         "for_statement" => {
@@ -226,6 +251,9 @@ pub(super) fn visit_csharp(
                 .child_by_field_name("condition")
                 .map(|c| compact_ws(node_text(c, bytes)))
                 .unwrap_or_default();
+            let (cond_id, _) = collector
+                .summary
+                .push_branch_cond(line, "while ", &cond_txt, true);
             let loop_idx = collector.push_event(
                 line,
                 stmt_id,
@@ -237,9 +265,14 @@ pub(super) fn visit_csharp(
                 Vec::new(),
                 parent,
             );
+            if let Some(cond) = node.child_by_field_name("condition") {
+                visit_csharp(collector, cond, bytes, depth + 1, stmt_id, Some(loop_idx));
+            }
             if let Some(body) = node.child_by_field_name("body") {
+                let pushed = collector.summary.enter_body(cond_id, None);
                 let body_stmt = collector.alloc_stmt();
                 visit_csharp(collector, body, bytes, depth + 1, body_stmt, Some(loop_idx));
+                collector.summary.leave_body(pushed);
             }
             return;
         }
@@ -248,6 +281,9 @@ pub(super) fn visit_csharp(
                 .child_by_field_name("condition")
                 .map(|c| compact_ws(node_text(c, bytes)))
                 .unwrap_or_default();
+            let (cond_id, _) = collector
+                .summary
+                .push_branch_cond(line, "while ", &cond_txt, true);
             let loop_idx = collector.push_event(
                 line,
                 stmt_id,
@@ -260,8 +296,13 @@ pub(super) fn visit_csharp(
                 parent,
             );
             if let Some(body) = node.child_by_field_name("body") {
+                let pushed = collector.summary.enter_body(cond_id, None);
                 let body_stmt = collector.alloc_stmt();
                 visit_csharp(collector, body, bytes, depth + 1, body_stmt, Some(loop_idx));
+                collector.summary.leave_body(pushed);
+            }
+            if let Some(cond) = node.child_by_field_name("condition") {
+                visit_csharp(collector, cond, bytes, depth + 1, stmt_id, Some(loop_idx));
             }
             return;
         }
@@ -370,6 +411,13 @@ pub(super) fn visit_csharp(
             return;
         }
         "assignment_expression" => {
+            collector.summary.record_cs_set(node, bytes);
+            if node
+                .parent()
+                .is_none_or(|p| p.kind() != "initializer_expression")
+            {
+                collector.summary.mark_action();
+            }
             if let Some(right) = node.child_by_field_name("right") {
                 visit_csharp(collector, right, bytes, depth, stmt_id, parent);
             }
@@ -400,6 +448,7 @@ pub(super) fn visit_csharp(
             if is_inc_dec {
                 if let Some(target) = first_named_child(node) {
                     if target.kind() == "member_access_expression" {
+                        collector.summary.mark_action();
                         let raw = compact_ws(node_text(node, bytes));
                         collector.push_event(
                             line,
@@ -422,6 +471,7 @@ pub(super) fn visit_csharp(
             for ch in node.named_children(&mut cursor) {
                 visit_csharp(collector, ch, bytes, depth, stmt_id, parent);
             }
+            collector.summary.mark_action();
             let raw = compact_ws(node_text(node, bytes));
             collector.push_event(
                 line,
@@ -437,6 +487,7 @@ pub(super) fn visit_csharp(
             return;
         }
         "throw_statement" | "throw_expression" => {
+            collector.summary.mark_action();
             let raw = compact_ws(node_text(node, bytes));
             collector.push_event(
                 line,
@@ -450,6 +501,9 @@ pub(super) fn visit_csharp(
                 parent,
             );
             return;
+        }
+        "variable_declarator" => {
+            collector.summary.record_cs_set(node, bytes);
         }
         "break_statement" => {
             collector.push_event(
@@ -502,6 +556,9 @@ fn visit_csharp_else(
             .child_by_field_name("condition")
             .map(|c| compact_ws(node_text(c, bytes)))
             .unwrap_or_default();
+        let (cond_id, clean_c) = collector
+            .summary
+            .push_branch_cond(alt_line, "else if ", &ac, true);
         let elif_idx = collector.push_event(
             alt_line,
             stmt_id,
@@ -517,8 +574,10 @@ fn visit_csharp_else(
             visit_csharp(collector, c, bytes, depth + 1, stmt_id, Some(elif_idx));
         }
         if let Some(cons) = alt.child_by_field_name("consequence") {
+            let pushed = collector.summary.enter_body(cond_id, Some(&clean_c));
             let cons_stmt = collector.alloc_stmt();
             visit_csharp(collector, cons, bytes, depth + 1, cons_stmt, Some(elif_idx));
+            collector.summary.leave_body(pushed);
         }
         if let Some(next_alt) = alt.child_by_field_name("alternative") {
             let next_stmt = collector.alloc_stmt();
@@ -541,239 +600,10 @@ fn visit_csharp_else(
     }
 }
 
-struct CsCallInfo<'a> {
-    node: Node<'a>,
-    line: usize,
-    is_spawn: bool,
-    is_trivial: bool,
-    method_base: String,
-    callee_display: String,
-    root_expr: Option<(String, Node<'a>)>,
-}
-
-fn inspect_cs_call<'a>(node: Node<'a>, bytes: &[u8]) -> CsCallInfo<'a> {
-    let line = node.start_position().row + 1;
-    let mut is_spawn = false;
-    let mut method_base = String::new();
-    let mut callee_display = String::new();
-    let mut root_expr = None;
-
-    if let Some(fnode) = node.child_by_field_name("function") {
-        if fnode.kind() == "member_access_expression" {
-            let method = fnode
-                .child_by_field_name("name")
-                .map(|n| extract_cs_simple_ident(n, bytes))
-                .unwrap_or_default();
-            let expr_node = fnode.child_by_field_name("expression");
-            let raw_recv = expr_node
-                .map(|e| compact_ws(node_text(e, bytes)))
-                .unwrap_or_default();
-            if let Some(en) = expr_node {
-                root_expr = Some((raw_recv.clone(), en));
-            }
-            let short_recv = shorten_receiver_text(&raw_recv);
-            method_base = method.split('<').next().unwrap_or(&method).to_string();
-            is_spawn = is_cs_spawn_call(&short_recv, &method);
-            callee_display = if short_recv.is_empty() {
-                method
-            } else {
-                format!("{short_recv}.{method}")
-            };
-        } else {
-            callee_display = compact_ws(node_text(fnode, bytes));
-            method_base = extract_cs_simple_ident(fnode, bytes);
-        }
-    }
-
-    let is_trivial = !is_spawn && is_trivial_timeline_call(&callee_display, &method_base);
-    CsCallInfo {
-        node,
-        line,
-        is_spawn,
-        is_trivial,
-        method_base,
-        callee_display,
-        root_expr,
-    }
-}
-
-fn visit_csharp_invocation_chain(
-    collector: &mut EventCollector,
-    node: Node<'_>,
-    bytes: &[u8],
-    depth: usize,
-    stmt_id: usize,
-    parent: Option<usize>,
-) {
-    let mut chain_rev = Vec::new();
-    let mut cur = node;
-    loop {
-        let info = inspect_cs_call(cur, bytes);
-        let next_inv = info.root_expr.as_ref().and_then(|(_, en)| {
-            let mut u = *en;
-            while u.kind() == "parenthesized_expression" {
-                u = first_named_child(u)?;
-            }
-            (u.kind() == "invocation_expression").then_some(u)
-        });
-        chain_rev.push(info);
-        if let Some(prev) = next_inv {
-            cur = prev;
-        } else {
-            break;
-        }
-    }
-    chain_rev.reverse();
-    let chain = chain_rev;
-
-    if let Some((_, root_node)) = chain[0].root_expr.as_ref() {
-        if !matches!(
-            root_node.kind(),
-            "identifier" | "this_expression" | "member_access_expression" | "predefined_type"
-        ) {
-            visit_csharp(collector, *root_node, bytes, depth, stmt_id, parent);
-        }
-    }
-
-    if chain.iter().any(|l| l.is_spawn) {
-        for link in &chain {
-            let text = format_single_cs_call(link, bytes);
-            let match_names = vec![
-                link.method_base.clone(),
-                link.callee_display.clone(),
-                text.clone(),
-            ];
-            if link.is_spawn {
-                let spawn_idx = collector.push_event(
-                    link.line,
-                    stmt_id,
-                    depth,
-                    "SPAWN",
-                    text,
-                    true,
-                    false,
-                    match_names,
-                    parent,
-                );
-                if let Some(args) = link.node.child_by_field_name("arguments") {
-                    visit_csharp(collector, args, bytes, depth + 1, stmt_id, Some(spawn_idx));
-                }
-            } else {
-                collector.push_event(
-                    link.line,
-                    stmt_id,
-                    depth,
-                    "CALL",
-                    text,
-                    false,
-                    link.is_trivial,
-                    match_names,
-                    parent,
-                );
-                if let Some(args) = link.node.child_by_field_name("arguments") {
-                    visit_csharp(collector, args, bytes, depth, stmt_id, parent);
-                }
-            }
-        }
-        return;
-    }
-
-    let last_meaningful = chain.iter().rposition(|l| !l.is_trivial);
-    let chosen_idx = last_meaningful.unwrap_or(chain.len() - 1);
-    let all_trivial = last_meaningful.is_none();
-
-    let mut match_names = Vec::with_capacity(chain.len() * 2 + 1);
-    for l in &chain {
-        match_names.push(l.method_base.clone());
-        match_names.push(l.callee_display.clone());
-    }
-    let full_raw = compact_ws(node_text(chain.last().unwrap().node, bytes));
-    match_names.push(full_raw);
-
-    let text = if chosen_idx == 0 {
-        format_single_cs_call(&chain[0], bytes)
-    } else {
-        let raw_chosen = compact_ws(node_text(chain[chosen_idx].node, bytes));
-        if raw_chosen.chars().count() <= MAX_TIMELINE_TEXT_CHARS {
-            raw_chosen
-        } else if let Some((ref root_raw, _)) = chain[0].root_expr {
-            let short = shorten_receiver_text(root_raw);
-            if short != *root_raw {
-                if let Some(rest) = raw_chosen.strip_prefix(root_raw.as_str()) {
-                    clip_chars(&format!("{short}{rest}"), MAX_TIMELINE_TEXT_CHARS)
-                } else {
-                    clip_chars(&raw_chosen, MAX_TIMELINE_TEXT_CHARS)
-                }
-            } else {
-                clip_chars(&raw_chosen, MAX_TIMELINE_TEXT_CHARS)
-            }
-        } else {
-            clip_chars(&raw_chosen, MAX_TIMELINE_TEXT_CHARS)
-        }
-    };
-
-    collector.push_event(
-        chain[chosen_idx].line,
-        stmt_id,
-        depth,
-        "CALL",
-        text,
-        false,
-        all_trivial,
-        match_names,
-        parent,
-    );
-
-    for link in &chain {
-        if let Some(args) = link.node.child_by_field_name("arguments") {
-            let before = collector.events.len();
-            visit_csharp(collector, args, bytes, depth, stmt_id, parent);
-            if link.is_trivial {
-                collector.mark_trivial_only_closures_after(before);
-            }
-        }
-    }
-}
-
-fn format_single_cs_call(link: &CsCallInfo<'_>, bytes: &[u8]) -> String {
-    let args_txt = link
-        .node
-        .child_by_field_name("arguments")
-        .map(|a| compact_ws(node_text(a, bytes)))
-        .unwrap_or_else(|| "()".to_string());
-    format_call_text(&link.callee_display, &args_txt)
-}
-
 fn has_cs_modifier(node: Node<'_>, bytes: &[u8], kw: &str) -> bool {
     let mut c = node.walk();
     let found = node
         .children(&mut c)
         .any(|ch| ch.kind() == "modifier" && compact_ws(node_text(ch, bytes)) == kw);
     found
-}
-
-fn is_cs_spawn_call(recv: &str, method: &str) -> bool {
-    let m_base = method.split('<').next().unwrap_or(method);
-    (recv == "Task" && m_base == "Run")
-        || (recv.ends_with(".Factory") && m_base == "StartNew")
-        || (recv == "Task.Factory" && m_base == "StartNew")
-}
-
-fn summarize_cs_switch_section(sec: Node<'_>, bytes: &[u8]) -> String {
-    let mut labels = Vec::new();
-    let mut c = sec.walk();
-    for ch in sec.children(&mut c) {
-        match ch.kind() {
-            "case_switch_label" | "case_pattern_switch_label" | "default_switch_label" => {
-                labels.push(compact_ws(node_text(ch, bytes)));
-            }
-            _ => {}
-        }
-    }
-    if labels.is_empty() {
-        let first_line = node_text(sec, bytes).lines().next().unwrap_or("case");
-        compact_ws(first_line)
-    } else {
-        labels.join(" ")
-    }
 }

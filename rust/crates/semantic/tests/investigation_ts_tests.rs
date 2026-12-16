@@ -448,3 +448,126 @@ async fn measure_gmar_tikkun_ts_investigation() {
     println!("=== TIMELINE synthesize ===\n{rendered}\n=== END TIMELINE ===");
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn ts_body_summaries_when_sets_guarded_calls_and_bom_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("static/data")).unwrap();
+    fs::write(root.join("package.json"), r#"{"name":"ts-v3-demo"}"#).unwrap();
+
+    // DERIVATION src/player.ts:
+    // L12 if (strict), L13 this.validateFrame(), L15 if (useExternal),
+    // L16 this.retries = DEFAULT_SETTLE_MS, L18 this.applyOptions({ settleMs: DEFAULT_SETTLE_MS }),
+    // L22 if (!useExternal), L23 this.legacyEmit(), L25 this.encrypted = true
+    fs::write(
+        root.join("src/player.ts"),
+        r#"export const DEFAULT_SETTLE_MS = 250;
+
+export class StreamPlayer {
+  retries: number = 0;
+  encrypted: boolean = false;
+
+  validateFrame(): void {}
+  legacyEmit(): void {}
+  applyOptions(_opts: { settleMs: number }): void {}
+
+  applyConfig(strict: boolean, useExternal: boolean): void {
+    if (strict) {
+      this.validateFrame();
+    }
+    if (useExternal) {
+      this.retries = DEFAULT_SETTLE_MS;
+    }
+    this.applyOptions({ settleMs: DEFAULT_SETTLE_MS });
+  }
+
+  applyLegacy(useExternal: boolean): void {
+    if (!useExternal) {
+      this.legacyEmit();
+    }
+    this.encrypted = true;
+  }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("static/data/catalog.json"),
+        "\u{feff}// catalog header\n{\n  \"applyConfig\": true,\n  \"profile\": \"strict_ts\",\n}\n",
+    )
+    .unwrap();
+
+    let mut idx = FactIndex::new();
+    let stats = idx.refresh(root);
+    assert_eq!(stats.parse_errors, 0, "BOM + JSONC catalog.json must parse with 0 errors");
+    assert_eq!(idx.config_tokens("apply_config").len(), 1);
+
+    let hub = Hub::discover(Some(root), None).unwrap();
+
+    let conn = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "connect",
+                "targets": ["StreamPlayer::applyConfig", "validateFrame"],
+                "budget": 4000
+            }),
+        )
+        .await;
+    assert!(!conn.is_error(), "{}", conn.summary);
+    let conn_text = render_compact("read", &conn);
+    assert!(
+        conn_text.contains("this.validateFrame :13 (if strict)")
+            && conn_text.contains("when: if strict :12 · if useExternal :15")
+            && conn_text.contains("sets: this.retries = DEFAULT_SETTLE_MS :16 · settleMs: DEFAULT_SETTLE_MS :18")
+            && conn_text.contains("static/data/catalog.json:3"),
+        "expected TS connect V3 summary + BOM JSON hit:\n{conn_text}"
+    );
+
+    let tl = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "timeline",
+                "target": "StreamPlayer::applyConfig",
+                "include": "summary",
+                "budget": 4000
+            }),
+        )
+        .await;
+    assert!(!tl.is_error(), "{}", tl.summary);
+    let tl_text = render_compact("read", &tl);
+    assert!(
+        tl_text.contains("this.validateFrame :13 (if strict)")
+            && tl_text.contains("when: if strict :12 · if useExternal :15")
+            && tl_text.contains("sets: this.retries = DEFAULT_SETTLE_MS :16 · settleMs: DEFAULT_SETTLE_MS :18"),
+        "expected TS timeline include='summary':\n{tl_text}"
+    );
+
+    let cmp = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "compare",
+                "targets": ["StreamPlayer::applyConfig", "StreamPlayer::applyLegacy"],
+                "include": "summary",
+                "budget": 4000
+            }),
+        )
+        .await;
+    assert!(!cmp.is_error(), "{}", cmp.summary);
+    let cmp_text = render_compact("read", &cmp);
+    assert!(
+        cmp_text.contains("this.validateFrame :13 (if strict)")
+            && cmp_text.contains("when: if strict :12 · if useExternal :15")
+            && cmp_text.contains("sets: this.retries = DEFAULT_SETTLE_MS :16 · settleMs: DEFAULT_SETTLE_MS :18")
+            && cmp_text.contains("this.legacyEmit :23 (if !useExternal)")
+            && cmp_text.contains("when: if !useExternal :22")
+            && cmp_text.contains("sets: this.encrypted = true :25"),
+        "expected TS compare include='summary':\n{cmp_text}"
+    );
+
+    hub.shutdown().await;
+}

@@ -1088,6 +1088,8 @@ pub fn check_gate(g: GateKind) -> bool {
     );
     assert!(
         text.contains("handle_eval  src/edit.rs:26-60\n  calls: session.checkpoint :42, solve_with_profile_templates_and_catalog :43, session.replace :44, step_c :47, step_d :48, step_e :49, step_f :50, step_g :51 …")
+            && text.contains("  when: if _f.is_none() :39")
+            && text.contains("  sets: session.dirty = true :45")
             && text.contains("  keys: file, yaml, dry_run, strict, profile   writes: session.dirty   exits: return ×1, ? ×1"),
         "unexpected body summary formatting/filtering/dedup/max-8:\n{text}"
     );
@@ -1124,7 +1126,7 @@ pub fn check_gate(g: GateKind) -> bool {
             json!({
                 "view": "connect",
                 "targets": ["handle_eval", "notify_local_mutation"],
-                "budget": 780
+                "budget": 900
             }),
         )
         .await;
@@ -1164,5 +1166,81 @@ pub fn check_gate(g: GateKind) -> bool {
         "expected unquoted config key connect path:\n{unquoted_text}"
     );
 
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn connect_body_summaries_include_when_sets_guarded_calls_and_bom_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("static/data")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"v3_connect_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    // DERIVATION: prepare_render lines: L9 fn, L10 if !dry_run, L11 dispatch_frame(),
+    // L13 if uses_external, L14 player.settle_seconds = EXTERNAL_SETTLE_SECONDS,
+    // L17 settle_seconds: EXTERNAL_SETTLE_SECONDS, L20 finish_render(opts)
+    fs::write(
+        root.join("src/render.rs"),
+        r#"pub const EXTERNAL_SETTLE_SECONDS: u64 = 5;
+
+pub struct RenderOptions { pub settle_seconds: u64, pub dry_run: bool }
+pub struct Player { pub settle_seconds: u64 }
+
+pub fn dispatch_frame() {}
+pub fn finish_render(_opts: RenderOptions) {}
+
+pub fn prepare_render(dry_run: bool, uses_external: bool, player: &mut Player) {
+    if !dry_run {
+        dispatch_frame();
+    }
+    if uses_external {
+        player.settle_seconds = EXTERNAL_SETTLE_SECONDS;
+    }
+    let opts = RenderOptions {
+        settle_seconds: EXTERNAL_SETTLE_SECONDS,
+        dry_run,
+    };
+    finish_render(opts);
+}
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub mod render;\n").unwrap();
+    fs::write(
+        root.join("static/data/catalog.json"),
+        "\u{feff}// catalog header\n{\n  /* block\n     comment */\n  \"prepareRender\": true,\n  \"items\": [\"prepare_render\",],\n}\n",
+    )
+    .unwrap();
+
+    let mut idx = FactIndex::new();
+    let stats = idx.refresh(root);
+    assert_eq!(stats.parse_errors, 0, "BOM + JSONC catalog.json must parse with 0 errors");
+    assert_eq!(idx.config_tokens("prepare_render").len(), 2);
+
+    let hub = Hub::discover(Some(root), None).unwrap();
+    let res = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "connect",
+                "targets": ["prepare_render", "dispatch_frame"],
+                "budget": 4000
+            }),
+        )
+        .await;
+    assert!(!res.is_error(), "{}", res.summary);
+    let text = render_compact("read", &res);
+    assert!(
+        text.contains("dispatch_frame :11 (if !dry_run)")
+            && text.contains("when: if !dry_run :10 · if uses_external :13")
+            && text.contains("sets: player.settle_seconds = EXTERNAL_SETTLE_SECONDS :14 · settle_seconds: EXTERNAL_SETTLE_SECONDS :17")
+            && text.contains("static/data/catalog.json:5")
+            && text.contains("static/data/catalog.json:6"),
+        "expected V3 when/sets/guarded-call + BOM catalog hit in connect:\n{text}"
+    );
     hub.shutdown().await;
 }

@@ -2,14 +2,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::routing::split_file_symbol;
-
 use super::artifact::{extract_source_window, EvidenceRecord};
+use super::body_summary::BodySummaryFacts;
 use super::connect::{BuiltOutput, ConnectParams};
 use super::connect_verify::VerifySummary;
 use super::graph::parse_string_key_target;
-use super::model::{Def, DefId, DefKind, IndexStats, OccKind};
+use super::model::{Def, DefId, DefKind, IndexStats, Occ, OccKind};
 use super::normalize::{is_trivial_call, shorten_receiver_text};
 use super::resolve::format_index_footer;
+use super::timeline::collect_body_events;
 use super::{is_stop_name, normalize_ident, FactIndex};
 
 const MAX_CALLS_PER_SUMMARY: usize = 8;
@@ -47,15 +48,25 @@ pub(super) struct ConnectExtras {
     pub(super) config_hits: Vec<AutoConfigHit>,
 }
 
-pub(super) fn collect_connect_extras(
+pub(super) struct ResolvedSummaryInput {
+    pub(super) is_terminal: bool,
+    pub(super) def: Def,
+    pub(super) occs: Vec<Occ>,
+}
+
+pub(super) struct ConnectIndexData {
+    pub(super) inputs: Vec<ResolvedSummaryInput>,
+    pub(super) config_hits: Vec<AutoConfigHit>,
+}
+
+pub(super) fn collect_connect_index_data(
     index: &FactIndex,
     expected_gen: u64,
     requests: &[SummaryRequest],
     raw_targets: &[String],
     tree_config_locs: &HashSet<(String, usize)>,
-    exclude_tests: bool,
-) -> ConnectExtras {
-    let mut summaries = Vec::with_capacity(requests.len());
+) -> ConnectIndexData {
+    let mut inputs = Vec::with_capacity(requests.len());
     let mut seen_defs: HashSet<DefId> = HashSet::new();
 
     for req in requests {
@@ -65,16 +76,48 @@ pub(super) fn collect_connect_extras(
         if !seen_defs.insert(def.id) {
             continue;
         }
-        if let Some(block) = build_one_body_summary(index, def, req.is_terminal, exclude_tests) {
-            summaries.push(block);
-        }
+        inputs.push(ResolvedSummaryInput {
+            is_terminal: req.is_terminal,
+            def: def.clone(),
+            occs: index.occurrences_in(def.id).to_vec(),
+        });
     }
 
     let config_hits = collect_auto_config_hits(index, raw_targets, tree_config_locs);
+    ConnectIndexData {
+        inputs,
+        config_hits,
+    }
+}
 
+pub(super) fn build_connect_extras(
+    root: &Path,
+    data: ConnectIndexData,
+    exclude_tests: bool,
+) -> ConnectExtras {
+    let mut file_cache: HashMap<String, String> = HashMap::new();
+    let mut summaries = Vec::with_capacity(data.inputs.len());
+    for input in data.inputs {
+        let facts = match collect_body_events(root, &input.def, &mut file_cache) {
+            Ok(col) => Some(col.summary),
+            Err(err) => {
+                eprintln!("[investigate/summary] {err}");
+                None
+            }
+        };
+        if let Some(block) = build_body_summary_block(
+            &input.def,
+            &input.occs,
+            facts.as_ref(),
+            input.is_terminal,
+            exclude_tests,
+        ) {
+            summaries.push(block);
+        }
+    }
     ConnectExtras {
         summaries,
-        config_hits,
+        config_hits: data.config_hits,
     }
 }
 
@@ -94,18 +137,21 @@ fn resolve_summary_def<'a>(
         .find(|d| d.file == req.file && d.line == req.line && d.qualified == req.qualified)
 }
 
-fn build_one_body_summary(
-    index: &FactIndex,
+pub(super) fn build_body_summary_block(
     def: &Def,
+    occs: &[Occ],
+    facts: Option<&BodySummaryFacts>,
     is_terminal: bool,
     exclude_tests: bool,
 ) -> Option<BodySummaryBlock> {
-    let occs = index.occurrences_in(def.id);
     if def.kind == DefKind::Property && occs.is_empty() && def.exits.is_empty() {
         return None;
     }
 
-    let mut call_first: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut used_guards = facts
+        .map(|f| vec![false; f.call_guards.len()])
+        .unwrap_or_default();
+    let mut call_first: HashMap<String, (usize, usize, Option<String>)> = HashMap::new();
     let mut key_first: HashMap<String, (usize, usize)> = HashMap::new();
     let mut write_first: HashMap<String, (usize, usize)> = HashMap::new();
 
@@ -123,6 +169,8 @@ fn build_one_body_summary(
                 if is_trivial_call(&raw_callee, &occ.name) {
                     continue;
                 }
+                let guard = facts
+                    .and_then(|f| f.take_call_guard(&mut used_guards, occ.line, &occ.name));
                 let display = match occ.qualifier.as_deref() {
                     Some(q) if occ.is_method_call => {
                         format!("{}.{}", shorten_receiver_text(q), occ.name)
@@ -136,8 +184,13 @@ fn build_one_body_summary(
                 };
                 call_first
                     .entry(display)
-                    .and_modify(|(ln, _)| *ln = (*ln).min(occ.line))
-                    .or_insert((occ.line, seq));
+                    .and_modify(|(ln, _, g)| {
+                        if occ.line < *ln {
+                            *ln = occ.line;
+                            *g = guard.clone();
+                        }
+                    })
+                    .or_insert((occ.line, seq, guard));
             }
             OccKind::Literal if occ.key_arg => {
                 key_first
@@ -159,9 +212,9 @@ fn build_one_body_summary(
         }
     }
 
-    let mut calls_vec: Vec<(usize, usize, String)> = call_first
+    let mut calls_vec: Vec<(usize, usize, String, Option<String>)> = call_first
         .into_iter()
-        .map(|(name, (ln, seq))| (ln, seq, name))
+        .map(|(name, (ln, seq, g))| (ln, seq, name, g))
         .collect();
     calls_vec.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let calls_overflow = calls_vec.len() > MAX_CALLS_PER_SUMMARY;
@@ -175,7 +228,10 @@ fn build_one_body_summary(
     } else {
         let mut s = calls_vec
             .iter()
-            .map(|(ln, _, name)| format!("{name} :{ln}"))
+            .map(|(ln, _, name, guard)| match guard.as_deref() {
+                Some(g) => format!("{name} :{ln} (if {g})"),
+                None => format!("{name} :{ln}"),
+            })
             .collect::<Vec<_>>()
             .join(", ");
         if calls_overflow {
@@ -189,20 +245,45 @@ fn build_one_body_summary(
     let exits_str = format_exits(def.exits);
 
     let line1 = format!("{}  {}:{}-{}", def.qualified, def.file, def.line, def.end_line);
-    let line2 = format!("  calls: {calls_str}");
-    let line3 = format!("  keys: {keys_str}   writes: {writes_str}   exits: {exits_str}");
-    let compact_label = format!(
-        "{} (calls: {calls_str}; keys: {keys_str}; writes: {writes_str}; exits: {exits_str})",
-        def.qualified
-    );
+    let mut lines = vec![line1, format!("  calls: {calls_str}")];
+    let mut label_parts = vec![format!("calls: {calls_str}")];
+    if let Some(f) = facts {
+        let (when_items, when_ov) = f.format_when_items();
+        if !when_items.is_empty() {
+            let w = format_dot_list(&when_items, when_ov);
+            lines.push(format!("  when: {w}"));
+            label_parts.push(format!("when: {w}"));
+        }
+        let (set_items, set_ov) = f.format_sets_items();
+        if !set_items.is_empty() {
+            let s = format_dot_list(&set_items, set_ov);
+            lines.push(format!("  sets: {s}"));
+            label_parts.push(format!("sets: {s}"));
+        }
+    }
+    lines.push(format!(
+        "  keys: {keys_str}   writes: {writes_str}   exits: {exits_str}"
+    ));
+    label_parts.push(format!(
+        "keys: {keys_str}; writes: {writes_str}; exits: {exits_str}"
+    ));
+    let compact_label = format!("{} ({})", def.qualified, label_parts.join("; "));
 
     Some(BodySummaryBlock {
         is_terminal,
         file: def.file.clone(),
         line: def.line,
-        lines: vec![line1, line2, line3],
+        lines,
         compact_label,
     })
+}
+
+fn format_dot_list(items: &[String], overflow: bool) -> String {
+    let mut s = items.join(" · ");
+    if overflow {
+        s.push_str(" …");
+    }
+    s
 }
 
 fn sort_deduped_items(map: HashMap<String, (usize, usize)>, max: usize) -> (Vec<String>, bool) {

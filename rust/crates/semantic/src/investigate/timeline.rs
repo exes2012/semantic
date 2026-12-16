@@ -11,7 +11,10 @@ use super::artifact::{
     extract_source_window, store_investigation_artifact, CandidateRecord, EvidenceRecord,
     ResolvedTargetRecord,
 };
-use super::model::{Def, FileLang, IndexStats};
+use super::body_summary::BodySummaryFacts;
+use super::body_summary_views::render_single_timeline_summary;
+use super::connect_summary::build_body_summary_block;
+use super::model::{Def, FileLang, IndexStats, Occ};
 use super::normalize::compact_ws;
 use super::resolve::{
     clip_chars, def_kind_label, format_index_footer, is_callable_def_kind, param_bool, param_str,
@@ -32,6 +35,7 @@ const ASYNC_FOOTNOTE: &str =
 struct TimelineParams {
     target: String,
     events: Vec<String>,
+    include_summary: bool,
     exclude_tests: bool,
     budget: usize,
 }
@@ -51,7 +55,7 @@ pub(super) struct TimelineEvent {
 
 struct TimelineLookup {
     resolved_record: ResolvedTargetRecord,
-    picked: Option<(Def, usize)>,
+    picked: Option<(Def, usize, Vec<Occ>)>,
     suggestions: Vec<String>,
     only_in_test: bool,
 }
@@ -73,6 +77,7 @@ enum TimelineRow {
 #[derive(Default)]
 pub(super) struct EventCollector {
     pub(super) events: Vec<TimelineEvent>,
+    pub(super) summary: BodySummaryFacts,
     next_stmt_id: usize,
 }
 
@@ -143,6 +148,29 @@ pub(super) fn is_trivial_timeline_call(callee_display: &str, tail_name: &str) ->
     super::normalize::is_trivial_call(callee_display, tail_name)
 }
 
+pub(super) fn collect_body_events(
+    root: &Path,
+    def: &Def,
+    file_cache: &mut HashMap<String, String>,
+) -> Result<EventCollector, String> {
+    with_parsed_def_node(root, def, file_cache, |src, fn_node, lang| {
+        let bytes = src.as_bytes();
+        let mut collector = EventCollector::default();
+        if let Some(body) = fn_node.child_by_field_name("body") {
+            let root_stmt = collector.alloc_stmt();
+            match lang {
+                FileLang::CSharp => visit_csharp(&mut collector, body, bytes, 0, root_stmt, None),
+                FileLang::Rust => visit_rust(&mut collector, body, bytes, 0, root_stmt, None),
+                FileLang::Ts | FileLang::Tsx => {
+                    visit_ts(&mut collector, body, bytes, 0, root_stmt, None);
+                }
+                FileLang::Json | FileLang::Yaml | FileLang::Toml => {}
+            }
+        }
+        collector
+    })
+}
+
 /// Executes `read(view="timeline", ...)` via an on-demand tree-sitter parse of one function body.
 pub(super) async fn run_timeline(params: &Value, ctx: &WorkspaceContext) -> AgentResult {
     let parsed = match parse_timeline_params(params) {
@@ -164,7 +192,7 @@ pub(super) async fn run_timeline(params: &Value, ctx: &WorkspaceContext) -> Agen
         Err(msg) => return AgentResult::error(msg),
     };
 
-    let Some((def, cand_count)) = lookup.picked else {
+    let Some((def, cand_count, occs)) = lookup.picked else {
         return build_not_found_result(
             &parsed,
             lookup.resolved_record,
@@ -178,31 +206,39 @@ pub(super) async fn run_timeline(params: &Value, ctx: &WorkspaceContext) -> Agen
 
     let root = ctx.anchor().root.clone();
     let def_clone = def.clone();
-    let events_all = match tokio::task::spawn_blocking(move || {
+    let collector = match tokio::task::spawn_blocking(move || {
         let mut file_cache = HashMap::new();
-        with_parsed_def_node(&root, &def_clone, &mut file_cache, |src, fn_node, lang| {
-            let bytes = src.as_bytes();
-            let mut collector = EventCollector::default();
-            if let Some(body) = fn_node.child_by_field_name("body") {
-                let root_stmt = collector.alloc_stmt();
-                match lang {
-                    FileLang::CSharp => visit_csharp(&mut collector, body, bytes, 0, root_stmt, None),
-                    FileLang::Rust => visit_rust(&mut collector, body, bytes, 0, root_stmt, None),
-                    FileLang::Ts | FileLang::Tsx => {
-                        visit_ts(&mut collector, body, bytes, 0, root_stmt, None);
-                    }
-                    FileLang::Json | FileLang::Yaml | FileLang::Toml => {}
-                }
-            }
-            collector.events
-        })
+        collect_body_events(&root, &def_clone, &mut file_cache)
     })
     .await
     {
-        Ok(Ok(evs)) => evs,
+        Ok(Ok(col)) => col,
         Ok(Err(msg)) => return AgentResult::error(msg),
         Err(err) => return AgentResult::error(format!("Timeline AST worker failed: {err}")),
     };
+
+    if parsed.include_summary {
+        let block = build_body_summary_block(
+            &def,
+            &occs,
+            Some(&collector.summary),
+            true,
+            parsed.exclude_tests,
+        );
+        return render_single_timeline_summary(
+            &ctx.anchor().root,
+            &def,
+            cand_count,
+            lookup.resolved_record,
+            block,
+            parsed.budget,
+            &stats,
+            index_ms,
+            started.elapsed().as_millis() as u64,
+        );
+    }
+
+    let events_all = collector.events;
 
     let filtered = apply_event_filter(&events_all, &parsed.events);
     let has_async_boundary = filtered
@@ -355,6 +391,18 @@ fn parse_timeline_params(params: &Value) -> Result<TimelineParams, String> {
     };
 
     let events = param_string_list(params, "events").unwrap_or_default();
+    let include_summary = match param_str(params, "include")
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("events") | Some("timeline") => false,
+        Some("summary") => true,
+        Some(other) => {
+            return Err(format!(
+                "view='timeline' invalid include='{other}' (expected 'events' or 'summary')."
+            ));
+        }
+    };
     let exclude_tests = param_bool(params, "excludeTests").unwrap_or(true);
     let budget = param_usize(params, "budget")
         .unwrap_or(DEFAULT_BUDGET)
@@ -363,6 +411,7 @@ fn parse_timeline_params(params: &Value) -> Result<TimelineParams, String> {
     Ok(TimelineParams {
         target,
         events,
+        include_summary,
         exclude_tests,
         budget,
     })
@@ -401,6 +450,7 @@ fn resolve_timeline_target(
         })
         .collect();
     let picked = cands[0].clone();
+    let occs = index.occurrences_in(picked.id).to_vec();
     let count = cands.len();
     TimelineLookup {
         resolved_record: ResolvedTargetRecord {
@@ -408,7 +458,7 @@ fn resolve_timeline_target(
             resolved: true,
             candidates: cand_records,
         },
-        picked: Some((picked, count)),
+        picked: Some((picked, count, occs)),
         suggestions: Vec::new(),
         only_in_test: false,
     }

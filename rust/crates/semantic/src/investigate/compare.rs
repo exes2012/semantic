@@ -7,28 +7,36 @@ use serde_json::{json, Value};
 use crate::hub::WorkspaceContext;
 use crate::types::AgentResult;
 
-use super::artifact::{
-    extract_source_window, store_investigation_artifact, CandidateRecord, EvidenceRecord,
-    ResolvedTargetRecord,
-};
+use super::artifact::{store_investigation_artifact, CandidateRecord, ResolvedTargetRecord};
+use super::body_summary_views::{render_compare_summaries, CompareSummaryItem};
 use super::compare_csharp::extract_csharp_fn_profile;
+use super::compare_render::{build_compare_evidence, render_compare_text};
 use super::compare_rust::extract_rust_fn_profile;
 use super::compare_ts::extract_ts_fn_profile;
-use super::model::{Def, DefId, FileLang, IndexStats, OccKind};
+use super::connect_summary::build_body_summary_block;
+use super::model::{Def, DefId, FileLang, Occ, OccKind};
 use super::normalize::is_trivial_call;
 use super::resolve::{
-    def_kind_label, extract_targets_param, format_index_footer, is_callable_def_kind, param_bool,
-    param_str, param_usize, resolve_defs_on_index, suggest_nearest_defs, with_parsed_def_node,
+    def_kind_label, extract_targets_param, is_callable_def_kind, param_bool, param_str,
+    param_usize, resolve_defs_on_index, suggest_nearest_defs, with_parsed_def_node,
     DEFAULT_BUDGET, MAX_BUDGET, MIN_BUDGET,
 };
+use super::timeline::collect_body_events;
 use super::FactIndex;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompareInclude {
+    Diff,
+    All,
+    Summary,
+}
+
 #[derive(Debug)]
-struct CompareParams {
-    targets: Vec<String>,
-    include_all: bool,
-    exclude_tests: bool,
-    budget: usize,
+pub(super) struct CompareParams {
+    pub(super) targets: Vec<String>,
+    pub(super) include: CompareInclude,
+    pub(super) exclude_tests: bool,
+    pub(super) budget: usize,
 }
 
 #[derive(Default)]
@@ -71,15 +79,15 @@ impl FieldUsage {
     }
 }
 
-struct FunctionProfile {
-    def: Def,
-    col_name: String,
-    ambig_k: Option<usize>,
+pub(super) struct FunctionProfile {
+    pub(super) def: Def,
+    pub(super) col_name: String,
+    pub(super) ambig_k: Option<usize>,
     params: BTreeMap<String, String>,
     keys: BTreeMap<String, KeyUsage>,
     fields: BTreeMap<String, FieldUsage>,
     calls: BTreeMap<String, (usize, bool)>,
-    early_exits: usize,
+    pub(super) early_exits: usize,
 }
 
 struct CompareIndexSnapshot {
@@ -89,15 +97,15 @@ struct CompareIndexSnapshot {
     unresolved: Vec<(String, Vec<String>)>,
 }
 
-struct TableRow {
-    section: SectionKind,
-    item: String,
-    cells: Vec<String>,
-    sample_site: Option<(String, usize, String)>,
+pub(super) struct TableRow {
+    pub(super) section: SectionKind,
+    pub(super) item: String,
+    pub(super) cells: Vec<String>,
+    pub(super) sample_site: Option<(String, usize, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SectionKind {
+pub(super) enum SectionKind {
     Keys,
     Fields,
     Calls,
@@ -106,7 +114,7 @@ enum SectionKind {
 }
 
 impl SectionKind {
-    fn header(self) -> &'static str {
+    pub(super) fn header(self) -> &'static str {
         match self {
             Self::Keys => "[keys]",
             Self::Fields => "[fields]",
@@ -144,6 +152,29 @@ pub(super) async fn run_compare(params: &Value, ctx: &WorkspaceContext) -> Agent
     let indexed_occs = snapshot.indexed_occs;
     let unresolved = snapshot.unresolved;
 
+    if parsed.include == CompareInclude::Summary {
+        let (items, parse_warnings) = match tokio::task::spawn_blocking(move || {
+            build_compare_summary_items(&root, &resolved_defs, &indexed_occs, exclude_tests)
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => return AgentResult::error(format!("Compare AST worker failed: {err}")),
+        };
+        return render_compare_summaries(
+            &ctx.anchor().root,
+            &parsed.targets,
+            resolved_records,
+            items,
+            &unresolved,
+            &parse_warnings,
+            parsed.budget,
+            &stats,
+            index_ms,
+            started.elapsed().as_millis() as u64,
+        );
+    }
+
     let (profiles, parse_warnings) = match tokio::task::spawn_blocking(move || {
         build_profiles(&root, &resolved_defs, &indexed_occs)
     })
@@ -153,7 +184,8 @@ pub(super) async fn run_compare(params: &Value, ctx: &WorkspaceContext) -> Agent
         Err(err) => return AgentResult::error(format!("Compare AST worker failed: {err}")),
     };
 
-    let rows = build_comparison_rows(&profiles, parsed.include_all);
+    let include_all = parsed.include == CompareInclude::All;
+    let rows = build_comparison_rows(&profiles, include_all);
     let (evidence, fn_ev_ids, site_refs) =
         build_compare_evidence(&ctx.anchor().root, &profiles, &rows);
 
@@ -193,7 +225,11 @@ pub(super) async fn run_compare(params: &Value, ctx: &WorkspaceContext) -> Agent
             "investigation": true,
             "view": "compare",
             "targets": parsed.targets,
-            "include": if parsed.include_all { "all" } else { "diff" },
+            "include": match parsed.include {
+                CompareInclude::All => "all",
+                CompareInclude::Diff => "diff",
+                CompareInclude::Summary => "summary",
+            },
             "comparedCount": profiles.len(),
             "rowCount": rows.len(),
             "truncated": truncated,
@@ -211,15 +247,16 @@ pub(super) async fn run_compare(params: &Value, ctx: &WorkspaceContext) -> Agent
 
 fn parse_compare_params(params: &Value) -> Result<CompareParams, String> {
     let targets = extract_targets_param(params, "compare", 2, 4, false)?;
-    let include_all = match param_str(params, "include")
+    let include = match param_str(params, "include")
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
-        None | Some("diff") => false,
-        Some("all") => true,
+        None | Some("diff") => CompareInclude::Diff,
+        Some("all") => CompareInclude::All,
+        Some("summary") => CompareInclude::Summary,
         Some(other) => {
             return Err(format!(
-                "view='compare' invalid include='{other}' (expected 'diff' or 'all')."
+                "view='compare' invalid include='{other}' (expected 'diff', 'all', or 'summary')."
             ));
         }
     };
@@ -229,7 +266,7 @@ fn parse_compare_params(params: &Value) -> Result<CompareParams, String> {
         .clamp(MIN_BUDGET, MAX_BUDGET);
     Ok(CompareParams {
         targets,
-        include_all,
+        include,
         exclude_tests,
         budget,
     })
@@ -290,6 +327,40 @@ fn collect_compare_snapshot(
         indexed_occs,
         unresolved,
     }
+}
+
+fn build_compare_summary_items(
+    root: &Path,
+    resolved_defs: &[(String, Def, usize)],
+    indexed_occs: &[Vec<Occ>],
+    exclude_tests: bool,
+) -> (Vec<CompareSummaryItem>, Vec<String>) {
+    let mut file_cache: HashMap<String, String> = HashMap::new();
+    let mut items = Vec::with_capacity(resolved_defs.len());
+    let mut warnings = Vec::new();
+    for (idx, (_, def, cand_count)) in resolved_defs.iter().enumerate() {
+        let facts = match collect_body_events(root, def, &mut file_cache) {
+            Ok(col) => Some(col.summary),
+            Err(err) => {
+                eprintln!("[investigate/compare] {err}");
+                warnings.push(err);
+                None
+            }
+        };
+        let block = build_body_summary_block(
+            def,
+            &indexed_occs[idx],
+            facts.as_ref(),
+            true,
+            exclude_tests,
+        );
+        items.push(CompareSummaryItem {
+            def: def.clone(),
+            cand_count: *cand_count,
+            block,
+        });
+    }
+    (items, warnings)
 }
 
 fn build_profiles(
@@ -565,186 +636,4 @@ fn cells_differ(cells: &[String]) -> bool {
     cells.iter().any(|c| c != first)
 }
 
-fn build_compare_evidence(
-    root: &Path,
-    profiles: &[FunctionProfile],
-    rows: &[TableRow],
-) -> (Vec<EvidenceRecord>, Vec<String>, Vec<String>) {
-    let mut evidence = Vec::new();
-    let mut fn_ev_ids = Vec::with_capacity(profiles.len());
-    let mut snippet_cache: HashMap<String, Vec<String>> = HashMap::new();
 
-    for p in profiles {
-        let ev_id = format!("E{}", evidence.len() + 1);
-        let ctx = extract_source_window(root, &p.def.file, p.def.line, 3, &mut snippet_cache);
-        let conf = match p.ambig_k {
-            Some(k) => format!("AMBIGUOUS({k})"),
-            None => "SYNTACTIC".to_string(),
-        };
-        evidence.push(EvidenceRecord {
-            id: ev_id.clone(),
-            kind: def_kind_label(p.def.kind).to_string(),
-            confidence: conf,
-            label: p.def.qualified.clone(),
-            file: p.def.file.clone(),
-            line: p.def.line,
-            context: ctx,
-            target_file: None,
-            target_line: None,
-            target_context: None,
-        });
-        fn_ev_ids.push(ev_id);
-    }
-
-    let mut site_refs = Vec::new();
-    for row in rows {
-        if evidence.len() >= 48 {
-            break;
-        }
-        if let Some((ref file, line, ref label)) = row.sample_site {
-            let ev_id = format!("E{}", evidence.len() + 1);
-            let ctx = extract_source_window(root, file, line, 3, &mut snippet_cache);
-            evidence.push(EvidenceRecord {
-                id: ev_id.clone(),
-                kind: match row.section {
-                    SectionKind::Keys => "KeyRead",
-                    SectionKind::Fields => "FieldAccess",
-                    SectionKind::Calls => "Call",
-                    SectionKind::Params => "Param",
-                    SectionKind::Exits => "EarlyExit",
-                }
-                .to_string(),
-                confidence: "SYNTACTIC".to_string(),
-                label: label.clone(),
-                file: file.clone(),
-                line,
-                context: ctx,
-                target_file: None,
-                target_line: None,
-                target_context: None,
-            });
-            site_refs.push(format!("[{ev_id}] {label} ({file}:{line})"));
-        }
-    }
-
-    (evidence, fn_ev_ids, site_refs)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_compare_text(
-    params: &CompareParams,
-    profiles: &[FunctionProfile],
-    fn_ev_ids: &[String],
-    rows: &[TableRow],
-    site_refs: &[String],
-    unresolved: &[(String, Vec<String>)],
-    parse_warnings: &[String],
-    stats: &IndexStats,
-    elapsed_ms: u64,
-    artifact_handle: Option<&str>,
-    artifact_err: Option<&str>,
-) -> (String, bool) {
-    let mode = if params.include_all { "all" } else { "diff" };
-    let fn_names: Vec<&str> = profiles.iter().map(|p| p.col_name.as_str()).collect();
-    let header = if fn_names.is_empty() {
-        format!("compare: {} ({mode})", params.targets.join(" vs "))
-    } else {
-        format!(
-            "compare: {} ({mode}; {} row(s))",
-            fn_names.join(" vs "),
-            rows.len()
-        )
-    };
-
-    let mut fixed_top: Vec<String> = Vec::new();
-    for (idx, p) in profiles.iter().enumerate() {
-        let ambig_note = p
-            .ambig_k
-            .map(|k| format!(" AMBIGUOUS({k})"))
-            .unwrap_or_default();
-        fixed_top.push(format!(
-            "  {}: {}:{}-{} (early exits: {}){ambig_note} [{}]",
-            p.col_name, p.def.file, p.def.line, p.def.end_line, p.early_exits, fn_ev_ids[idx]
-        ));
-    }
-
-    let mut body_lines: Vec<String> = Vec::new();
-    if profiles.len() >= 2 {
-        body_lines.push(format!("item | {}", fn_names.join(" | ")));
-        if rows.is_empty() {
-            body_lines.push("(no differences found)".to_string());
-        } else {
-            let mut last_section: Option<SectionKind> = None;
-            for r in rows {
-                if last_section != Some(r.section) {
-                    body_lines.push(r.section.header().to_string());
-                    last_section = Some(r.section);
-                }
-                body_lines.push(format!("{} | {}", r.item, r.cells.join(" | ")));
-            }
-        }
-    }
-
-    let mut tail_lines: Vec<String> = Vec::new();
-    if !site_refs.is_empty() {
-        let shown_refs: Vec<&str> = site_refs.iter().take(6).map(String::as_str).collect();
-        let extra = if site_refs.len() > shown_refs.len() {
-            format!(" (+{} more in artifact)", site_refs.len() - shown_refs.len())
-        } else {
-            String::new()
-        };
-        tail_lines.push(format!("sites: {}{extra}", shown_refs.join("; ")));
-    }
-    for (missing, suggestions) in unresolved {
-        if suggestions.is_empty() {
-            tail_lines.push(format!(
-                "not found: {missing} (no matching functions in index)"
-            ));
-        } else {
-            tail_lines.push(format!(
-                "not found: {missing} (nearest: {})",
-                suggestions.join(", ")
-            ));
-        }
-    }
-    for w in parse_warnings {
-        tail_lines.push(format!("note: {w}"));
-    }
-    tail_lines.extend(format_index_footer(
-        stats,
-        elapsed_ms,
-        artifact_handle,
-        artifact_err,
-    ));
-
-    let top_block = if fixed_top.is_empty() {
-        header
-    } else {
-        format!("{header}\n{}", fixed_top.join("\n"))
-    };
-    let tail_block = tail_lines.join("\n");
-    let trunc_reserve = 40usize;
-    let mut out = top_block;
-    let mut truncated = out.len() + 1 + tail_block.len() > params.budget;
-
-    for (idx, line) in body_lines.iter().enumerate() {
-        let needed = 1 + line.len();
-        let reserve = if idx + 1 < body_lines.len() {
-            tail_block.len() + 1 + trunc_reserve
-        } else {
-            tail_block.len() + 1
-        };
-        if out.len() + needed + reserve > params.budget && idx > 0 {
-            truncated = true;
-            let rem = body_lines.len() - idx;
-            out.push_str(&format!("\n... (+{rem} more rows in artifact)"));
-            break;
-        }
-        out.push('\n');
-        out.push_str(line);
-    }
-
-    out.push('\n');
-    out.push_str(&tail_block);
-    (out, truncated)
-}

@@ -672,7 +672,7 @@ impl WorkspaceContext {
                         { "name": "connect", "required": ["targets"], "optional": ["depth", "verify", "include", "excludeTests", "budget"] },
                         { "name": "shape", "required": ["targets|target"], "optional": ["include", "excludeTests", "budget"] },
                         { "name": "compare", "required": ["targets"], "optional": ["include", "excludeTests", "budget"] },
-                        { "name": "timeline", "required": ["target"], "optional": ["events", "excludeTests", "budget"] }
+                        { "name": "timeline", "required": ["target"], "optional": ["events", "include", "excludeTests", "budget"] }
                     ],
                     "questions": {
                         "max": 12,

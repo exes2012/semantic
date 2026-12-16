@@ -1527,3 +1527,228 @@ public class AudioConsts
 
     hub.shutdown().await;
 }
+
+#[tokio::test]
+async fn timeline_and_compare_include_summary_rust_and_csharp_when_sets_and_guarded_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("cs")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"v3_views_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    // DERIVATION Rust src/lib.rs:
+    // L10 if strict_mode, L11 validate_bundle(), L13 match flag,
+    // L14 self.max_retries = 3, L15 fallback_emit(), L18 settle_secs: DEFAULT_SETTLE_SECS,
+    // L20 apply_render(cfg), L24 if !dry_run, L25 fallback_emit(), L27 self.mode = 2
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"pub const DEFAULT_SETTLE_SECS: u64 = 12;
+pub struct RenderConfig { pub settle_secs: u64 }
+pub struct Pipeline { pub max_retries: u32, pub mode: u32 }
+pub fn validate_bundle() {}
+pub fn apply_render(_cfg: RenderConfig) {}
+pub fn fallback_emit() {}
+
+impl Pipeline {
+    pub fn run_strict(&mut self, strict_mode: bool, flag: u32) {
+        if strict_mode {
+            validate_bundle();
+        }
+        match flag {
+            1 => self.max_retries = 3,
+            _ => fallback_emit(),
+        }
+        let cfg = RenderConfig {
+            settle_secs: DEFAULT_SETTLE_SECS,
+        };
+        apply_render(cfg);
+    }
+
+    pub fn run_relaxed(&mut self, dry_run: bool) {
+        if !dry_run {
+            fallback_emit();
+        }
+        self.mode = 2;
+    }
+}
+"#,
+    )
+    .unwrap();
+    // DERIVATION C# cs/Player.cs:
+    // L13 if (isEncrypted), L15 DecryptPayload(), L17 switch (mode),
+    // L20 this._frames = MAX_CODEC_FRAMES, L23 MaxFrames = MAX_CODEC_FRAMES,
+    // L24 this._isEncrypted = true, L25 CommitOptions(opts),
+    // L30 if (forceReset), L32 ClearBuffers(), L34 this._isEncrypted = false
+    fs::write(
+        root.join("cs/Player.cs"),
+        r#"namespace Demo;
+
+public class CodecOptions { public int MaxFrames { get; set; } }
+
+public class MediaPlayer
+{
+    public const int MAX_CODEC_FRAMES = 64;
+    private bool _isEncrypted;
+    private int _frames;
+
+    public void DecodeFrame(bool isEncrypted, int mode)
+    {
+        if (isEncrypted)
+        {
+            DecryptPayload();
+        }
+        switch (mode)
+        {
+            case 1:
+                this._frames = MAX_CODEC_FRAMES;
+                break;
+        }
+        var opts = new CodecOptions { MaxFrames = MAX_CODEC_FRAMES };
+        this._isEncrypted = true;
+        CommitOptions(opts);
+    }
+
+    public void ResetPlayer(bool forceReset)
+    {
+        if (forceReset)
+        {
+            ClearBuffers();
+        }
+        this._isEncrypted = false;
+    }
+
+    private void DecryptPayload() {}
+    private void CommitOptions(CodecOptions o) {}
+    private void ClearBuffers() {}
+}
+"#,
+    )
+    .unwrap();
+
+    let hub = Hub::discover(Some(root), None).unwrap();
+
+    // 1. Rust timeline(include="summary")
+    let rs_tl = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "timeline",
+                "target": "Pipeline::run_strict",
+                "include": "summary",
+                "budget": 4000
+            }),
+        )
+        .await;
+    assert!(!rs_tl.is_error(), "{}", rs_tl.summary);
+    let rs_tl_text = render_compact("read", &rs_tl);
+    assert!(
+        rs_tl_text.contains("validate_bundle :11 (if strict_mode)")
+            && rs_tl_text.contains("when: if strict_mode :10 · match flag :13")
+            && rs_tl_text.contains("sets: self.max_retries = 3 :14 · settle_secs: DEFAULT_SETTLE_SECS :18"),
+        "unexpected Rust timeline include='summary':\n{rs_tl_text}"
+    );
+
+    // 2. C# timeline(include="summary")
+    let cs_tl = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "timeline",
+                "target": "MediaPlayer::DecodeFrame",
+                "include": "summary",
+                "budget": 4000
+            }),
+        )
+        .await;
+    assert!(!cs_tl.is_error(), "{}", cs_tl.summary);
+    let cs_tl_text = render_compact("read", &cs_tl);
+    assert!(
+        cs_tl_text.contains("DecryptPayload :15 (if isEncrypted)")
+            && cs_tl_text.contains("when: if isEncrypted :13 · switch mode :17")
+            && cs_tl_text.contains("sets: this._frames = MAX_CODEC_FRAMES :20 · MaxFrames = MAX_CODEC_FRAMES :23 · this._isEncrypted = true :24"),
+        "unexpected C# timeline include='summary':\n{cs_tl_text}"
+    );
+
+    // 3. Rust compare(include="summary")
+    let rs_cmp = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "compare",
+                "targets": ["Pipeline::run_strict", "Pipeline::run_relaxed"],
+                "include": "summary",
+                "budget": 4000
+            }),
+        )
+        .await;
+    assert!(!rs_cmp.is_error(), "{}", rs_cmp.summary);
+    let rs_cmp_text = render_compact("read", &rs_cmp);
+    assert!(
+        rs_cmp_text.contains("validate_bundle :11 (if strict_mode)")
+            && rs_cmp_text.contains("when: if strict_mode :10 · match flag :13")
+            && rs_cmp_text.contains("sets: self.max_retries = 3 :14 · settle_secs: DEFAULT_SETTLE_SECS :18")
+            && rs_cmp_text.contains("fallback_emit :25 (if !dry_run)")
+            && rs_cmp_text.contains("when: if !dry_run :24")
+            && rs_cmp_text.contains("sets: self.mode = 2 :27"),
+        "unexpected Rust compare include='summary':\n{rs_cmp_text}"
+    );
+
+    // 4. C# compare(include="summary") + questions batch support
+    let cs_cmp_q = hub
+        .dispatch(
+            "read",
+            json!({
+                "questions": [
+                    {
+                        "id": "q1",
+                        "view": "compare",
+                        "targets": ["MediaPlayer::DecodeFrame", "MediaPlayer::ResetPlayer"],
+                        "include": "summary"
+                    },
+                    {
+                        "id": "q2",
+                        "view": "timeline",
+                        "target": "MediaPlayer::ResetPlayer",
+                        "include": "summary"
+                    }
+                ],
+                "budget": 6000
+            }),
+        )
+        .await;
+    assert!(!cs_cmp_q.is_error(), "{}", cs_cmp_q.summary);
+    let cs_q_text = render_compact("read", &cs_cmp_q);
+    assert!(
+        cs_q_text.contains("DecryptPayload :15 (if isEncrypted)")
+            && cs_q_text.contains("when: if isEncrypted :13 · switch mode :17")
+            && cs_q_text.contains("ClearBuffers :32 (if forceReset)")
+            && cs_q_text.contains("when: if forceReset :30")
+            && cs_q_text.contains("sets: this._isEncrypted = false :34"),
+        "unexpected C# compare/timeline questions include='summary':\n{cs_q_text}"
+    );
+
+    // 5. Invalid include rejected cleanly
+    let bad_tl = hub
+        .dispatch(
+            "read",
+            json!({ "view": "timeline", "target": "Pipeline::run_strict", "include": "bogus" }),
+        )
+        .await;
+    assert!(bad_tl.is_error());
+    let bad_cmp = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "compare",
+                "targets": ["Pipeline::run_strict", "Pipeline::run_relaxed"],
+                "include": "bogus"
+            }),
+        )
+        .await;
+    assert!(bad_cmp.is_error());
+
+    hub.shutdown().await;
+}

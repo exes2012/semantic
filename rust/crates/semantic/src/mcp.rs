@@ -452,7 +452,7 @@ pub fn tool_schemas() -> Value {
                         }
                     },
                     "view": { "type": "string", "description": "auto | outline | skeleton | range | content | signature | body | callers | callees | references | implementations | diagnostics | members | hierarchy | impact | connect | shape | compare | timeline | '40-80'" },
-                    "include": { "type": "string", "description": "For implementations/callers/callees/references: 'body' (enclosing/impl block up to maxLines) or 'context' (+/- contextLines around each site); for view='connect': 'summary' (default, includes per-node body summaries) or 'tree'; for view='compare': 'diff' (default) or 'all'; for view='shape': optional 'fields', 'sites', or 'consts'." },
+                    "include": { "type": "string", "description": "For implementations/callers/callees/references: 'body' (enclosing/impl block up to maxLines) or 'context' (+/- contextLines around each site); for view='connect': 'summary' (default, includes per-node body summaries) or 'tree'; for view='compare': 'diff' (default), 'all', or 'summary'; for view='timeline': 'events' (default) or 'summary'; for view='shape': optional 'fields', 'sites', or 'consts'." },
                     "events": {
                         "type": "array",
                         "items": { "type": "string" },
