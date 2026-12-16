@@ -3,6 +3,7 @@ mod lifecycle;
 mod read_fallback;
 mod read_ops;
 mod routing_ops;
+mod search_kind;
 mod search_ops;
 mod workspace_ops;
 
@@ -577,33 +578,34 @@ impl Hub {
                         return Some(dispatch_build_log_search(scope, params));
                     }
                 }
-                let kind = str_param(params, "kind")
-                    .unwrap_or("symbol")
-                    .to_ascii_lowercase();
                 let has_project_arg = params
                     .get("arguments")
                     .and_then(|a| a.get("project"))
                     .and_then(Value::as_str)
                     .map(|s| !s.trim().is_empty())
                     .unwrap_or(false);
-                if matches!(kind.as_str(), "text" | "regex" | "file") && !has_project_arg {
-                    let resolved = match self.resolve_context_for_call("search", params.clone()) {
-                        Ok(v) => v,
-                        Err(msg) => return Some(AgentResult::error(msg)),
-                    };
-                    drop(resolved.evicted);
-                    let mut res = run_fast_search(
-                        &resolved.ctx.anchor.root,
-                        &resolved.ctx.units,
-                        &resolved.params,
-                    );
-                    if resolved.rebound {
-                        tag_rebound_root(&mut res, &resolved.ctx.anchor.root);
+                if !has_project_arg {
+                    if let Some((fast_params, auto_note)) = search_kind::prepare_sync_fast_search(params) {
+                        let resolved = match self.resolve_context_for_call("search", fast_params) {
+                            Ok(v) => v,
+                            Err(msg) => return Some(AgentResult::error(msg)),
+                        };
+                        drop(resolved.evicted);
+                        let mut res = run_fast_search(
+                            &resolved.ctx.anchor.root,
+                            &resolved.ctx.units,
+                            &resolved.params,
+                        );
+                        if let Some((ref line, ref kind_str)) = auto_note {
+                            search_kind::annotate_auto_result(&mut res, line, kind_str);
+                        }
+                        if resolved.rebound {
+                            tag_rebound_root(&mut res, &resolved.ctx.anchor.root);
+                        }
+                        return Some(res);
                     }
-                    Some(res)
-                } else {
-                    None
                 }
+                None
             }
             "read" => {
                 let resolved = match self.resolve_context_for_call("read", params.clone()) {

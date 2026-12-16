@@ -85,6 +85,12 @@ pub(crate) struct RustSymbolTarget {
     pub syntax_decl: Option<RustDeclaration>,
 }
 
+enum FileSymbolLookup {
+    NotFileSymbol,
+    Found(RustSymbolTarget),
+    NotDeclaredInFile { req_rel: String, sym_part: String },
+}
+
 impl RustWorkspaceBackend {
     pub(crate) async fn handle_read(&self, params: &Value) -> AgentResult {
         let target = get_str(params, "target").unwrap_or("").trim();
@@ -128,14 +134,14 @@ impl RustWorkspaceBackend {
         }
 
         // 4. Resolve symbol target (`rs:...`, `file:line`, `file::symbol`, `Type::method`, bare symbol)
-        let Some(resolved) = self.resolve_symbol_target(target).await else {
-            if let Some(hint) = find_missing_file_hint(&self.inner.workspace_root, target) {
-                return missing_file_hint_result(hint);
+        let (resolved, miss_note) = match self.resolve_symbol_target_for_read(target).await {
+            Ok(v) => v,
+            Err(err_res) => {
+                if let Some(hint) = find_missing_file_hint(&self.inner.workspace_root, target) {
+                    return missing_file_hint_result(hint);
+                }
+                return err_res;
             }
-            return AgentResult::error(format!("Rust file or symbol not found: '{target}'."))
-                .with_next(vec![format!(
-                    "search(query=\"{target}\", kind=\"symbol\") to find matching Rust symbols or files"
-                )]);
         };
 
         // Determine effective view for a resolved symbol.
@@ -149,7 +155,7 @@ impl RustWorkspaceBackend {
         };
 
         let include_opts = ReadIncludeOptions::from_params(params);
-        match effective_view {
+        let mut res = match effective_view {
             "body" => self.read_symbol_body(&resolved, get_usize(params, "budget")).await,
             "signature" => {
                 self.read_symbol_signature(&resolved, explicit_offset, explicit_limit)
@@ -194,7 +200,16 @@ impl RustWorkspaceBackend {
             other => AgentResult::error(format!(
                 "Unsupported Rust read view '{other}'. Supported: outline, skeleton, signature, members, body, range, callers, callees, references, implementations, diagnostics."
             )),
+        };
+        if let Some(note) = miss_note {
+            if !res.status.eq_ignore_ascii_case("error") {
+                res.summary = format!("{note}; {}", res.summary);
+                if let Some(Value::Object(ref mut map)) = res.data {
+                    map.insert("resolvedNote".to_string(), json!(note));
+                }
+            }
         }
+        res
     }
 
     async fn read_file_view(
@@ -870,10 +885,51 @@ impl RustWorkspaceBackend {
         if let Some(by_line) = self.try_resolve_by_line(target) {
             return Some(by_line);
         }
-        if let Some(by_file_sym) = self.try_resolve_by_file_symbol(target).await {
-            return Some(by_file_sym);
+        match self.try_resolve_by_file_symbol(target).await {
+            FileSymbolLookup::Found(sym) => return Some(sym),
+            FileSymbolLookup::NotDeclaredInFile { .. } => return None,
+            FileSymbolLookup::NotFileSymbol => {}
         }
         self.try_resolve_by_search(target).await
+    }
+
+    async fn resolve_symbol_target_for_read(
+        &self,
+        target: &str,
+    ) -> Result<(RustSymbolTarget, Option<String>), AgentResult> {
+        if let Some(by_id) = self.try_resolve_by_id(target) {
+            return Ok((by_id, None));
+        }
+        if let Some((file_part, line_num, col_1based)) = parse_line_col(target) {
+            if let Some(by_pos) =
+                self.try_resolve_symbol_at_line_col(file_part, line_num, col_1based)
+            {
+                return Ok((by_pos, None));
+            }
+            if let Some(by_line) = self.resolve_by_file_line(file_part, line_num) {
+                return Ok((by_line, None));
+            }
+        }
+        if let Some(by_line) = self.try_resolve_by_line(target) {
+            return Ok((by_line, None));
+        }
+        match self.try_resolve_by_file_symbol(target).await {
+            FileSymbolLookup::Found(sym) => return Ok((sym, None)),
+            FileSymbolLookup::NotDeclaredInFile { req_rel, sym_part } => {
+                return self.resolve_file_symbol_miss(&req_rel, &sym_part).await;
+            }
+            FileSymbolLookup::NotFileSymbol => {}
+        }
+        if let Some(sym) = self.try_resolve_by_search(target).await {
+            return Ok((sym, None));
+        }
+        Err(
+            AgentResult::error(format!("Rust file or symbol not found: '{target}'.")).with_next(
+                vec![format!(
+                    "search(query=\"{target}\", kind=\"symbol\") to find matching Rust symbols or files"
+                )],
+            ),
+        )
     }
 
     fn try_resolve_symbol_at_line_col(
@@ -993,20 +1049,139 @@ impl RustWorkspaceBackend {
         })
     }
 
-    async fn try_resolve_by_file_symbol(&self, target: &str) -> Option<RustSymbolTarget> {
-        let (lhs, rhs) = target.split_once("::")?;
-        let full = resolve_existing_file(&self.inner.workspace_root, lhs)?;
-        let content = tokio::fs::read_to_string(&full).await.ok()?;
+    async fn try_resolve_by_file_symbol(&self, target: &str) -> FileSymbolLookup {
+        let Some((lhs, rhs)) = target.split_once("::") else {
+            return FileSymbolLookup::NotFileSymbol;
+        };
+        let sym_part = rhs.trim();
+        if sym_part.is_empty() {
+            return FileSymbolLookup::NotFileSymbol;
+        }
+        let Some(full) = resolve_existing_file(&self.inner.workspace_root, lhs) else {
+            return FileSymbolLookup::NotFileSymbol;
+        };
+        let req_rel = self.relative_path(&full);
+        let Ok(content) = tokio::fs::read_to_string(&full).await else {
+            return FileSymbolLookup::NotDeclaredInFile {
+                req_rel,
+                sym_part: sym_part.to_string(),
+            };
+        };
         let decls = parse_declarations(&content);
-        let found = find_by_name(&decls, rhs)?.clone();
-        Some(RustSymbolTarget {
-            rel_path: self.relative_path(&full),
-            full_path: full,
-            line: found.start_line,
-            column: found.name_column,
-            name: found.name.clone(),
-            syntax_decl: Some(found),
-        })
+        if let Some(found) = find_by_name(&decls, sym_part).cloned() {
+            return FileSymbolLookup::Found(RustSymbolTarget {
+                rel_path: req_rel,
+                full_path: full,
+                line: found.start_line,
+                column: found.name_column,
+                name: found.name.clone(),
+                syntax_decl: Some(found),
+            });
+        }
+        FileSymbolLookup::NotDeclaredInFile {
+            req_rel,
+            sym_part: sym_part.to_string(),
+        }
+    }
+
+    async fn resolve_file_symbol_miss(
+        &self,
+        req_rel: &str,
+        sym_part: &str,
+    ) -> Result<(RustSymbolTarget, Option<String>), AgentResult> {
+        let res = self.search_symbols(sym_part, &json!({}), 0, 20).await;
+        let items: Vec<Value> = res
+            .data
+            .as_ref()
+            .and_then(|d| d.get("items"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let sym_lower = sym_part.to_ascii_lowercase();
+        let exact: Vec<Value> = items
+            .iter()
+            .filter(|it| {
+                let name = it.get("name").and_then(Value::as_str).unwrap_or("");
+                let short = it.get("shortName").and_then(Value::as_str).unwrap_or("");
+                if sym_part.contains("::") {
+                    name.eq_ignore_ascii_case(sym_part)
+                        || name
+                            .to_ascii_lowercase()
+                            .ends_with(&format!("::{sym_lower}"))
+                } else {
+                    short.eq_ignore_ascii_case(sym_part) || name.eq_ignore_ascii_case(sym_part)
+                }
+            })
+            .cloned()
+            .collect();
+        let candidates = if !exact.is_empty() { exact } else { items };
+
+        if candidates.is_empty() {
+            let sym_only = sym_part.rsplit("::").next().unwrap_or(sym_part);
+            return Err(AgentResult::error(format!(
+                "{sym_part} is not declared in {req_rel} and was not found in the workspace."
+            ))
+            .with_next(vec![
+                format!("search(query=\"{sym_only}\", kind=\"symbol\")"),
+                format!("search(query=\"{sym_only}\", kind=\"text\")"),
+            ]));
+        }
+
+        if candidates.len() == 1 {
+            let hit = &candidates[0];
+            let cand_file = hit.get("file").and_then(Value::as_str).unwrap_or("");
+            let cand_line = hit.get("line").and_then(Value::as_u64).unwrap_or(1) as usize;
+            let resolved = hit
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| self.try_resolve_by_id(id))
+                .or_else(|| self.resolve_by_file_line(cand_file, cand_line));
+            if let Some(sym) = resolved {
+                let note = if cand_file.eq_ignore_ascii_case(req_rel) {
+                    None
+                } else {
+                    Some(format!(
+                        "{sym_part} is not declared in {req_rel}; using {cand_file}:{cand_line}"
+                    ))
+                };
+                return Ok((sym, note));
+            }
+        }
+
+        let top5: Vec<Value> = candidates.iter().take(5).cloned().collect();
+        let listed: Vec<String> = top5
+            .iter()
+            .map(|c| {
+                let f = c.get("file").and_then(Value::as_str).unwrap_or("?");
+                let l = c.get("line").and_then(Value::as_u64).unwrap_or(0);
+                let n = c.get("name").and_then(Value::as_str).unwrap_or(sym_part);
+                format!("{f}:{l} ({n})")
+            })
+            .collect();
+        let next: Vec<String> = top5
+            .iter()
+            .filter_map(|c| {
+                let f = c.get("file").and_then(Value::as_str)?;
+                let n = c
+                    .get("shortName")
+                    .or_else(|| c.get("name"))
+                    .and_then(Value::as_str)?;
+                Some(format!("read(\"{f}::{n}\")"))
+            })
+            .collect();
+        let mut err = AgentResult::error(format!(
+            "{sym_part} is not declared in {req_rel}; {} candidate(s) found: {}",
+            candidates.len(),
+            listed.join(", ")
+        ))
+        .with_next(next);
+        err.data = Some(json!({
+            "requestedFile": req_rel,
+            "symbol": sym_part,
+            "totalCandidates": candidates.len(),
+            "candidates": top5,
+        }));
+        Err(err)
     }
 
     async fn try_resolve_by_search(&self, target: &str) -> Option<RustSymbolTarget> {
@@ -1936,5 +2111,95 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("v + 1"));
+    }
+
+    #[tokio::test]
+    async fn file_symbol_miss_resolves_single_or_lists_up_to_five_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"miss_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub mod app;\npub mod blob;\npub mod d1;\npub mod d2;\npub mod d3;\npub mod d4;\npub mod d5;\npub mod d6;\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/app.rs"), "pub fn app_only() -> i32 { 1 }\n").unwrap();
+        fs::write(
+            root.join("src/blob.rs"),
+            "pub fn active_blob_store() -> &'static str {\n    \"BLOB_OK\"\n}\n",
+        )
+        .unwrap();
+        for idx in 1..=6 {
+            fs::write(
+                root.join(format!("src/d{idx}.rs")),
+                format!("pub fn dup_helper() -> usize {{ {idx} }}\n"),
+            )
+            .unwrap();
+        }
+
+        let backend = RustWorkspaceBackend::new(root.join("Cargo.toml"));
+
+        // 1. Single workspace candidate resolves cleanly with explicit note.
+        let single = backend
+            .handle_read(&serde_json::json!({
+                "target": "src/app.rs::active_blob_store"
+            }))
+            .await;
+        assert_eq!(single.status, "ok", "single miss failed: {}", single.summary);
+        assert!(
+            single
+                .summary
+                .contains("active_blob_store is not declared in src/app.rs; using src/blob.rs:1"),
+            "expected resolution note in summary: {}",
+            single.summary
+        );
+        let sdata = single.data.unwrap();
+        assert_eq!(
+            sdata["resolvedNote"],
+            "active_blob_store is not declared in src/app.rs; using src/blob.rs:1"
+        );
+        assert!(sdata["content"].as_str().unwrap().contains("BLOB_OK"));
+
+        // 2. Refactor target resolution does NOT cross-file resolve on file::symbol miss.
+        assert!(backend
+            .resolve_symbol_target("src/app.rs::active_blob_store")
+            .await
+            .is_none());
+
+        // 3. Multiple candidates error lists at most 5 candidates with path:line.
+        let multi = backend
+            .handle_read(&serde_json::json!({
+                "target": "src/app.rs::dup_helper"
+            }))
+            .await;
+        assert_eq!(multi.status, "error");
+        assert!(
+            multi.summary.contains("dup_helper is not declared in src/app.rs")
+                && multi.summary.contains("src/d1.rs:1"),
+            "unexpected multi candidate summary: {}",
+            multi.summary
+        );
+        let mdata = multi.data.unwrap();
+        assert_eq!(mdata["totalCandidates"], 6);
+        assert_eq!(mdata["candidates"].as_array().unwrap().len(), 5);
+
+        // 4. Zero candidates error suggests bare symbol search (not file::symbol).
+        let zero = backend
+            .handle_read(&serde_json::json!({
+                "target": "src/app.rs::never_exists_xyz"
+            }))
+            .await;
+        assert_eq!(zero.status, "error");
+        let next = zero.next.unwrap();
+        assert!(
+            next.iter().any(|s| s.contains("\"never_exists_xyz\""))
+                && !next.iter().any(|s| s.contains("src/app.rs::never_exists_xyz")),
+            "next hints must strip file prefix: {next:?}"
+        );
     }
 }

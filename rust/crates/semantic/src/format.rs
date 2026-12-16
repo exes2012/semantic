@@ -10,9 +10,7 @@ pub fn render_compact(tool: &str, res: &AgentResult) -> String {
     let mut out = String::new();
     let tag = res.status.to_ascii_uppercase();
     out.push_str(&format!("{tag}: {}", res.summary));
-    if res.degraded {
-        out.push_str(" [degraded]");
-    }
+    append_degraded_tag(tool, res, &mut out);
     if let Some(ws) = res
         .data
         .as_ref()
@@ -999,6 +997,121 @@ fn render_build(data: &Value, artifact: Option<&str>, out: &mut String) {
             )),
         }
     }
+}
+
+fn append_degraded_tag(tool: &str, res: &AgentResult, out: &mut String) {
+    if !res.degraded {
+        return;
+    }
+    if let Some(notice) = syntax_warmup_notice(tool, res) {
+        if let Some(stripped) = out.strip_suffix(" (syntax index; rust-analyzer warming).") {
+            *out = format!("{stripped}. [{notice}]");
+        } else if let Some(stripped) = out.strip_suffix(" (syntax index; rust-analyzer warming)") {
+            *out = format!("{stripped} [{notice}]");
+        } else {
+            out.push_str(&format!(" [{notice}]"));
+        }
+    } else {
+        out.push_str(" [degraded]");
+    }
+}
+
+fn syntax_warmup_notice(tool: &str, res: &AgentResult) -> Option<String> {
+    if res.status.eq_ignore_ascii_case("partial") || res.status.eq_ignore_ascii_case("error") {
+        return None;
+    }
+    let data = res.data.as_ref()?;
+    if data
+        .get("failures")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty())
+        || data.get("macroBlind").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let is_non_empty_syntax = match tool {
+        "search" => {
+            if data.get("batch").and_then(Value::as_bool) == Some(true) {
+                let items = data.get("items").and_then(Value::as_array)?;
+                let any_err = items.iter().any(|it| {
+                    it.get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+                });
+                !any_err
+                    && items.iter().any(|it| {
+                        it.get("degraded").and_then(Value::as_bool) == Some(true)
+                            && it
+                                .get("data")
+                                .and_then(|d| d.get("items"))
+                                .and_then(Value::as_array)
+                                .is_some_and(|a| !a.is_empty())
+                    })
+            } else {
+                let has_items = data
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                let is_syntax = res.summary.contains("syntax index")
+                    || res.summary.contains("rust-analyzer warming")
+                    || data.get("mode").and_then(Value::as_str) == Some("syntax");
+                has_items && is_syntax
+            }
+        }
+        "read" => {
+            if data.get("batch").and_then(Value::as_bool) == Some(true) {
+                let items = data.get("items").and_then(Value::as_array)?;
+                let any_err = items.iter().any(|it| {
+                    it.get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+                });
+                !any_err
+                    && items.iter().any(|it| {
+                        it.get("degraded").and_then(Value::as_bool) == Some(true)
+                            && it.get("data").is_some_and(read_data_has_syntax_items)
+                    })
+            } else {
+                read_data_has_syntax_items(data)
+                    || ((res.summary.contains("syntax index")
+                        || res.summary.contains("rust-analyzer warming"))
+                        && data
+                            .get("items")
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| !a.is_empty()))
+            }
+        }
+        _ => false,
+    };
+    if !is_non_empty_syntax {
+        return None;
+    }
+    let eta = data
+        .get("warmingEtaSecs")
+        .and_then(Value::as_u64)
+        .filter(|&s| s > 0)
+        .unwrap_or(15);
+    Some(format!(
+        "syntax index (rust-analyzer warming, compiler-exact results in ~{eta}s)"
+    ))
+}
+
+fn read_data_has_syntax_items(data: &Value) -> bool {
+    let is_syntax_outline = data.get("mode").and_then(Value::as_str) == Some("syntax")
+        && (data
+            .get("declarations")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+            || data
+                .get("items")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty()));
+    let is_cold_sig = data
+        .get("signature")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+        && data.get("hover").is_none_or(Value::is_null);
+    is_syntax_outline || is_cold_sig
 }
 
 fn append_degraded_notice(degraded: bool, data: &Value, out: &mut String) {

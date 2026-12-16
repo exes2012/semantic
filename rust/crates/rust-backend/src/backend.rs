@@ -1504,9 +1504,27 @@ fn matches_qualified_query(item: &Value, query: &str) -> bool {
     let full_name = item.get("name").and_then(Value::as_str).unwrap_or("");
     let short_name = item.get("shortName").and_then(Value::as_str).unwrap_or("");
     let container = item.get("container").and_then(Value::as_str).unwrap_or("");
+    let file = item.get("file").and_then(Value::as_str).unwrap_or("");
     let query_lower = query.to_ascii_lowercase();
     if full_name.to_ascii_lowercase().contains(&query_lower) {
         return true;
+    }
+    if let Some((lhs, rhs)) = query.split_once("::") {
+        let lhs_norm = lhs.trim().replace('\\', "/").to_ascii_lowercase();
+        if lhs_norm.contains('/') || lhs_norm.ends_with(".rs") {
+            let file_norm = file.replace('\\', "/").to_ascii_lowercase();
+            let file_matches = file_norm == lhs_norm
+                || file_norm.ends_with(&format!("/{lhs_norm}"))
+                || file_norm.contains(&lhs_norm);
+            if !file_matches {
+                return false;
+            }
+            return if rhs.contains("::") {
+                matches_qualified_query(item, rhs)
+            } else {
+                short_name.eq_ignore_ascii_case(rhs) || full_name.eq_ignore_ascii_case(rhs)
+            };
+        }
     }
     if let Some((owner, member)) = query.rsplit_once("::") {
         let owner_lower = owner.to_ascii_lowercase();

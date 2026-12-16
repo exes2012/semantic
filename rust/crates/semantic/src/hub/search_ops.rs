@@ -12,6 +12,11 @@ use crate::fast_search::run_fast_search;
 use crate::routing::{resolve_target_path, split_known_alias};
 use crate::types::{AgentResult, AgentResultExt, WorkspaceUnit, WorkspaceUnitKind};
 
+use super::search_kind::{
+    annotate_auto_result, append_explicit_symbol_miss_hint, classify_search_query,
+    count_result_items, is_rust_identifier, lookup_rust_module_items,
+    merge_module_items_into_result, symbol_kinds_allows_module, AutoKindDecision, BatchSearchQuery,
+};
 use super::{str_param, WorkspaceContext};
 
 impl WorkspaceContext {
@@ -25,16 +30,22 @@ impl WorkspaceContext {
     async fn handle_search_batch(
         &self,
         ctx_arc: &Arc<WorkspaceContext>,
-        queries: Vec<String>,
+        queries: Vec<BatchSearchQuery>,
         base_params: &Value,
     ) -> AgentResult {
         if queries.is_empty() {
             return AgentResult::error("search(queries=[...]) requires at least one query.");
         }
         let mut seen = HashSet::new();
-        let deduped: Vec<String> = queries
+        let deduped: Vec<BatchSearchQuery> = queries
             .into_iter()
-            .filter(|q| seen.insert(q.to_ascii_lowercase()))
+            .filter(|q| {
+                seen.insert((
+                    q.query.to_ascii_lowercase(),
+                    q.kind.clone().unwrap_or_default(),
+                    q.scope.clone().unwrap_or_default(),
+                ))
+            })
             .take(12)
             .collect();
 
@@ -47,20 +58,28 @@ impl WorkspaceContext {
         let sem = Arc::new(Semaphore::new(8));
         let mut set: JoinSet<(usize, String, AgentResult)> = JoinSet::new();
 
-        for (idx, q) in deduped.into_iter().enumerate() {
+        for (idx, item) in deduped.into_iter().enumerate() {
             let ctx = Arc::clone(ctx_arc);
             let permit_sem = Arc::clone(&sem);
+            let display_query = item.query.clone();
             let mut single = base_params.clone();
             if let Value::Object(ref mut map) = single {
                 map.remove("queries");
-                map.insert("query".to_string(), Value::String(q.clone()));
-                map.entry("limit".to_string())
-                    .or_insert_with(|| json!(default_per_query_limit));
+                if let Some(Value::Object(ref mut args)) = map.get_mut("arguments") {
+                    args.remove("queries");
+                }
+                map.insert("query".to_string(), Value::String(item.query));
+                if let Some(k) = item.kind {
+                    if k == "auto" { map.remove("kind"); } else { map.insert("kind".to_string(), Value::String(k)); }
+                }
+                if let Some(sc) = item.scope {
+                    map.insert("scope".to_string(), Value::String(sc));
+                }
+                map.entry("limit".to_string()).or_insert_with(|| json!(default_per_query_limit));
             }
             set.spawn(async move {
                 let _permit = permit_sem.acquire_owned().await.ok();
-                let res = ctx.handle_search_single(&ctx, single).await;
-                (idx, q, res)
+                (idx, display_query, ctx.handle_search_single(&ctx, single).await)
             });
         }
 
@@ -89,6 +108,7 @@ impl WorkspaceContext {
                     "status": "ok",
                     "summary": "Skipped payload due to shared batch search budget; query directly if needed.",
                     "data": { "budgetSkipped": true },
+                    "degraded": false,
                 }));
                 continue;
             }
@@ -98,49 +118,64 @@ impl WorkspaceContext {
                 "status": res.status,
                 "summary": res.summary,
                 "data": res.data,
+                "degraded": res.degraded,
             }));
         }
 
         let total = items.len();
         AgentResult::ok(
             format!("Batch search: {ok_count}/{total} query(s) succeeded."),
-            json!({
-                "batch": true,
-                "total": total,
-                "succeeded": ok_count,
-                "truncated": truncated,
-                "items": items,
-            }),
+            json!({ "batch": true, "total": total, "succeeded": ok_count, "truncated": truncated, "items": items }),
         )
     }
 
-    async fn handle_search_single(
-        &self,
-        ctx_arc: &Arc<WorkspaceContext>,
-        params: Value,
-    ) -> AgentResult {
+    async fn handle_search_single(&self, ctx_arc: &Arc<WorkspaceContext>, params: Value) -> AgentResult {
         if let Some(scope) = str_param(&params, "scope") {
             if parse_build_log_target(scope).is_some() {
                 return dispatch_build_log_search(scope, &params);
             }
         }
-        let kind = str_param(&params, "kind")
-            .unwrap_or("symbol")
-            .to_ascii_lowercase();
-
+        let raw_query = str_param(&params, "query").or_else(|| str_param(&params, "target")).unwrap_or("").to_string();
+        let explicit_kind = str_param(&params, "kind").map(str::to_ascii_lowercase).filter(|k| k != "auto");
+        let auto_decision = explicit_kind.is_none().then(|| classify_search_query(&raw_query, &params));
+        let kind = explicit_kind
+            .as_deref()
+            .or_else(|| auto_decision.as_ref().map(|d| d.kind.as_str()))
+            .unwrap_or("symbol");
         let has_project_arg = params
             .get("arguments")
             .and_then(|a| a.get("project"))
             .and_then(Value::as_str)
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
+            .is_some_and(|s| !s.trim().is_empty());
 
-        if matches!(kind.as_str(), "text" | "regex" | "file") && !has_project_arg {
+        if matches!(kind, "text" | "regex" | "file") && !has_project_arg {
             let anchor = self.anchor.root.clone();
             let units = self.units.clone();
-            return tokio::task::spawn_blocking(move || run_fast_search(&anchor, &units, &params))
+            let mut fast_params = params.clone();
+            if let (Some(ref d), Some(map)) = (&auto_decision, fast_params.as_object_mut()) {
+                map.insert("kind".to_string(), json!(d.kind.as_str()));
+                map.insert("query".to_string(), json!(d.effective_query));
+            }
+            let mut res = tokio::task::spawn_blocking(move || run_fast_search(&anchor, &units, &fast_params))
                 .await
                 .unwrap_or_else(|e| AgentResult::error(format!("Search worker failed: {e}")));
+            if let Some(ref d) = auto_decision {
+                annotate_auto_result(&mut res, &d.auto_line(false), d.kind.as_str());
+            }
+            return res;
+        }
+
+        if matches!(kind, "text" | "regex" | "file") {
+            let mut unit_params = params.clone();
+            if let (Some(ref d), Some(map)) = (&auto_decision, unit_params.as_object_mut()) {
+                map.insert("kind".to_string(), json!(d.kind.as_str()));
+                map.insert("query".to_string(), json!(d.effective_query));
+            }
+            let mut res = self.handle_symbol_search(unit_params).await;
+            if let Some(ref d) = auto_decision {
+                annotate_auto_result(&mut res, &d.auto_line(false), d.kind.as_str());
+            }
+            return res;
         }
 
         let exclude_tests = params
@@ -169,15 +204,146 @@ impl WorkspaceContext {
             .map(|v| (v as usize).clamp(5, 80))
             .unwrap_or(25);
 
-        let mut res = self.handle_symbol_search(params).await;
+        let mut sym_params = params.clone();
+        if let Some(ref d) = auto_decision {
+            if let Some(map) = sym_params.as_object_mut() {
+                map.insert("kind".to_string(), json!("symbol"));
+                if d.stripped_keyword || str_param(&params, "query").is_none() {
+                    map.insert("query".to_string(), json!(d.effective_query));
+                }
+            }
+        }
+
+        let mut res = self.handle_symbol_search(sym_params.clone()).await;
+        res = self
+            .maybe_inject_rust_modules(&sym_params, res, exclude_tests)
+            .await;
         if exclude_tests && !res.is_error() {
             res = self.filter_symbol_search_exclude_tests(res);
         }
+
+        let item_count = count_result_items(&res);
+        if let Some(ref d) = auto_decision {
+            if !res.is_error() && item_count == 0 && d.allow_text_fallback && !has_project_arg {
+                return self.run_symbol_miss_text_fallback(&params, d).await;
+            }
+            if (want_body || want_context) && !res.is_error() {
+                self.enrich_symbol_search_snippets(
+                    ctx_arc,
+                    &mut res,
+                    want_body,
+                    context_lines,
+                    max_lines,
+                )
+                .await;
+            }
+            if !res.is_error() {
+                annotate_auto_result(&mut res, &d.auto_line(false), "symbol");
+            }
+            return res;
+        }
+
         if (want_body || want_context) && !res.is_error() {
             self.enrich_symbol_search_snippets(ctx_arc, &mut res, want_body, context_lines, max_lines)
                 .await;
         }
+        append_explicit_symbol_miss_hint(&mut res, &raw_query);
         res
+    }
+
+    async fn run_symbol_miss_text_fallback(
+        &self,
+        orig_params: &Value,
+        decision: &AutoKindDecision,
+    ) -> AgentResult {
+        let mut fallback_params = orig_params.clone();
+        let mut query_for_text = decision.effective_query.clone();
+        if let Value::Object(ref mut map) = fallback_params {
+            if str_param(orig_params, "scope").is_none() {
+                if let Some((unit, rest)) = split_known_alias(&self.units, &query_for_text) {
+                    map.insert("scope".to_string(), json!(unit.alias));
+                    query_for_text = rest.to_string();
+                }
+            }
+            map.insert("query".to_string(), json!(query_for_text));
+            map.insert("kind".to_string(), json!("text"));
+            let args = map.entry("arguments".to_string()).or_insert_with(|| json!({}));
+            if let Value::Object(ref mut amap) = args {
+                amap.insert("wholeWord".to_string(), json!(true));
+            }
+        }
+
+        let anchor = self.anchor.root.clone();
+        let units = self.units.clone();
+        let mut text_res =
+            tokio::task::spawn_blocking(move || run_fast_search(&anchor, &units, &fallback_params))
+                .await
+                .unwrap_or_else(|e| AgentResult::error(format!("Search worker failed: {e}")));
+        if text_res.is_error() {
+            return text_res;
+        }
+        let total = text_res.data.as_ref().and_then(|d| d.get("total")).and_then(Value::as_u64).unwrap_or(0);
+        let returned = text_res.data.as_ref().and_then(|d| d.get("returned")).and_then(Value::as_u64).unwrap_or(0);
+        let header = if returned == total {
+            format!("No symbol named {} in the index; {total} text match(es):", decision.effective_query)
+        } else {
+            format!("No symbol named {} in the index; {total} text match(es) ({returned} shown):", decision.effective_query)
+        };
+        let auto_line = decision.auto_line(true);
+        text_res.summary = format!("{auto_line}\n{header}");
+        if let Some(Value::Object(ref mut map)) = text_res.data {
+            map.insert("kind".to_string(), json!("text"));
+            map.insert("autoKind".to_string(), json!(true));
+            map.insert("autoNote".to_string(), json!(auto_line));
+            map.insert("symbolFallback".to_string(), json!(true));
+        }
+        text_res
+    }
+
+    async fn maybe_inject_rust_modules(
+        &self,
+        params: &Value,
+        res: AgentResult,
+        exclude_tests: bool,
+    ) -> AgentResult {
+        if res.is_error() || !self.units.iter().any(|u| u.kind.is_rust()) {
+            return res;
+        }
+        let raw_query = str_param(params, "query").unwrap_or("").trim();
+        let mod_name = raw_query.rsplit("::").next().unwrap_or(raw_query).trim();
+        if !is_rust_identifier(mod_name) || !symbol_kinds_allows_module(params) {
+            return res;
+        }
+        let already_has_module = res
+            .data
+            .as_ref()
+            .and_then(|d| d.get("items"))
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|it| {
+                    let k = it.get("kind").and_then(Value::as_str).unwrap_or("");
+                    let name_matches = it
+                        .get("shortName")
+                        .or_else(|| it.get("name"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| n.eq_ignore_ascii_case(mod_name));
+                    name_matches && (k.eq_ignore_ascii_case("mod") || k.eq_ignore_ascii_case("module"))
+                })
+            });
+        if already_has_module {
+            return res;
+        }
+        let anchor = self.anchor.root.clone();
+        let units = self.units.clone();
+        let params_owned = params.clone();
+        let raw_owned = raw_query.to_string();
+        let mod_owned = mod_name.to_string();
+        let found_modules = tokio::task::spawn_blocking(move || {
+            lookup_rust_module_items(&anchor, &units, &params_owned, &raw_owned, &mod_owned, exclude_tests)
+        })
+        .await
+        .unwrap_or_default();
+        merge_module_items_into_result(params, res, raw_query, found_modules)
     }
 
     async fn enrich_symbol_search_snippets(
@@ -543,24 +709,7 @@ pub(super) fn strip_glob_tail(path: &str) -> String {
     parts.join("/")
 }
 
-pub(super) fn extract_batch_queries(params: &Value) -> Option<Vec<String>> {
-    let arr = params
-        .get("queries")
-        .or_else(|| params.get("arguments").and_then(|a| a.get("queries")))
-        .and_then(Value::as_array)?;
-    let list: Vec<String> = arr
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .collect();
-    if list.is_empty() {
-        None
-    } else {
-        Some(list)
-    }
-}
+pub(super) use super::search_kind::extract_batch_queries;
 
 
 pub(super) fn dispatch_build_log_search(scope: &str, params: &Value) -> AgentResult {

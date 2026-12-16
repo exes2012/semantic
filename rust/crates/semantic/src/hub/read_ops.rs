@@ -295,15 +295,21 @@ impl WorkspaceContext {
 
         let mut results: Vec<(String, AgentResult)> = Vec::with_capacity(ordered.len());
         let mut ok_count = 0usize;
+        let mut error_count = 0usize;
+        let mut any_degraded = false;
         let mut used_chars = 0usize;
         let mut truncated = false;
 
         for (_, target, res, dedup_req) in ordered {
-            if !res.is_error() {
+            let is_err = res.is_error();
+            if is_err {
+                error_count += 1;
+            } else {
                 ok_count += 1;
             }
+            any_degraded |= res.degraded;
             let approx_len = crate::format::render_compact("read", &res).len();
-            if !results.is_empty() && used_chars + approx_len > total_budget {
+            if !is_err && !results.is_empty() && used_chars + approx_len > total_budget {
                 truncated = true;
                 results.push((
                     target,
@@ -324,26 +330,18 @@ impl WorkspaceContext {
         let total = results.len();
         let items: Vec<Value> = results
             .into_iter()
-            .map(|(t, r)| {
-                json!({
-                    "target": t,
-                    "status": r.status,
-                    "summary": r.summary,
-                    "data": r.data,
-                })
-            })
+            .map(|(t, r)| json!({ "target": t, "status": r.status, "summary": r.summary, "data": r.data, "degraded": r.degraded }))
             .collect();
-
-        AgentResult::ok(
-            format!("Batch read: {ok_count}/{total} target(s) succeeded."),
-            json!({
-                "batch": true,
-                "total": total,
-                "succeeded": ok_count,
-                "truncated": truncated,
-                "items": items,
-            }),
-        )
+        let status = if ok_count == 0 { "error" } else if error_count > 0 { "partial" } else { "ok" };
+        AgentResult {
+            status: status.to_string(),
+            summary: format!("Batch read: {ok_count}/{total} target(s) succeeded."),
+            data: Some(json!({ "batch": true, "total": total, "succeeded": ok_count, "failed": error_count, "degraded": any_degraded, "truncated": truncated, "items": items })),
+            version: None,
+            artifact: None,
+            next: None,
+            degraded: any_degraded,
+        }
     }
 
     pub(super) async fn handle_read_single(&self, params: Value) -> AgentResult {

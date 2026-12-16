@@ -399,10 +399,10 @@ pub fn tool_schemas() -> Value {
                     "query": { "type": "string", "description": "Symbol name, text literal, regex pattern, or file name/glob (required unless queries=[...] is given)." },
                     "queries": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Batch list of up to 12 independent search queries executed in parallel in 1 call within a shared 8.8 KB budget."
+                        "items": { "description": "Query string or {query, kind?} object to mix kinds." },
+                        "description": "Batch list of up to 12 independent search queries (strings or {query, kind?} objects to mix symbol/text/regex/file) executed in parallel in 1 call within a shared 8.8 KB budget; omitting kind applies per-query auto routing."
                     },
-                    "kind": { "type": "string", "description": "symbol (default) | text | regex | file" },
+                    "kind": { "type": "string", "description": "auto when omitted (classifies text/regex/declaration-keyword->symbol and falls back to wholeWord text on 0 symbol hits) | symbol | text | regex | file" },
                     "scope": { "type": "string", "description": "Optional unit alias, 'alias::folder/**', subfolder path, or stored build log handle ('artifact://build/<id>')." },
                     "workspace": ws_prop,
                     "include": { "type": "string", "description": "Optional: 'members' (type members), 'context' (+/- context lines around hits), or 'body' (inline symbol bodies for top hits in 1 call)." },
