@@ -2,7 +2,7 @@ use serde_json::{json, Value};
 
 use crate::backend::{get_arg_str, get_str, get_usize, RustWorkspaceBackend};
 use crate::cargo::{run_cargo, CargoRunOptions};
-use crate::AgentResult;
+use crate::{parse_str_list, AgentResult};
 
 use super::{DEFAULT_VERIFY_LIMIT, MAX_VERIFY_LIMIT};
 
@@ -35,8 +35,8 @@ impl RustWorkspaceBackend {
             Some(t) => self.find_owning_crate(t).await,
             None => None,
         };
-        let packages = parse_build_str_list(params, &["packages", "crates"]);
-        let features = parse_build_str_list(params, &["features"]);
+        let packages = parse_str_list(params, &["packages", "crates"]);
+        let features = parse_str_list(params, &["features"]);
         let all_features = parse_build_bool(params, "allFeatures", false);
         let no_default_features = parse_build_bool(params, "noDefaultFeatures", false);
         let target_dir = get_arg_str(params, "targetDir")
@@ -53,13 +53,13 @@ impl RustWorkspaceBackend {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let doc_tests = parse_build_bool(params, "doc", false);
-        let extra_filters = parse_build_str_list(params, &["filters"]);
-        let test_args = parse_build_str_list(params, &["testArgs", "extraArgs"]);
+        let extra_filters = parse_str_list(params, &["filters"]);
+        let test_args = parse_str_list(params, &["testArgs", "extraArgs"]);
         let target_triple = get_arg_str(params, "targetTriple")
             .or_else(|| get_arg_str(params, "triple"))
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let exclude = parse_build_str_list(params, &["exclude", "excludes"]);
+        let exclude = parse_str_list(params, &["exclude", "excludes"]);
         let no_fail_fast = parse_build_bool(params, "noFailFast", false);
         let env_vars = parse_build_env_map(params);
         let explicit_filter = get_arg_str(params, "filter")
@@ -303,36 +303,6 @@ pub(super) fn parse_build_u64(params: &Value, key: &str) -> Option<u64> {
         Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
         _ => None,
     }
-}
-
-pub(super) fn parse_build_str_list(params: &Value, keys: &[&str]) -> Vec<String> {
-    let mut out = Vec::new();
-    for &key in keys {
-        let raw = params
-            .get(key)
-            .or_else(|| params.get("arguments").and_then(|a| a.get(key)));
-        match raw {
-            Some(Value::Array(arr)) => {
-                for v in arr {
-                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        out.push(s.to_string());
-                    }
-                }
-            }
-            Some(Value::String(s)) => {
-                for part in s.split_whitespace() {
-                    if !part.is_empty() {
-                        out.push(part.to_string());
-                    }
-                }
-            }
-            _ => {}
-        }
-        if !out.is_empty() {
-            break;
-        }
-    }
-    out
 }
 
 pub(super) fn parse_build_env_map(params: &Value) -> Vec<(String, String)> {

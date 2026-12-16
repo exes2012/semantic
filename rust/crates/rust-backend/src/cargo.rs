@@ -12,6 +12,10 @@ use crate::bg_build::{
     spawn_bg_build_continuation, SoftBoundedOutcome,
 };
 use crate::build_log::store_build_log;
+use crate::cargo_summary::{
+    build_cargo_test_result, combine_test_streams, count_test_totals,
+    format_cargo_test_completion_summary,
+};
 use crate::process_exec::{resolve_build_timeout, resolve_pipe_grace, BoundedOutput};
 use crate::uri::{enumerate_workspace_files, normalize_path, relative_path};
 use crate::AgentResult;
@@ -824,11 +828,7 @@ fn handoff_cargo_to_background(
                         "{label_owned} TIMED OUT after {hard_secs}s (hard limit reached)."
                     )
                 } else if action_owned == "test" {
-                    let (p, f, ig) = count_test_totals(&final_out.stdout);
-                    format!(
-                        "{label_owned} exited {} in {:.1}s: {p} passed, {f} failed, {ig} ignored.",
-                        final_out.exit_code, final_out.duration_seconds
-                    )
+                    format_cargo_test_completion_summary(&label_owned, final_out)
                 } else {
                     let diags = parse_cargo_json_diagnostics(&final_out.stdout);
                     let errs = diags
@@ -874,33 +874,6 @@ fn handoff_cargo_to_background(
     }
 }
 
-fn combine_test_streams(stdout: &str, stderr: &str) -> String {
-    if stderr.trim().is_empty() {
-        stdout.to_string()
-    } else if stdout.trim().is_empty() {
-        stderr.to_string()
-    } else {
-        format!("{stdout}\n--- stderr ---\n{stderr}")
-    }
-}
-
-fn count_test_totals(stdout: &str) -> (usize, usize, usize) {
-    let mut passed = 0usize;
-    let mut failed = 0usize;
-    let mut ignored = 0usize;
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("test result:") {
-            if let Some((p, f, ig)) = parse_test_result_counts(trimmed) {
-                passed += p;
-                failed += f;
-                ignored += ig;
-            }
-        }
-    }
-    (passed, failed, ignored)
-}
-
 fn build_cargo_raw_log(stdout: &str, stderr: &str) -> String {
     let mut raw = String::new();
     for line in stdout.lines() {
@@ -939,139 +912,6 @@ fn looks_like_missing_clippy(stderr: &str) -> bool {
     lower.contains("no such command: `clippy`")
         || lower.contains("no such subcommand: `clippy`")
         || (lower.contains("clippy") && lower.contains("is not installed for the toolchain"))
-}
-
-fn build_cargo_test_result(
-    scope_label: &str,
-    output: &BoundedOutput,
-    timeout: Duration,
-) -> AgentResult {
-    let exit_code = output.exit_code;
-    let duration_seconds = output.duration_seconds;
-    let stdout = output.stdout.as_str();
-    let stderr = output.stderr.as_str();
-    let mut passed = 0usize;
-    let mut failed = 0usize;
-    let mut ignored = 0usize;
-    let mut failed_tests = Vec::new();
-    let mut summary_lines = Vec::new();
-
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("test ") && trimmed.ends_with("... FAILED") {
-            failed_tests.push(trimmed.to_string());
-        } else if trimmed.starts_with("test result:") {
-            summary_lines.push(trimmed.to_string());
-            if let Some((p, f, ig)) = parse_test_result_counts(trimmed) {
-                passed += p;
-                failed += f;
-                ignored += ig;
-            }
-        }
-    }
-
-    let combined: Vec<&str> = stdout
-        .lines()
-        .chain(stderr.lines())
-        .filter(|l| !l.trim().is_empty())
-        .collect();
-    let max_tail = 40usize;
-    let output_truncated = combined.len() > max_tail;
-    let tail_start = combined.len().saturating_sub(max_tail);
-    let tail = combined[tail_start..].join("\n");
-
-    let summary = if output.timed_out {
-        format!(
-            "cargo test{scope_label} TIMED OUT after {}s ({passed} passed, {failed} failed before kill).",
-            timeout.as_secs()
-        )
-    } else {
-        format!(
-            "cargo test{scope_label} exited {exit_code} in {duration_seconds:.1}s: {passed} passed, {failed} failed, {ignored} ignored."
-        )
-    };
-    let mut data = json!({
-        "exitCode": exit_code,
-        "durationSeconds": duration_seconds,
-        "passed": passed,
-        "failed": failed,
-        "ignored": ignored,
-        "failedTests": failed_tests,
-        "resultLines": summary_lines,
-        "outputTruncated": output_truncated,
-        "output": tail,
-    });
-    if output.timed_out {
-        data["timedOut"] = json!(true);
-        data["degradedReasons"] = json!([format!(
-            "cargo test timed out after {}s (process tree terminated)",
-            timeout.as_secs()
-        )]);
-        data["checksSkipped"] = json!(["cargo test (incomplete)"]);
-    }
-    if output.pipe_force_closed {
-        data["pipeForceClosed"] = json!(true);
-    }
-
-    let mut artifact: Option<String> = None;
-    let should_store = exit_code != 0 || output.timed_out || output_truncated;
-    if should_store && (!stdout.trim().is_empty() || !stderr.trim().is_empty()) {
-        let full_log = if stderr.trim().is_empty() {
-            stdout.to_string()
-        } else if stdout.trim().is_empty() {
-            stderr.to_string()
-        } else {
-            format!("{stdout}\n--- stderr ---\n{stderr}")
-        };
-        if let Some(stored) = store_build_log(&full_log) {
-            data["totalLines"] = json!(stored.total_lines);
-            if !stored.toc.is_empty() {
-                data["logToc"] = json!(stored.toc);
-            }
-            artifact = Some(stored.handle);
-        }
-    }
-
-    AgentResult {
-        status: if exit_code == 0 && !output.timed_out { "ok" } else { "error" }.to_string(),
-        summary,
-        data: Some(data),
-        version: None,
-        artifact,
-        next: None,
-        degraded: output.timed_out,
-    }
-}
-
-fn parse_test_result_counts(line: &str) -> Option<(usize, usize, usize)> {
-    // Format: "test result: ok. 12 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; ..."
-    let mut passed = 0usize;
-    let mut failed = 0usize;
-    let mut ignored = 0usize;
-    let mut saw_any = false;
-    for part in line.split([';', '.']) {
-        let tokens: Vec<&str> = part.split_whitespace().collect();
-        if tokens.len() >= 2 {
-            if let Ok(n) = tokens[0].parse::<usize>() {
-                match tokens[1] {
-                    "passed" => {
-                        passed = n;
-                        saw_any = true;
-                    }
-                    "failed" => {
-                        failed = n;
-                        saw_any = true;
-                    }
-                    "ignored" => {
-                        ignored = n;
-                        saw_any = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    saw_any.then_some((passed, failed, ignored))
 }
 
 /// Parses `cargo --message-format=json` stdout lines into deduplicated compact diagnostic objects.

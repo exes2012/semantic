@@ -3459,3 +3459,51 @@ async fn efficiency_mixed_rust_and_frontend_build_test_routes_to_rust_unit() {
         alias_res.summary
     );
 }
+
+#[tokio::test]
+async fn build_composite_test_compile_failure_reports_compiler_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"combo_fail_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+    fs::write(
+        root.join("tests/broken_it.rs"),
+        "#[test]\nfn fails_to_compile() {\n    let _ = missing_test_symbol;\n}\n",
+    )
+    .unwrap();
+
+    let hub = Hub::discover(Some(root), None).expect("hub");
+    // `allTargets: false` lets the `check` / `clippy` phase succeed on prod `lib`,
+    // isolating compile failure to the `cargo test` phase of composite actions.
+    for action in ["build_test", "check_test", "clippy_test"] {
+        let res = hub
+            .dispatch(
+                "build",
+                json!({
+                    "action": action,
+                    "arguments": {
+                        "allTargets": false,
+                        "packages": "combo_fail_demo, combo_fail_demo"
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(res.status, "error", "{action} should fail: {}", res.summary);
+        assert!(
+            res.summary.contains("failed to compile")
+                && res.summary.contains("error(s)")
+                && res.summary.contains("E0425")
+                && res.summary.replace('\\', "/").contains("tests/broken_it.rs"),
+            "{action} summary must report test compile error + location: {}",
+            res.summary
+        );
+    }
+
+    hub.shutdown().await;
+}

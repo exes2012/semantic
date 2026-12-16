@@ -5,6 +5,7 @@ pub mod bg_build;
 pub mod bg_verify;
 pub mod build_log;
 pub mod cargo;
+pub mod cargo_summary;
 pub mod diag_enrich;
 pub mod diff;
 pub mod extract_module;
@@ -13,6 +14,7 @@ pub mod lsp;
 pub mod lsp_timeout;
 pub mod module_ops;
 pub mod move_items;
+pub mod params;
 pub mod process_exec;
 pub mod protocol;
 pub mod reads;
@@ -23,6 +25,7 @@ pub mod syntax_search;
 pub mod uri;
 
 pub use backend::RustWorkspaceBackend;
+pub use params::parse_str_list;
 
 /// Unified response envelope shared across Rust and .NET MCP/CLI backends.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

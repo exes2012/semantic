@@ -16,9 +16,9 @@ use crate::uri::{
     enumerate_workspace_files, find_missing_file_hint, is_inside_workspace, path_key,
     resolve_existing_file,
 };
-use crate::AgentResult;
+use crate::{parse_str_list, AgentResult};
 
-use super::build::{parse_build_bool, parse_build_env_map, parse_build_str_list, parse_build_u64};
+use super::build::{parse_build_bool, parse_build_env_map, parse_build_u64};
 use super::{DEFAULT_VERIFY_LIMIT, MAX_VERIFY_LIMIT};
 
 impl RustWorkspaceBackend {
@@ -53,7 +53,7 @@ impl RustWorkspaceBackend {
                 .or_else(|| get_arg_str(params, "triple"))
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let exclude = parse_build_str_list(params, &["exclude", "excludes"]);
+            let exclude = parse_str_list(params, &["exclude", "excludes"]);
             let env_vars = parse_build_env_map(params);
             let mut res = run_cargo(
                 &self.inner.workspace_root,

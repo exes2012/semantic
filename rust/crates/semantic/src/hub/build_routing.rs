@@ -96,7 +96,7 @@ impl WorkspaceContext {
         }
 
         // 2. Rust `packages`/`crates` argument matching across all Rust units.
-        let rust_packages = extract_string_list(params, &["packages", "crates"]);
+        let rust_packages = rust_backend::parse_str_list(params, &["packages", "crates"]);
         if !rust_packages.is_empty() && !rust_units.is_empty() {
             let mut matched_rust: Vec<&WorkspaceUnit> = Vec::new();
             for &ru in &rust_units {
@@ -316,36 +316,6 @@ impl WorkspaceContext {
     }
 }
 
-fn extract_string_list(params: &Value, keys: &[&str]) -> Vec<String> {
-    let mut out = Vec::new();
-    for &key in keys {
-        let raw = params
-            .get(key)
-            .or_else(|| params.get("arguments").and_then(|a| a.get(key)));
-        match raw {
-            Some(Value::Array(arr)) => {
-                for v in arr {
-                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        out.push(s.to_string());
-                    }
-                }
-            }
-            Some(Value::String(s)) => {
-                for part in s.split_whitespace() {
-                    if !part.is_empty() {
-                        out.push(part.to_string());
-                    }
-                }
-            }
-            _ => {}
-        }
-        if !out.is_empty() {
-            break;
-        }
-    }
-    out
-}
-
 /// Inspects `git status --porcelain -uall` under `anchor_root` (bounded <= 2 s).
 /// If all changed source/manifest files belong to a single compatible semantic unit, returns it.
 pub(super) async fn infer_build_unit_from_git_status<'a>(
@@ -510,5 +480,50 @@ mod tests {
             select_unique_unit_from_paths(&anchor, &units, &both_dirty, Some("test")).is_none(),
             "ambiguous changes across 2 units must NOT guess"
         );
+    }
+
+    #[tokio::test]
+    async fn infer_build_unit_handles_comma_and_whitespace_package_lists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("unit_a/src")).unwrap();
+        std::fs::create_dir_all(root.join("unit_b/src")).unwrap();
+        std::fs::write(
+            root.join("unit_a/Cargo.toml"),
+            "[package]\nname = \"alpha_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("unit_a/src/lib.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(
+            root.join("unit_b/Cargo.toml"),
+            "[package]\nname = \"beta_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("unit_b/src/lib.rs"), "pub fn b() {}\n").unwrap();
+
+        let hub = crate::hub::Hub::discover(Some(root), None).expect("workspace");
+        let ctx = hub.primary_context();
+
+        let comma_dup = serde_json::json!({
+            "action": "test",
+            "arguments": { "crates": "beta_pkg, beta_pkg ," }
+        });
+        let inferred = ctx
+            .infer_build_unit(Some("test"), None, &comma_dup)
+            .await
+            .expect("should match beta_pkg");
+        assert!(inferred.unit.root_dir.ends_with("unit_b"));
+
+        let top_wins = serde_json::json!({
+            "action": "test",
+            "packages": "alpha_pkg",
+            "arguments": { "packages": "beta_pkg", "crates": "beta_pkg" }
+        });
+        let inferred_top = ctx
+            .infer_build_unit(Some("test"), None, &top_wins)
+            .await
+            .expect("top-level packages should route to alpha_pkg");
+        assert!(inferred_top.unit.root_dir.ends_with("unit_a"));
+        hub.shutdown().await;
     }
 }
