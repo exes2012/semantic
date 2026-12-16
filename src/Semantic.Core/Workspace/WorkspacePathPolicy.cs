@@ -60,20 +60,27 @@ public static class WorkspacePathPolicy
     public static bool IsUnderIgnoredSegment(string path) => IsUnderIgnoredSegment(path, root: null);
 
     /// <summary>True when any segment of <paramref name="path"/> below <paramref name="root"/> (when supplied
-    /// and an ancestor of <paramref name="path"/>) is hard-ignored. Evaluating relative to the solution root
-    /// prevents a solution hosted inside <c>.worktrees/&lt;name&gt;/</c> from hiding its own source files.</summary>
+    /// and an ancestor of <paramref name="path"/>) is hard-ignored. Evaluating relative to the solution or
+    /// enclosing worktree root prevents a nested solution hosted inside <c>.worktrees/&lt;name&gt;/</c>
+    /// from hiding its own source files or sibling projects.</summary>
     /// <param name="path">Absolute or relative path using either directory separator.</param>
     /// <param name="root">Optional workspace/solution root directory.</param>
     public static bool IsUnderIgnoredSegment(string path, string? root)
     {
         if (string.IsNullOrWhiteSpace(path)) return false;
         string toInspect = path;
-        if (!string.IsNullOrWhiteSpace(root) && Path.IsPathRooted(path))
+        if (!string.IsNullOrWhiteSpace(root))
         {
-            string fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) + Path.DirectorySeparatorChar;
-            string fullPath = Path.GetFullPath(path);
-            if (fullPath.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase))
-                toInspect = fullPath[fullRoot.Length..];
+            string anchorRoot = ResolveInspectionRoot(root);
+            string anchorPrefix = anchorRoot + Path.DirectorySeparatorChar;
+            string fullPath = Path.IsPathRooted(path)
+                ? Path.GetFullPath(path)
+                : Path.GetFullPath(Path.Combine(Path.GetFullPath(root), path));
+            if (string.Equals(Path.TrimEndingDirectorySeparator(fullPath), anchorRoot, StringComparison.OrdinalIgnoreCase))
+                return false;
+            toInspect = fullPath.StartsWith(anchorPrefix, StringComparison.OrdinalIgnoreCase)
+                ? fullPath[anchorPrefix.Length..]
+                : fullPath;
         }
 
         foreach (var segment in SplitSegments(toInspect))
@@ -82,6 +89,25 @@ public static class WorkspacePathPolicy
         }
 
         return false;
+    }
+
+    private static string ResolveInspectionRoot(string root)
+    {
+        string fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        string? cur = fullRoot;
+        while (!string.IsNullOrEmpty(cur))
+        {
+            string? parent = Path.GetDirectoryName(cur);
+            if (!string.IsNullOrEmpty(parent) &&
+                string.Equals(Path.GetFileName(parent), ".worktrees", StringComparison.OrdinalIgnoreCase))
+            {
+                return Path.TrimEndingDirectorySeparator(cur);
+            }
+            if (string.Equals(parent, cur, StringComparison.OrdinalIgnoreCase)) break;
+            cur = parent;
+        }
+
+        return fullRoot;
     }
 
     /// <summary>True when <paramref name="path"/> belongs to the canonical source tree, i.e. no

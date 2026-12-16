@@ -7,7 +7,7 @@ public sealed partial class WorkspaceHost
     {
         string text = File.ReadAllText(slnPath);
         string solutionDirectory = Path.GetDirectoryName(slnPath)!;
-        string overridePath = Path.Combine(solutionDirectory, ".semantic.json");
+        string overridePath = SolutionManifest.ResolveOverridePath(solutionDirectory);
         if (File.Exists(overridePath))
         {
             try

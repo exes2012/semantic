@@ -228,6 +228,92 @@ public sealed class Wave9AutoRestoreAndSoftTimeoutTests
         }
     }
 
+    [Fact]
+    public async Task FreshWorktreeInheritsManifestRestoresOnFirstLoadAndReportsFailureReasonWhenBroken()
+    {
+        string repo = Path.Combine(Path.GetTempPath(), "semantic-wave9-wt", Guid.NewGuid().ToString("N"));
+        try
+        {
+            // 1. Main repo with untracked .semantic.json inside src/ and registered git worktree .worktrees/wt.
+            string mainSrc = Path.Combine(repo, "src");
+            string wtRoot = Path.Combine(repo, ".worktrees", "wt");
+            string wtSrc = Path.Combine(wtRoot, "src");
+            Directory.CreateDirectory(Path.Combine(repo, ".git", "worktrees", "wt"));
+            Directory.CreateDirectory(mainSrc);
+            Directory.CreateDirectory(wtSrc);
+            await File.WriteAllTextAsync(Path.Combine(wtRoot, ".git"),
+                $"gitdir: {Path.Combine(repo, ".git", "worktrees", "wt")}\n");
+            await File.WriteAllTextAsync(Path.Combine(mainSrc, ".semantic.json"),
+                "{\"configuration\":\"Debug\"}");
+
+            await File.WriteAllTextAsync(Path.Combine(wtSrc, "FreshWt.csproj"),
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>" +
+                "<ItemGroup><PackageReference Include=\"Microsoft.Build.Locator\" Version=\"1.7.8\" /></ItemGroup></Project>");
+            await File.WriteAllTextAsync(Path.Combine(wtSrc, "Demo.cs"),
+                "namespace FreshWt; public sealed class Demo { public int Value() => 7; }");
+            string wtSln = Path.Combine(wtSrc, "FreshWt.sln");
+            await File.WriteAllTextAsync(wtSln, """
+                Microsoft Visual Studio Solution File, Format Version 12.00
+                Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "FreshWt", "FreshWt.csproj", "{88888888-8888-8888-8888-888888888888}"
+                EndProject
+                Global
+                GlobalSection(SolutionConfigurationPlatforms) = preSolution
+                Debug|Any CPU = Debug|Any CPU
+                Release|Any CPU = Release|Any CPU
+                EndGlobalSection
+                GlobalSection(ProjectConfigurationPlatforms) = postSolution
+                {88888888-8888-8888-8888-888888888888}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+                {88888888-8888-8888-8888-888888888888}.Debug|Any CPU.Build.0 = Debug|Any CPU
+                {88888888-8888-8888-8888-888888888888}.Release|Any CPU.ActiveCfg = Release|Any CPU
+                {88888888-8888-8888-8888-888888888888}.Release|Any CPU.Build.0 = Release|Any CPU
+                EndGlobalSection
+                EndGlobal
+                """);
+
+            using (WorkspaceHost wtHost = await WorkspaceHost.LoadAsync(wtSln, configuration: null, allowAutoRestore: true))
+            {
+                Assert.False(wtHost.Degraded, string.Join(" | ", wtHost.LoadWarnings));
+                Assert.Equal("Debug", wtHost.Configuration);
+                Assert.Contains("src\\.semantic.json", wtHost.Manifest.Path, StringComparison.OrdinalIgnoreCase);
+                Assert.NotNull(wtHost.AutoRestore);
+                Assert.True(wtHost.AutoRestore!.Succeeded, wtHost.AutoRestore.Summary);
+                Assert.True(File.Exists(Path.Combine(wtSrc, "obj", "project.assets.json")));
+            }
+
+            // 2. When restore genuinely fails on first load, degraded messages surface 'degraded: restore failed (<reason>)'.
+            string brokenRoot = await CreateBrokenUnrestorableSolutionAsync();
+            try
+            {
+                using WorkspaceHost broken = await WorkspaceHost.LoadAsync(
+                    Path.Combine(brokenRoot, "Broken.sln"), "Debug", allowAutoRestore: true);
+                Assert.True(broken.Degraded);
+                Assert.NotNull(broken.AutoRestore);
+                Assert.True(broken.AutoRestore!.Attempted);
+                Assert.False(broken.AutoRestore.Succeeded);
+                Assert.Contains(broken.LoadWarnings, w => w.StartsWith("degraded: restore failed (", StringComparison.Ordinal));
+
+                AgentResult rename = await broken.RefactorAsync(new AgentRequest(Operation: "rename", Target: "M:BrokenType.Run"));
+                Assert.Equal("error", rename.Status);
+                Assert.StartsWith("degraded: restore failed (", rename.Summary, StringComparison.Ordinal);
+
+                AgentResult verify = await broken.VerifyAsync(new AgentRequest(View: "semantic"));
+                Assert.Equal("error", verify.Status);
+                Assert.StartsWith("degraded: restore failed (", verify.Summary, StringComparison.Ordinal);
+
+                AgentResult status = await broken.WorkspaceAsync(new AgentRequest(Action: "status"));
+                Assert.StartsWith("degraded: restore failed (", status.Summary, StringComparison.Ordinal);
+            }
+            finally
+            {
+                TryDelete(brokenRoot);
+            }
+        }
+        finally
+        {
+            TryDelete(repo);
+        }
+    }
+
     private static async Task<string> CreateBrokenUnrestorableSolutionAsync()
     {
         string root = Path.Combine(Path.GetTempPath(), "semantic-wave9-broken", Guid.NewGuid().ToString("N"));

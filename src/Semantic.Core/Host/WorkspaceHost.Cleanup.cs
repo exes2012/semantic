@@ -160,16 +160,20 @@ public sealed partial class WorkspaceHost
         foreach (KeyValuePair<string, string> write in after)
         {
             string oldText = before.GetValueOrDefault(write.Key) ?? "";
-            HashSet<string> oldDeclarations = Declarations(oldText);
-            HashSet<string> newDeclarations = Declarations(write.Value);
-            added.UnionWith(newDeclarations.Except(oldDeclarations));
-            removed.UnionWith(oldDeclarations.Except(newDeclarations));
+            if (write.Key.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+            {
+                HashSet<string> oldDeclarations = Declarations(oldText);
+                HashSet<string> newDeclarations = Declarations(write.Value);
+                added.UnionWith(newDeclarations.Except(oldDeclarations));
+                removed.UnionWith(oldDeclarations.Except(newDeclarations));
+            }
             changedLines += CountChangedLines(oldText, write.Value);
         }
         foreach (string path in deletes ?? Array.Empty<string>())
         {
             string oldText = before.GetValueOrDefault(path) ?? "";
-            removed.UnionWith(Declarations(oldText));
+            if (path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+                removed.UnionWith(Declarations(oldText));
             changedLines += CountChangedLines(oldText, "");
         }
         return new SemanticReceipt(changedLines, added.Order().Take(50).ToArray(),

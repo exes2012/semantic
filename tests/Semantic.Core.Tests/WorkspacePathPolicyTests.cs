@@ -85,6 +85,23 @@ public sealed class WorkspacePathPolicyTests
         Assert.True(WorkspaceFileFilter.ShouldObserve(@"C:\repo\api\Api.csproj"));
     }
 
+    [Fact]
+    public void NestedWorktreeSolutionAllowsOwnAndSiblingProjectsWhileBlockingOtherWorktrees()
+    {
+        string nestedSlnRoot = @"C:\repo\.worktrees\feat-1\src";
+
+        Assert.True(WorkspacePathPolicy.IsCanonicalSourcePath(@"C:\repo\.worktrees\feat-1\src\App.sln", nestedSlnRoot));
+        Assert.True(WorkspacePathPolicy.IsCanonicalSourcePath(@"C:\repo\.worktrees\feat-1\Shared\Foo.cs", nestedSlnRoot));
+        Assert.True(WorkspaceFileFilter.ShouldObserve(@"C:\repo\.worktrees\feat-1\src\App.sln", nestedSlnRoot));
+        Assert.True(WorkspaceFileFilter.ShouldObserve(@"C:\repo\.worktrees\feat-1\Shared\Foo.cs", nestedSlnRoot));
+        Assert.True(WorkspaceFileFilter.ShouldObserve(@"..\Shared\Foo.cs", nestedSlnRoot));
+
+        Assert.False(WorkspaceFileFilter.ShouldObserve(@"C:\repo\.worktrees\feat-1\.worktrees\nested\X.cs", nestedSlnRoot));
+        Assert.False(WorkspaceFileFilter.ShouldObserve(@"C:\repo\.worktrees\other-wt\Shared\Foo.cs", nestedSlnRoot));
+        Assert.False(WorkspaceFileFilter.ShouldObserve(@"C:\repo\.worktrees\feat-1\Shared\obj\Debug\Foo.g.cs", nestedSlnRoot));
+        Assert.False(WorkspaceFileFilter.ShouldObserve(@"C:\repo\.worktrees\feat-1\src\App.sln", @"C:\repo"));
+    }
+
     [Theory]
     [InlineData(@"C:\repo\App.slnx", true)]
     [InlineData(@"C:\repo\App.sln", true)]

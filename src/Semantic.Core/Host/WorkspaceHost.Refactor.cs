@@ -78,11 +78,11 @@ public sealed partial class WorkspaceHost
             request = request with { Target = txArg };
         }
 
-        bool isSyntaxCapableEdit = operation is "edit" or "apply_patch" or "patch" or "add_member" or "insert" or "replace" or "create_file";
+        bool isSyntaxCapableEdit = operation is "edit" or "apply_patch" or "patch" or "add_member" or "insert" or "replace" or "create_file" or "delete_file";
         if (Degraded && operation is not ("commit" or "undo") && !isSyntaxCapableEdit)
         {
             return new AgentResult("error",
-                "degraded workspace: semantic operations are unavailable until the solution loads.",
+                DegradedMessage(), new { autoRestore = AutoRestore, degradedReasons = DegradedReasons() },
                 Degraded: true);
         }
 
@@ -107,12 +107,14 @@ public sealed partial class WorkspaceHost
             return await PrepareOrCommitAutoImportAsync(request, ct).ConfigureAwait(false);
         if (operation is "code_action" or "code-action")
             return await HandleCodeActionRefactorAsync(request, ct).ConfigureAwait(false);
+        if (operation == "delete_file")
+            return await PrepareOrCommitDeleteFileAsync(request, ct).ConfigureAwait(false);
 
         RefactorOperationDescriptor? descriptor = RefactorOperations.Find(operation);
         if (descriptor is null || !descriptor.AvailableDirectly)
         {
             return AgentResult.Error($"Refactoring operation '{operation}' is not supported.",
-                "Supported operations: edit, rename, change_signature, safe_delete, auto_import, code_action, commit, undo.");
+                "Supported operations: edit, rename, change_signature, safe_delete, delete_file, auto_import, code_action, commit, undo.");
         }
 
         JsonElement args = request.Arguments ?? JsonDocument.Parse("{}").RootElement.Clone();
@@ -138,7 +140,7 @@ public sealed partial class WorkspaceHost
                 return AgentResult.Error($"'{newName}' is not a valid C# identifier.");
             (preparedWrites, oldName) = await PrepareRenameWithOldNameAsync(target, newName, ct).ConfigureAwait(false);
             newNameForReceipt = newName;
-            if (preparedWrites.Count == 0) return AgentResult.Error("Rename produced no source changes.");
+            if (preparedWrites.Count == 0 && (preparedDeletes?.Count ?? 0) == 0) return AgentResult.Error("Rename produced no source changes.");
             if (Arg(args, "renameFile") is not "false")
                 (preparedWrites, preparedDeletes) = await RenameTypeFileAsync(target, newName, preparedWrites, ct).ConfigureAwait(false);
         }
@@ -207,7 +209,7 @@ public sealed partial class WorkspaceHost
         string? oldName = null, string? newName = null,
         IReadOnlyList<string>? addedImports = null, IReadOnlyList<string>? ambiguousImports = null)
     {
-        if (preparedWrites.Count == 0)
+        if (preparedWrites.Count == 0 && (preparedDeletes?.Count ?? 0) == 0)
             return AgentResult.Error($"{operation} produced no source changes.");
 
         Dictionary<string, string?> preimages = SnapshotSources(preparedWrites.Keys.Concat(preparedDeletes ?? Array.Empty<string>()));
@@ -368,7 +370,7 @@ public sealed partial class WorkspaceHost
             ? $" Auto-imported: {string.Join(", ", pending.AddedImports)}."
             : string.Empty;
         string degradedNote = Degraded
-            ? " (degraded syntax-only workspace; semantic auto-import and verification skipped)"
+            ? (AutoRestore is { Attempted: true, Succeeded: false } ? $" ({DegradedMessage()}; semantic auto-import and verification skipped)" : " (degraded syntax-only workspace; semantic auto-import and verification skipped)")
             : string.Empty;
         string message = $"Applied {pending.Operation} across {pending.PreparedWrites.Count} document(s){CommitFileNote(pending.Preimages, pending.PreparedDeletes)}." +
             importNote + degradedNote + (Degraded ? string.Empty : CompileNote(diagnostics));
@@ -381,6 +383,7 @@ public sealed partial class WorkspaceHost
             addedImports = pending.AddedImports,
             ambiguousImports = pending.AmbiguousImports,
             checksSkipped = Degraded ? _degradedEditSkipped : null,
+            degradedReasons = DegradedReasons(),
             diff,
             hints = hints.Count > 0 ? hints : null,
             receipt = new

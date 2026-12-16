@@ -234,4 +234,24 @@ public sealed partial class WorkspaceHost
             warnings.Add("Degraded workspace could not apply its in-memory solution snapshot.");
         return (workspace, workspace.CurrentSolution);
     }
+
+    internal string DegradedMessage()
+    {
+        if (AutoRestore is { Attempted: true, Succeeded: false } ar)
+        {
+            string reason = !string.IsNullOrWhiteSpace(ar.Error) ? ar.Error : ar.Summary;
+            return $"degraded: restore failed ({reason})";
+        }
+        return "degraded workspace: semantic operations are unavailable until the solution loads.";
+    }
+
+    internal string[]? DegradedReasons()
+    {
+        if (!Degraded) return null;
+        if (AutoRestore is { Attempted: true, Succeeded: false })
+            return [DegradedMessage()];
+        return LoadWarnings.Count > 0
+            ? [LoadWarnings[0]]
+            : ["MSBuild solution failed to load; using degraded syntax-only workspace."];
+    }
 }

@@ -38,12 +38,20 @@ public sealed partial class WorkspaceHost
     /// <param name="ct">Cancellation token.</param>
     public async Task EnsureAutoRestoredIfDeferredAsync(CancellationToken ct = default)
     {
-        if (!DeferredAutoRestore || !Degraded)
+        await _reloadGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            return;
+            if (!DeferredAutoRestore || !Degraded)
+            {
+                return;
+            }
+            DeferredAutoRestore = false;
+            await ReloadSolutionCoreAsync(Configuration, allowAutoRestore: true, ct).ConfigureAwait(false);
         }
-        DeferredAutoRestore = false;
-        await ReloadSolutionAsync(Configuration, allowAutoRestore: true, ct).ConfigureAwait(false);
+        finally
+        {
+            _reloadGate.Release();
+        }
     }
 
     private static bool IsAutoRestoreDisabledByEnv()
@@ -90,6 +98,7 @@ public sealed partial class WorkspaceHost
             sw.Stop();
             const string busyMsg = "Auto dotnet restore skipped: another build or restore holds the solution lock.";
             warnings.Add(busyMsg);
+            await Console.Error.WriteLineAsync($"[restore] {busyMsg}").ConfigureAwait(false);
             return new AutoRestoreInfo(
                 Attempted: true,
                 Succeeded: false,
@@ -103,6 +112,9 @@ public sealed partial class WorkspaceHost
         ProcessStartInfo psi = CreateAutoRestoreStartInfo(slnPath, msbuildConfiguration);
         TimeSpan timeout = ResolveAutoRestoreTimeout();
         TimeSpan pipeGrace = BoundedProcessRunner.ResolvePipeGrace();
+        await Console.Error.WriteLineAsync(
+            $"[restore] running bounded dotnet restore for '{slnPath}' (config={msbuildConfiguration}, timeout={timeout.TotalSeconds:F0}s) ...")
+            .ConfigureAwait(false);
         BoundedProcessResult run;
         try
         {
@@ -113,6 +125,7 @@ public sealed partial class WorkspaceHost
             sw.Stop();
             string failMsg = $"Auto dotnet restore failed to launch: {ex.Message}";
             warnings.Add(failMsg);
+            await Console.Error.WriteLineAsync($"[restore] {failMsg}").ConfigureAwait(false);
             return new AutoRestoreInfo(
                 Attempted: true,
                 Succeeded: false,
@@ -125,6 +138,7 @@ public sealed partial class WorkspaceHost
         double dur = Math.Round(sw.Elapsed.TotalSeconds, 1);
         AutoRestoreInfo outcome = SummarizeAutoRestoreOutcome(run, timeout, dur, msbuildConfiguration);
         warnings.Add(outcome.Summary);
+        await Console.Error.WriteLineAsync($"[restore] {outcome.Summary}").ConfigureAwait(false);
         return outcome;
     }
 
@@ -132,6 +146,7 @@ public sealed partial class WorkspaceHost
     {
         var psi = new ProcessStartInfo("dotnet")
         {
+            WorkingDirectory = Path.GetDirectoryName(slnPath) ?? string.Empty,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             RedirectStandardInput = true,
@@ -173,6 +188,10 @@ public sealed partial class WorkspaceHost
             .Split('\n')
             .Select(l => l.Trim())
             .FirstOrDefault(l => l.Contains(": error ", StringComparison.OrdinalIgnoreCase));
+        if (firstError is { Length: > 240 })
+        {
+            firstError = firstError[..240] + "...";
+        }
         string summary = firstError is null
             ? FormattableString.Invariant($"Auto dotnet restore failed (exit {run.ExitCode}) in {dur:F1}s.")
             : FormattableString.Invariant($"Auto dotnet restore failed (exit {run.ExitCode}): {firstError}");

@@ -13,6 +13,8 @@ public static class RefactorOperations
             "Changes a method signature and rewrites every supported call site.", true),
         new("safe_delete", false, true, false, [], [], OperationMaturity.Stable,
             "Deletes a symbol after verifying zero live references remain.", true),
+        new("delete_file", false, true, false, [], [], OperationMaturity.Stable,
+            "Deletes a source file after verifying zero external references (or force=true) and removing explicit .csproj Compile entries.", true),
         new("auto_import", false, true, false, [], [], OperationMaturity.Stable,
             "Adds unambiguous missing using directives for unresolved types in a document.", true),
         new("code_action", false, true, false, [], [], OperationMaturity.Stable,

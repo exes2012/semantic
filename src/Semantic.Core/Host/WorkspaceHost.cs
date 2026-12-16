@@ -158,8 +158,7 @@ public sealed partial class WorkspaceHost : IDisposable
             int packageProjects = CountPackageConsumingProjects(solution);
             List<string> otherConfiguration = GetOtherConfigurationRestores(solution, msbuildConfiguration);
             bool everyPackageProjectUnrestored = packageProjects > 0 && unrestored.Count >= packageProjects;
-
-            if (everyPackageProjectUnrestored)
+            if (NeedsSolutionRestore(solution, everyPackageProjectUnrestored, otherConfiguration))
             {
                 if (allowAutoRestore)
                 {
@@ -190,6 +189,7 @@ public sealed partial class WorkspaceHost : IDisposable
             if (solution.ProjectIds.Count == 0 || solution.Projects.All(project => !project.SupportsCompilation) ||
                 everyPackageProjectUnrestored)
             {
+                AddRestoreFailureDegradedWarning(autoRestore, warnings);
                 warnings.Add("MSBuild solution is incomplete or has unresolved packages; using degraded syntax-only workspace.");
                 msbuildWorkspace.Dispose();
                 (workspace, solution) = CreateDegradedWorkspace(slnPath, warnings);
@@ -214,6 +214,26 @@ public sealed partial class WorkspaceHost : IDisposable
 
         AddRestoreHint(warnings, configuration);
         return new WorkspaceOpenOutcome(workspace, solution, warnings, unresolvedProjects, degraded, autoRestore, deferredAutoRestore);
+    }
+
+    private static bool NeedsSolutionRestore(
+        Solution solution,
+        bool everyPackageProjectUnrestored,
+        List<string> otherConfiguration) =>
+        everyPackageProjectUnrestored
+        || otherConfiguration.Count > 0
+        || (solution.ProjectIds.Count > 0 && solution.Projects.All(project => !project.SupportsCompilation));
+
+    private static void AddRestoreFailureDegradedWarning(AutoRestoreInfo? autoRestore, List<string> warnings)
+    {
+        if (autoRestore is not { Attempted: true, Succeeded: false })
+        {
+            return;
+        }
+        string reason = !string.IsNullOrWhiteSpace(autoRestore.Error)
+            ? autoRestore.Error
+            : autoRestore.Summary;
+        warnings.Add($"degraded: restore failed ({reason})");
     }
 
     private static MSBuildWorkspace CreateConfiguredMsBuildWorkspace(string msbuildConfiguration, List<string> warnings)
@@ -262,45 +282,50 @@ public sealed partial class WorkspaceHost : IDisposable
     /// <param name="ct">Cancellation token.</param>
     public async Task ReloadSolutionAsync(string? configuration, bool allowAutoRestore, CancellationToken ct = default)
     {
-        configuration = string.IsNullOrWhiteSpace(configuration) ? Configuration : configuration;
         await _reloadGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            string msbuildConfiguration = MsBuildConfiguration(SolutionPath, configuration);
-            WorkspaceOpenOutcome opened = await OpenWorkspaceCoreAsync(
-                SolutionPath, configuration, msbuildConfiguration, allowAutoRestore, ct).ConfigureAwait(false);
-            await MaterializeDocumentTextsAsync(opened.Solution, ct).ConfigureAwait(false);
-
-            long nextEpoch;
-            lock (_solutionGate)
-            {
-                _retiredWorkspaces.Add(_workspace);
-                while (_retiredWorkspaces.Count > RetainedWorkspaceCount)
-                {
-                    _retiredWorkspaces[0].Dispose();
-                    _retiredWorkspaces.RemoveAt(0);
-                }
-                _workspace = opened.Workspace;
-                _solution = opened.Solution;
-                Configuration = configuration;
-                LoadWarnings = opened.Warnings;
-                UnresolvedProjects = opened.UnresolvedProjects;
-                Degraded = opened.Degraded;
-                if (opened.AutoRestore is not null)
-                {
-                    AutoRestore = opened.AutoRestore;
-                }
-                DeferredAutoRestore = opened.DeferredAutoRestore;
-                nextEpoch = ++_solutionEpoch;
-            }
-
-            PruneEpochCaches(nextEpoch);
-            RecordKnownFileStamps(opened.Solution);
-            RecordEpochChange(nextEpoch, opened.Solution.Projects.SelectMany(p => p.Documents)
-                .Select(d => d.FilePath).Where(p => p is not null).Cast<string>());
-            await _indexStore.ResetForReloadAsync(opened.Solution, configuration, ct).ConfigureAwait(false);
+            await ReloadSolutionCoreAsync(configuration, allowAutoRestore, ct).ConfigureAwait(false);
         }
         finally { _reloadGate.Release(); }
+    }
+
+    private async Task ReloadSolutionCoreAsync(string? configuration, bool allowAutoRestore, CancellationToken ct)
+    {
+        configuration = string.IsNullOrWhiteSpace(configuration) ? Configuration : configuration;
+        string msbuildConfiguration = MsBuildConfiguration(SolutionPath, configuration);
+        WorkspaceOpenOutcome opened = await OpenWorkspaceCoreAsync(
+            SolutionPath, configuration, msbuildConfiguration, allowAutoRestore, ct).ConfigureAwait(false);
+        await MaterializeDocumentTextsAsync(opened.Solution, ct).ConfigureAwait(false);
+
+        long nextEpoch;
+        lock (_solutionGate)
+        {
+            _retiredWorkspaces.Add(_workspace);
+            while (_retiredWorkspaces.Count > RetainedWorkspaceCount)
+            {
+                _retiredWorkspaces[0].Dispose();
+                _retiredWorkspaces.RemoveAt(0);
+            }
+            _workspace = opened.Workspace;
+            _solution = opened.Solution;
+            Configuration = configuration;
+            LoadWarnings = opened.Warnings;
+            UnresolvedProjects = opened.UnresolvedProjects;
+            Degraded = opened.Degraded;
+            if (opened.AutoRestore is not null)
+            {
+                AutoRestore = opened.AutoRestore;
+            }
+            DeferredAutoRestore = opened.DeferredAutoRestore;
+            nextEpoch = ++_solutionEpoch;
+        }
+
+        PruneEpochCaches(nextEpoch);
+        RecordKnownFileStamps(opened.Solution);
+        RecordEpochChange(nextEpoch, opened.Solution.Projects.SelectMany(p => p.Documents)
+            .Select(d => d.FilePath).Where(p => p is not null).Cast<string>());
+        await _indexStore.ResetForReloadAsync(opened.Solution, configuration, ct).ConfigureAwait(false);
     }
 
     internal static bool IsSlnxEntryPoint(string path) =>

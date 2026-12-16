@@ -22,7 +22,7 @@ internal sealed class RpcDispatcher
         "newName", "declaration", "argumentDefaults", "allowRefKindChange", "renameFile",
         "transaction", "token", "diagnosticId", "code", "title", "mode",
         "position", "action", "oldText", "old_text", "newText", "new_text", "content",
-        "autoImport", "format", "verify", "edits", "create", "overwrite", "namespace",
+        "autoImport", "format", "verify", "edits", "create", "overwrite", "namespace", "force",
     ];
     private static readonly string[] _cleanupExtraKeys = ["title", "diagnosticId", "code"];
     private static readonly string[] _verifyExtraKeys = ["severity", "code", "targets"];

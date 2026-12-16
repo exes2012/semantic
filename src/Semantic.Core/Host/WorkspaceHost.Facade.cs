@@ -28,7 +28,8 @@ public sealed partial class WorkspaceHost
         string action = request.Action?.ToLowerInvariant() ?? "status";
         if (action == "status")
         {
-            return Ok("Workspace is warm.", new
+            string statusSummary = Degraded ? DegradedMessage() : "Workspace is warm.";
+            return Ok(statusSummary, new
             {
                 solution = SolutionPath,
                 configuration = Configuration,
@@ -42,6 +43,7 @@ public sealed partial class WorkspaceHost
                 indexCacheMisses = _indexStore.CacheMisses,
                 manifest = Manifest.Path,
                 degraded = Degraded,
+                degradedReasons = DegradedReasons(),
                 autoRestore = AutoRestore,
             });
         }

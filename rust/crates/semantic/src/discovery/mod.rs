@@ -1,16 +1,27 @@
+mod cargo;
+mod manifest;
+mod worktrees;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use regex::Regex;
-use serde::Deserialize;
-
 use crate::types::{
     canonical_windows_key, lexical_normalize, relative_forward, strip_prefix_ascii_ci, AnchorInfo,
-    WorkspaceUnit, WorkspaceUnitKind, WorktreeInfo,
+    WorkspaceUnit, WorkspaceUnitKind,
 };
 
+use cargo::{collect_rust_workspaces, read_cargo_package_name};
+use manifest::{
+    apply_manifest_configurations, assign_aliases, find_manifest_in_dir, load_effective_manifest,
+    read_solution_project_dirs, read_solution_projects,
+};
+
+pub use manifest::glob_matches;
+pub use worktrees::list_git_worktrees;
+
 pub const MANIFEST_FILE_NAME: &str = "semantic.workspace.json";
+pub const ALT_MANIFEST_FILE_NAME: &str = "mcp-roslyn.workspace.json";
 const MAX_UPWARD_LEVELS: usize = 12;
 const MAX_DISCOVERY_DEPTH: usize = 3;
 
@@ -60,37 +71,6 @@ pub fn is_ignored_dir(name: &str) -> bool {
             | ".pytest_cache"
             | ".mypy_cache"
     )
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum ManifestFrontend {
-    Path(String),
-    Obj { path: String },
-}
-
-impl ManifestFrontend {
-    fn path_str(&self) -> &str {
-        match self {
-            Self::Path(p) => p.as_str(),
-            Self::Obj { path } => path.as_str(),
-        }
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WorkspaceManifest {
-    #[serde(default)]
-    solutions: Vec<String>,
-    #[serde(default)]
-    aliases: HashMap<String, String>,
-    #[serde(default)]
-    exclude: Vec<String>,
-    #[serde(default)]
-    configurations: HashMap<String, String>,
-    #[serde(default)]
-    frontends: Vec<ManifestFrontend>,
 }
 
 /// Discovery output.
@@ -266,9 +246,18 @@ fn is_walk_ceiling_dir(dir: &Path) -> bool {
     false
 }
 
+/// True when `dir` is an immediate child of a `.worktrees` directory (`<repo>/.worktrees/<name>`).
+pub(crate) fn is_worktrees_slot(dir: &Path) -> bool {
+    dir.is_dir()
+        && dir
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".worktrees"))
+}
+
 /// Detects the workspace anchor root by walking upward ONE level at a time from `start_dir`.
-/// Stops at the NEAREST `.git` (file or directory) OR `semantic.workspace.json` so a parent
-/// manifest NEVER hijacks a closer git worktree, NEVER climbs past `%TEMP%`/`%USERPROFILE%`,
+/// Stops at the NEAREST `.git` (file or directory), `.worktrees/<name>` slot, OR workspace manifest
+/// so a parent manifest NEVER hijacks a closer git worktree, NEVER climbs past `%TEMP%`/`%USERPROFILE%`,
 /// and NEVER promotes an unrelated parent folder (e.g. `source/repos`) to a container.
 pub fn detect_anchor(start_dir: &Path) -> AnchorInfo {
     let start = lexical_normalize(start_dir);
@@ -287,8 +276,7 @@ pub fn detect_anchor(start_dir: &Path) -> AnchorInfo {
 
     // Level-by-level walk: nearest boundary wins!
     for dir in &chain {
-        let has_manifest = dir.join(MANIFEST_FILE_NAME).is_file();
-        if has_manifest {
+        if find_manifest_in_dir(dir).is_some() {
             let (is_worktree, git_common_root) = inspect_git_marker(dir);
             return AnchorInfo {
                 root: dir.clone(),
@@ -297,7 +285,7 @@ pub fn detect_anchor(start_dir: &Path) -> AnchorInfo {
                 git_common_root,
             };
         }
-        if !is_walk_ceiling_dir(dir) && has_git_marker(dir) {
+        if !is_walk_ceiling_dir(dir) && (has_git_marker(dir) || is_worktrees_slot(dir)) {
             let (is_worktree, git_common_root) = inspect_git_marker(dir);
             return AnchorInfo {
                 root: dir.clone(),
@@ -355,6 +343,7 @@ pub fn has_direct_code_entry(dir: &Path) -> bool {
         if lower == "cargo.toml"
             || lower == "package.json"
             || lower == MANIFEST_FILE_NAME
+            || lower == ALT_MANIFEST_FILE_NAME
             || lower.ends_with(".csproj")
             || ((lower.ends_with(".sln") || lower.ends_with(".slnx"))
                 && !is_transient_solution(&lower))
@@ -380,145 +369,66 @@ pub fn has_git_marker(dir: &Path) -> bool {
     marker.is_dir() || marker.is_file()
 }
 
-/// Inspects `dir/.git` to determine whether `dir` is a git worktree and resolves its main repo root.
+/// Inspects `dir/.git` (or `.worktrees/<name>` slot) to determine whether `dir` is a git worktree
+/// and resolves its main repo root.
 pub fn inspect_git_marker(dir: &Path) -> (bool, Option<PathBuf>) {
     let marker = dir.join(".git");
     if marker.is_dir() {
         return (false, Some(lexical_normalize(dir)));
     }
-    if !marker.is_file() {
-        return (false, None);
+    if marker.is_file() {
+        let Ok(text) = fs::read_to_string(&marker) else {
+            return (true, common_root_from_worktrees_slot(dir));
+        };
+        let Some(gitdir_raw) = text.lines().find_map(|line| {
+            let t = line.trim();
+            strip_prefix_ascii_ci(t, "gitdir:").map(str::trim)
+        }) else {
+            return (true, common_root_from_worktrees_slot(dir));
+        };
+        if gitdir_raw.is_empty() {
+            return (true, common_root_from_worktrees_slot(dir));
+        }
+        let gitdir_path = Path::new(gitdir_raw);
+        let abs_gitdir = if gitdir_path.is_absolute() {
+            lexical_normalize(gitdir_path)
+        } else {
+            lexical_normalize(&dir.join(gitdir_path))
+        };
+        // Standard layout: `<main-repo>/.git/worktrees/<name>`
+        let common = abs_gitdir
+            .parent()
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().eq_ignore_ascii_case("worktrees"))
+                    .unwrap_or(false)
+            })
+            .and_then(Path::parent)
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().eq_ignore_ascii_case(".git"))
+                    .unwrap_or(false)
+            })
+            .and_then(Path::parent)
+            .map(lexical_normalize)
+            .or_else(|| common_root_from_worktrees_slot(dir));
+        return (true, common);
     }
-    let Ok(text) = fs::read_to_string(&marker) else {
-        return (true, None);
-    };
-    let Some(gitdir_raw) = text.lines().find_map(|line| {
-        let t = line.trim();
-        strip_prefix_ascii_ci(t, "gitdir:").map(str::trim)
-    }) else {
-        return (true, None);
-    };
-    if gitdir_raw.is_empty() {
-        return (true, None);
+
+    if let Some(common) = common_root_from_worktrees_slot(dir) {
+        return (true, Some(common));
     }
-    let gitdir_path = Path::new(gitdir_raw);
-    let abs_gitdir = if gitdir_path.is_absolute() {
-        lexical_normalize(gitdir_path)
-    } else {
-        lexical_normalize(&dir.join(gitdir_path))
-    };
-    // Standard layout: `<main-repo>/.git/worktrees/<name>`
-    let common = abs_gitdir
-        .parent()
-        .filter(|p| {
-            p.file_name()
-                .map(|n| n.to_string_lossy().eq_ignore_ascii_case("worktrees"))
-                .unwrap_or(false)
-        })
-        .and_then(Path::parent)
-        .filter(|p| {
-            p.file_name()
-                .map(|n| n.to_string_lossy().eq_ignore_ascii_case(".git"))
-                .unwrap_or(false)
-        })
-        .and_then(Path::parent)
-        .map(lexical_normalize);
-    (true, common)
+    (false, None)
 }
 
-/// Lists all git worktrees belonging to the same git repository as `anchor` (fast pure-FS read, <1ms).
-pub fn list_git_worktrees(anchor: &AnchorInfo) -> Vec<WorktreeInfo> {
-    let common_root = match &anchor.git_common_root {
-        Some(r) => r.clone(),
-        None if has_git_marker(&anchor.root) => anchor.root.clone(),
-        None => return Vec::new(),
-    };
-    let current_key = canonical_windows_key(&anchor.root);
-    let mut results = Vec::new();
-    let mut seen = HashSet::new();
-
-    // 1. Main repository worktree.
-    let main_key = canonical_windows_key(&common_root);
-    if common_root.is_dir() && seen.insert(main_key.clone()) {
-        let main_name = common_root
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "main".to_string());
-        results.push(WorktreeInfo {
-            name: main_name,
-            root: common_root.to_string_lossy().to_string(),
-            is_main: true,
-            is_current: main_key == current_key,
-        });
+fn common_root_from_worktrees_slot(dir: &Path) -> Option<PathBuf> {
+    if !is_worktrees_slot(dir) {
+        return None;
     }
-
-    // 2. Registered git worktrees under `<common>/.git/worktrees/*/gitdir` (finds BOTH `.worktrees/*` AND sibling worktrees!).
-    let wt_admin_dir = common_root.join(".git").join("worktrees");
-    if let Ok(entries) = fs::read_dir(&wt_admin_dir) {
-        let mut wt_entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        wt_entries.sort();
-        for entry in wt_entries {
-            if !entry.is_dir() {
-                continue;
-            }
-            let gitdir_file = entry.join("gitdir");
-            let Ok(raw) = fs::read_to_string(&gitdir_file) else {
-                continue;
-            };
-            let target_git_file = PathBuf::from(raw.trim());
-            let wt_root = match target_git_file.parent() {
-                Some(p) => lexical_normalize(p),
-                None => continue,
-            };
-            if !wt_root.is_dir() {
-                continue;
-            }
-            let key = canonical_windows_key(&wt_root);
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            let name = wt_root
-                .file_name()
-                .or_else(|| entry.file_name())
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "worktree".to_string());
-            results.push(WorktreeInfo {
-                name,
-                root: wt_root.to_string_lossy().to_string(),
-                is_main: false,
-                is_current: key == current_key,
-            });
-        }
-    }
-
-    // 3. Any additional `.worktrees/<name>` dirs with `.git` file not yet listed.
-    let dot_worktrees = common_root.join(".worktrees");
-    if let Ok(entries) = fs::read_dir(&dot_worktrees) {
-        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        dirs.sort();
-        for d in dirs {
-            if !d.is_dir() || !has_git_marker(&d) {
-                continue;
-            }
-            let norm = lexical_normalize(&d);
-            let key = canonical_windows_key(&norm);
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            let name = norm
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "worktree".to_string());
-            results.push(WorktreeInfo {
-                name,
-                root: norm.to_string_lossy().to_string(),
-                is_main: false,
-                is_current: key == current_key,
-            });
-        }
-    }
-
-    results
+    dir.parent()
+        .and_then(Path::parent)
+        .filter(|p| !is_walk_ceiling_dir(p))
+        .map(lexical_normalize)
 }
 
 fn count_child_git_markers(dir: &Path) -> usize {
@@ -539,7 +449,7 @@ fn count_child_git_markers(dir: &Path) -> usize {
 /// Scans strictly downward from `anchor.root` to discover Rust, .NET, and TS frontend units.
 pub fn discover_from_anchor(anchor: AnchorInfo) -> DiscoveryResult {
     let mut warnings = Vec::new();
-    let manifest = read_manifest(&anchor.root.join(MANIFEST_FILE_NAME), &mut warnings);
+    let manifest = load_effective_manifest(&anchor, &mut warnings);
 
     let mut solutions: Vec<PathBuf> = Vec::new();
     let mut projects: Vec<PathBuf> = Vec::new();
@@ -778,187 +688,6 @@ fn walk_discover(
     }
 }
 
-struct CargoWorkspaceInfo {
-    root_key: String,
-    root_dir: PathBuf,
-    members: Vec<String>,
-    exclude: Vec<String>,
-}
-
-fn collect_rust_workspaces(cargo_manifests: &[PathBuf], units: &mut Vec<WorkspaceUnit>) {
-    if cargo_manifests.is_empty() {
-        return;
-    }
-    let mut ordered: Vec<(&PathBuf, String, Option<CargoWorkspaceInfo>)> = cargo_manifests
-        .iter()
-        .map(|p| {
-            let parent = p.parent().unwrap_or(Path::new("."));
-            let dir = canonical_windows_key(parent);
-            let ws_info = parse_cargo_workspace_info(p, &dir, parent);
-            (p, dir, ws_info)
-        })
-        .collect();
-    ordered.sort_by_key(|(_, dir, _)| dir.len());
-
-    let mut workspaces: Vec<CargoWorkspaceInfo> = Vec::new();
-    for (path, dir, ws_info) in ordered {
-        let is_own_workspace = ws_info.is_some();
-        let parent_dir = path.parent().unwrap_or(Path::new("."));
-
-        // Per Cargo spec: a nested manifest that declares its OWN `[workspace]` is an independent workspace.
-        // Otherwise, collapse into an owning ancestor `[workspace]` UNLESS excluded by `exclude` (or outside
-        // explicit `members` when `members` is non-empty).
-        let owned_by_ancestor = if is_own_workspace {
-            false
-        } else {
-            workspaces.iter().rev().any(|ws| {
-                if !dir.starts_with(&format!("{}\\", ws.root_key)) {
-                    return false;
-                }
-                let rel = relative_forward(&ws.root_dir, parent_dir);
-                if ws.exclude.iter().any(|pat| glob_matches(pat, &rel)) {
-                    return false;
-                }
-                if !ws.members.is_empty() {
-                    return ws.members.iter().any(|pat| glob_matches(pat, &rel));
-                }
-                true
-            })
-        };
-
-        if owned_by_ancestor {
-            continue;
-        }
-        if let Some(info) = ws_info {
-            workspaces.push(info);
-        }
-        units.push(WorkspaceUnit {
-            alias: String::new(),
-            kind: WorkspaceUnitKind::RustWorkspace,
-            root_dir: parent_dir.to_path_buf(),
-            entry_point: path.clone(),
-            configuration: None,
-            referenced_project_dirs: Vec::new(),
-        });
-    }
-}
-
-fn parse_cargo_workspace_info(
-    path: &Path,
-    dir_key: &str,
-    dir_path: &Path,
-) -> Option<CargoWorkspaceInfo> {
-    let text = fs::read_to_string(path).ok()?;
-    let mut in_workspace = false;
-    let mut found_workspace = false;
-    let mut members = Vec::new();
-    let mut exclude = Vec::new();
-
-    let lines: Vec<&str> = text.lines().collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let trimmed = strip_toml_comment(lines[i]).trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let section = trimmed.to_ascii_lowercase();
-            if section == "[workspace]" {
-                in_workspace = true;
-                found_workspace = true;
-            } else if section.starts_with("[workspace.") {
-                in_workspace = false;
-                found_workspace = true;
-            } else {
-                in_workspace = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_workspace {
-            if let Some((key, rest)) = trimmed.split_once('=') {
-                let k = key.trim();
-                if k == "members" || k == "exclude" {
-                    let mut buf = rest.trim().to_string();
-                    while !buf.contains(']') && i + 1 < lines.len() {
-                        i += 1;
-                        buf.push(' ');
-                        buf.push_str(strip_toml_comment(lines[i]).trim());
-                    }
-                    let vals = extract_toml_string_array(&buf);
-                    if k == "members" {
-                        members.extend(vals);
-                    } else {
-                        exclude.extend(vals);
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-
-    if found_workspace {
-        Some(CargoWorkspaceInfo {
-            root_key: dir_key.to_string(),
-            root_dir: dir_path.to_path_buf(),
-            members,
-            exclude,
-        })
-    } else {
-        None
-    }
-}
-
-fn read_cargo_package_name(path: &Path) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
-    let mut in_package = false;
-    for line in text.lines() {
-        let t = strip_toml_comment(line).trim();
-        if t.starts_with('[') && t.ends_with(']') {
-            in_package = t.eq_ignore_ascii_case("[package]");
-            continue;
-        }
-        if in_package {
-            if let Some((k, v)) = t.split_once('=') {
-                if k.trim() == "name" {
-                    let cleaned = v.trim().trim_matches('"').trim_matches('\'');
-                    if !cleaned.is_empty() {
-                        return Some(cleaned.to_string());
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_quotes = false;
-    for (idx, ch) in line.char_indices() {
-        if ch == '"' {
-            in_quotes = !in_quotes;
-        } else if ch == '#' && !in_quotes {
-            return &line[..idx];
-        }
-    }
-    line
-}
-
-fn extract_toml_string_array(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut rest = raw;
-    while let Some(start) = rest.find('"') {
-        rest = &rest[start + 1..];
-        if let Some(end) = rest.find('"') {
-            let item = rest[..end].trim();
-            if !item.is_empty() {
-                out.push(item.replace('\\', "/"));
-            }
-            rest = &rest[end + 1..];
-        } else {
-            break;
-        }
-    }
-    out
-}
-
 pub fn is_transient_solution(lower_name: &str) -> bool {
     lower_name.contains(".semantic.")
         || lower_name.contains(".semantic-load-")
@@ -981,247 +710,4 @@ fn is_ts_frontend(package_json: &Path) -> bool {
         }
     }
     false
-}
-
-fn read_solution_projects(sln_path: &Path) -> HashSet<String> {
-    let mut set = HashSet::new();
-    let Ok(text) = fs::read_to_string(sln_path) else {
-        return set;
-    };
-    let sln_dir = sln_path.parent().unwrap_or(Path::new("."));
-    let is_slnx = sln_path
-        .extension()
-        .map(|e| e.eq_ignore_ascii_case("slnx"))
-        .unwrap_or(false);
-
-    if is_slnx {
-        // Case-insensitive & multi-project-per-line XML attribute match: Path="..." / path='...'
-        if let Ok(re) = Regex::new(r#"(?i)\bpath\s*=\s*["']([^"']+\.csproj)["']"#) {
-            for cap in re.captures_iter(&text) {
-                if let Some(m) = cap.get(1) {
-                    let rel = m.as_str().replace('\\', "/");
-                    set.insert(canonical_windows_key(&sln_dir.join(rel)));
-                }
-            }
-        }
-    } else {
-        for line in text.lines() {
-            if !line.starts_with("Project(") {
-                continue;
-            }
-            let parts: Vec<&str> = line.split('"').collect();
-            if parts.len() >= 6 && parts[5].to_ascii_lowercase().ends_with(".csproj") {
-                let rel = parts[5].replace('\\', "/");
-                set.insert(canonical_windows_key(&sln_dir.join(rel)));
-            }
-        }
-    }
-    set
-}
-
-fn read_solution_project_dirs(sln_path: &Path) -> Vec<String> {
-    let mut dirs: Vec<String> = read_solution_projects(sln_path)
-        .into_iter()
-        .filter_map(|csproj_key| {
-            Path::new(&csproj_key)
-                .parent()
-                .map(canonical_windows_key)
-        })
-        .collect();
-    dirs.sort();
-    dirs.dedup();
-    dirs
-}
-
-fn read_manifest(path: &Path, warnings: &mut Vec<String>) -> WorkspaceManifest {
-    if !path.is_file() {
-        return WorkspaceManifest::default();
-    }
-    match fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str::<WorkspaceManifest>(&text) {
-            Ok(m) => m,
-            Err(e) => {
-                warnings.push(format!("Invalid {}: {e}", path.display()));
-                WorkspaceManifest::default()
-            }
-        },
-        Err(e) => {
-            warnings.push(format!("Could not read {}: {e}", path.display()));
-            WorkspaceManifest::default()
-        }
-    }
-}
-
-fn assign_aliases(units: &mut [WorkspaceUnit], anchor_root: &Path, manifest: &WorkspaceManifest) {
-    let container_prefix = anchor_root
-        .file_name()
-        .map(|s| format!("{}-", s.to_string_lossy()))
-        .unwrap_or_default();
-
-    let mut forced: HashMap<usize, String> = HashMap::new();
-    if !manifest.aliases.is_empty() {
-        let mut by_entry = HashMap::new();
-        let mut by_root = HashMap::new();
-        for (i, u) in units.iter().enumerate() {
-            by_entry.insert(canonical_windows_key(&u.entry_point), i);
-            by_root.insert(canonical_windows_key(&u.root_dir), i);
-        }
-        for (alias, rel_target) in &manifest.aliases {
-            let key = canonical_windows_key(&anchor_root.join(rel_target.replace('\\', "/")));
-            if let Some(&idx) = by_entry.get(&key).or_else(|| by_root.get(&key)) {
-                forced.insert(idx, alias.clone());
-            }
-        }
-    }
-
-    // Count how many units share each root_dir so co-located units get descriptive names (not `-2`/`-3`).
-    let mut root_counts: HashMap<String, usize> = HashMap::new();
-    for u in units.iter() {
-        *root_counts
-            .entry(canonical_windows_key(&u.root_dir))
-            .or_insert(0) += 1;
-    }
-
-    let mut taken: HashSet<String> = HashSet::new();
-    for (i, unit) in units.iter_mut().enumerate() {
-        let root_key = canonical_windows_key(&unit.root_dir);
-        let shared_root = root_counts.get(&root_key).copied().unwrap_or(0) > 1;
-        let base = if let Some(f) = forced.get(&i) {
-            f.clone()
-        } else if shared_root {
-            descriptive_shared_root_alias(unit, &container_prefix)
-        } else {
-            let dir_name = unit
-                .root_dir
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "root".to_string());
-            strip_prefix_ci(&dir_name, &container_prefix)
-        };
-        let mut alias = base.clone();
-        let mut suffix = 2usize;
-        while !taken.insert(alias.to_ascii_lowercase()) {
-            alias = format!("{base}-{suffix}");
-            suffix += 1;
-        }
-        unit.alias = alias;
-    }
-}
-
-fn descriptive_shared_root_alias(unit: &WorkspaceUnit, container_prefix: &str) -> String {
-    let dir_name = unit
-        .root_dir
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "root".to_string());
-    let dir_clean = strip_prefix_ci(&dir_name, container_prefix);
-
-    match unit.kind {
-        WorkspaceUnitKind::Solution | WorkspaceUnitKind::Project => unit
-            .entry_point
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or(dir_clean),
-        WorkspaceUnitKind::RustWorkspace => read_cargo_package_name(&unit.entry_point)
-            .unwrap_or_else(|| format!("{dir_clean}-rs")),
-        WorkspaceUnitKind::Frontend => format!("{dir_clean}-ui"),
-    }
-}
-
-fn apply_manifest_configurations(
-    units: &mut [WorkspaceUnit],
-    anchor_root: &Path,
-    manifest: &WorkspaceManifest,
-) {
-    if manifest.configurations.is_empty() {
-        return;
-    }
-    for unit in units.iter_mut() {
-        if let Some(cfg) = manifest
-            .configurations
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&unit.alias))
-            .map(|(_, v)| v.clone())
-        {
-            unit.configuration = Some(cfg);
-            continue;
-        }
-        let rel_entry = relative_forward(anchor_root, &unit.entry_point);
-        if let Some(cfg) = manifest
-            .configurations
-            .iter()
-            .find(|(k, _)| k.replace('\\', "/").eq_ignore_ascii_case(&rel_entry))
-            .map(|(_, v)| v.clone())
-        {
-            unit.configuration = Some(cfg);
-        }
-    }
-}
-
-fn strip_prefix_ci(name: &str, prefix: &str) -> String {
-    if !prefix.is_empty() && name.len() > prefix.len() {
-        if let Some(rest) = strip_prefix_ascii_ci(name, prefix) {
-            return rest.to_string();
-        }
-    }
-    name.to_string()
-}
-
-/// Glob matching supporting `*`, `**`, and `?` over forward-slash paths.
-/// When a wildcard pattern has no `/` (e.g. `"*.rs"`), matches either the full path OR the basename!
-pub fn glob_matches(pattern: &str, path: &str) -> bool {
-    let pat = pattern.trim().replace('\\', "/");
-    let pat = pat.strip_prefix("./").unwrap_or(&pat).trim_end_matches('/');
-    let path = path.replace('\\', "/");
-    let path = path.strip_prefix("./").unwrap_or(&path);
-
-    if !pat.contains('*') && !pat.contains('?') {
-        return path.eq_ignore_ascii_case(pat)
-            || path
-                .to_ascii_lowercase()
-                .starts_with(&format!("{}/", pat.to_ascii_lowercase()));
-    }
-
-    let re_str = glob_to_regex(pat);
-    let Ok(re) = Regex::new(&re_str) else {
-        return false;
-    };
-    if re.is_match(path) {
-        return true;
-    }
-    // Basename match for slash-free patterns like `*.rs` or `*Service*.cs`.
-    if !pat.contains('/') {
-        if let Some(basename) = path.rsplit('/').next() {
-            return re.is_match(basename);
-        }
-    }
-    false
-}
-
-fn glob_to_regex(pat: &str) -> String {
-    let mut re = String::from("(?i)^");
-    let chars: Vec<char> = pat.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
-            if i + 2 < chars.len() && chars[i + 2] == '/' {
-                re.push_str("(?:.*/)?");
-                i += 3;
-            } else {
-                re.push_str(".*");
-                i += 2;
-            }
-        } else if chars[i] == '*' {
-            re.push_str("[^/]*");
-            i += 1;
-        } else if chars[i] == '?' {
-            re.push_str("[^/]");
-            i += 1;
-        } else {
-            re.push_str(&regex::escape(&chars[i].to_string()));
-            i += 1;
-        }
-    }
-    re.push('$');
-    re
 }

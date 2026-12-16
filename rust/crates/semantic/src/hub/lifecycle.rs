@@ -10,11 +10,11 @@ use rust_backend::build_log::parse_build_log_target;
 use crate::changed_context::parse_changed_context_request;
 use crate::discovery::{
     detect_anchor, discover_from_anchor, discover_workspace, has_git_marker, is_valid_code_root,
-    list_git_worktrees,
+    is_worktrees_slot, list_git_worktrees,
 };
 use crate::routing::{
     append_line_col_suffix, extract_path_hint, parse_rust_symbol_handle,
-    parse_target_line_col_spec, split_file_symbol,
+    parse_target_line_col_spec, parse_ts_symbol_handle, split_file_symbol,
 };
 use crate::types::{
     canonical_windows_key, is_path_within, lexical_normalize, strip_prefix_ci_path, AgentResult,
@@ -469,7 +469,7 @@ fn find_nested_git_boundary(primary_root: &Path, abs_path: &Path) -> Option<Path
         if cur_key == primary_key || !is_path_within(primary_root, &cur) {
             return None;
         }
-        if has_git_marker(&cur) {
+        if has_git_marker(&cur) || is_worktrees_slot(&cur) {
             return Some(cur);
         }
         let parent = cur.parent()?;
@@ -531,21 +531,7 @@ fn rebase_params_for_context(tool: &str, old_root: &Path, new_root: &Path, param
     if let Some(Value::Array(ref mut arr)) = map.get_mut("targets") {
         for item in arr.iter_mut() {
             if let Value::String(raw) = item {
-                if let Some((rel, tail)) = parse_rust_symbol_handle(raw) {
-                    if let Some(rebased) = rebase_plain_path(old_root, new_root, rel) {
-                        *raw = format!("rs:{rebased}{tail}");
-                    }
-                    continue;
-                }
-                if let Some((file_part, sym_part)) = split_file_symbol(raw) {
-                    if let Some(rebased) = rebase_plain_path(old_root, new_root, file_part) {
-                        *raw = format!("{rebased}::{sym_part}");
-                    }
-                    continue;
-                }
-                let parsed = parse_target_line_col_spec(raw);
-                if let Some(mut rebased) = rebase_plain_path(old_root, new_root, parsed.path) {
-                    append_line_col_suffix(&mut rebased, &parsed.line_spec, parsed.column);
+                if let Some(rebased) = rebase_target_string(old_root, new_root, raw) {
                     *raw = rebased;
                 }
             }
@@ -553,24 +539,60 @@ fn rebase_params_for_context(tool: &str, old_root: &Path, new_root: &Path, param
     }
 
     if let Some(raw) = map.get("target").and_then(Value::as_str).map(ToOwned::to_owned) {
-        if let Some((rel, tail)) = parse_rust_symbol_handle(&raw) {
-            if let Some(rebased) = rebase_plain_path(old_root, new_root, rel) {
-                map.insert("target".to_string(), Value::String(format!("rs:{rebased}{tail}")));
-            }
-            return;
-        }
-        if let Some((file_part, sym_part)) = split_file_symbol(&raw) {
-            if let Some(rebased) = rebase_plain_path(old_root, new_root, file_part) {
-                map.insert("target".to_string(), Value::String(format!("{rebased}::{sym_part}")));
-            }
-            return;
-        }
-        let parsed = parse_target_line_col_spec(&raw);
-        if let Some(mut rebased) = rebase_plain_path(old_root, new_root, parsed.path) {
-            append_line_col_suffix(&mut rebased, &parsed.line_spec, parsed.column);
+        if let Some(rebased) = rebase_target_string(old_root, new_root, &raw) {
             map.insert("target".to_string(), Value::String(rebased));
         }
     }
+
+    if let Some(Value::Array(ref mut arr)) = map.get_mut("edits") {
+        rebase_edits_for_context(old_root, new_root, arr);
+    }
+
+    if let Some(Value::Object(ref mut args)) = map.get_mut("arguments") {
+        if let Some(Value::Array(ref mut arr)) = args.get_mut("edits") {
+            rebase_edits_for_context(old_root, new_root, arr);
+        }
+        for path_key in ["to", "destination", "newPath"] {
+            if let Some(raw_to) = args
+                .get(path_key)
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+            {
+                if let Some(rebased) = rebase_target_string(old_root, new_root, &raw_to) {
+                    args.insert(path_key.to_string(), Value::String(rebased));
+                }
+            }
+        }
+    }
+}
+
+fn rebase_edits_for_context(old_root: &Path, new_root: &Path, arr: &mut [Value]) {
+    for item in arr.iter_mut() {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        if let Some(raw) = obj.get("target").and_then(Value::as_str).map(ToOwned::to_owned) {
+            if let Some(rebased) = rebase_target_string(old_root, new_root, &raw) {
+                obj.insert("target".to_string(), Value::String(rebased));
+            }
+        }
+    }
+}
+
+fn rebase_target_string(old_root: &Path, new_root: &Path, raw: &str) -> Option<String> {
+    if let Some((rel, tail)) = parse_rust_symbol_handle(raw) {
+        return rebase_plain_path(old_root, new_root, rel).map(|r| format!("rs:{r}{tail}"));
+    }
+    if let Some((rel, tail)) = parse_ts_symbol_handle(raw) {
+        return rebase_plain_path(old_root, new_root, rel).map(|r| format!("ts:{r}{tail}"));
+    }
+    if let Some((file_part, sym_part)) = split_file_symbol(raw) {
+        return rebase_plain_path(old_root, new_root, file_part).map(|r| format!("{r}::{sym_part}"));
+    }
+    let parsed = parse_target_line_col_spec(raw);
+    let mut rebased = rebase_plain_path(old_root, new_root, parsed.path)?;
+    append_line_col_suffix(&mut rebased, &parsed.line_spec, parsed.column);
+    Some(rebased)
 }
 
 fn rebase_plain_path(old_root: &Path, new_root: &Path, raw: &str) -> Option<String> {

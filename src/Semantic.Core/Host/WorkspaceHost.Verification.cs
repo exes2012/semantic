@@ -312,7 +312,10 @@ public sealed partial class WorkspaceHost
             ? "build restore"
             : $"build restore --project {string.Join(',', unresolved)}";
         return new AgentResult("error",
-            "degraded workspace: semantic operations are unavailable until the solution loads.",
+            DegradedMessage(),
+            Data: AutoRestore is { Attempted: true, Succeeded: false }
+                ? new { autoRestore = AutoRestore, degradedReasons = DegradedReasons() }
+                : null,
             Degraded: true).WithNext(restore);
     }
 
