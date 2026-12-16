@@ -6,15 +6,14 @@ use serde_json::{json, Value};
 use crate::hub::WorkspaceContext;
 use crate::types::AgentResult;
 
-use super::artifact::{
-    store_investigation_artifact, CandidateRecord, ResolvedTargetRecord,
-};
-use super::model::{Def, DefId, DefKind, Occ, OccKind, ReceiverHint};
+use super::artifact::store_investigation_artifact;
+use super::artifact::ResolvedTargetRecord;
+use super::model::{ConfigTok, Def, DefKind, Occ, OccKind, ReceiverHint};
 use super::resolve::{
-    def_kind_label, extract_syntactic_type_name, extract_targets_param, is_type_def_kind,
-    param_bool, param_str, param_usize, resolve_defs_on_index, suggest_nearest_defs,
+    extract_syntactic_type_name, extract_targets_param, param_bool, param_str, param_usize,
     DEFAULT_BUDGET, MAX_BUDGET, MIN_BUDGET,
 };
+use super::shape_consts::{resolve_shape_targets, ConfigHitData, ConstShapeData};
 use super::shape_render::{build_evidence_and_lines, render_shape_text};
 use super::FactIndex;
 
@@ -31,6 +30,7 @@ pub(super) struct ShapeParams {
     pub(super) budget: usize,
     pub(super) fields_only: bool,
     pub(super) include_sites: bool,
+    pub(super) include_consts: bool,
 }
 
 #[derive(Clone)]
@@ -62,6 +62,7 @@ pub(super) struct FieldShapeData {
 
 pub(super) struct VariantShapeData {
     pub(super) name: String,
+    pub(super) value: Option<String>,
     pub(super) attrs: Vec<String>,
     pub(super) constructs_count: usize,
     pub(super) patterns_count: usize,
@@ -77,6 +78,8 @@ pub(super) struct TypeShapeData {
     pub(super) construct_places_count: usize,
     pub(super) fields: Vec<FieldShapeData>,
     pub(super) variants: Vec<VariantShapeData>,
+    pub(super) consts: Vec<ConstShapeData>,
+    pub(super) config_hits: Vec<ConfigTok>,
     pub(super) methods: Vec<String>,
     pub(super) traits: Vec<String>,
 }
@@ -84,6 +87,8 @@ pub(super) struct TypeShapeData {
 pub(super) struct ShapeLookupOutput {
     pub(super) resolved_records: Vec<ResolvedTargetRecord>,
     pub(super) resolved_types: Vec<TypeShapeData>,
+    pub(super) standalone_consts: Vec<ConstShapeData>,
+    pub(super) config_targets: Vec<ConfigHitData>,
     pub(super) not_found: Vec<(String, Vec<String>)>,
 }
 
@@ -112,10 +117,11 @@ pub(super) async fn run_shape(params: &Value, ctx: &WorkspaceContext) -> AgentRe
     let started = Instant::now();
     let targets_clone = parsed.targets.clone();
     let exclude_tests = parsed.exclude_tests;
+    let include_consts = parsed.include_consts;
 
     let (lookup, stats, index_ms) = match super::views::with_workspace_index(
         &ctx.anchor().root,
-        move |index| collect_shape_data(index, &targets_clone, exclude_tests),
+        move |index| collect_shape_data(index, &targets_clone, exclude_tests, include_consts),
     )
     .await
     {
@@ -128,6 +134,7 @@ pub(super) async fn run_shape(params: &Value, ctx: &WorkspaceContext) -> AgentRe
         &lookup,
         parsed.fields_only,
         parsed.include_sites,
+        parsed.include_consts,
     );
 
     let artifact_res = store_investigation_artifact(
@@ -155,11 +162,17 @@ pub(super) async fn run_shape(params: &Value, ctx: &WorkspaceContext) -> AgentRe
         artifact_err.as_deref(),
     );
 
-    let summary = if lookup.resolved_types.is_empty() && !lookup.not_found.is_empty() {
+    let total_resolved =
+        lookup.resolved_types.len() + lookup.standalone_consts.len() + lookup.config_targets.len();
+    let summary = if total_resolved == 0 && !lookup.not_found.is_empty() {
         format!(
             "shape ({} target(s), not found)",
             parsed.targets.len()
         )
+    } else if lookup.resolved_types.is_empty() && !lookup.standalone_consts.is_empty() {
+        format!("shape ({} const(s))", lookup.standalone_consts.len())
+    } else if lookup.resolved_types.is_empty() && !lookup.config_targets.is_empty() {
+        format!("shape ({} config target(s))", lookup.config_targets.len())
     } else {
         format!("shape ({} type(s))", lookup.resolved_types.len())
     };
@@ -170,7 +183,7 @@ pub(super) async fn run_shape(params: &Value, ctx: &WorkspaceContext) -> AgentRe
             "investigation": true,
             "view": "shape",
             "targets": parsed.targets,
-            "resolvedCount": lookup.resolved_types.len(),
+            "resolvedCount": total_resolved,
             "excludeTests": parsed.exclude_tests,
             "truncated": truncated,
             "artifact": artifact_handle,
@@ -196,12 +209,14 @@ fn parse_shape_params(params: &Value) -> Result<ShapeParams, String> {
         .unwrap_or_default();
     let fields_only = matches!(include.as_str(), "fields" | "summary");
     let include_sites = include == "sites";
+    let include_consts = include == "consts";
     Ok(ShapeParams {
         targets,
         exclude_tests,
         budget,
         fields_only,
         include_sites,
+        include_consts,
     })
 }
 
@@ -209,50 +224,22 @@ fn collect_shape_data(
     index: &FactIndex,
     targets: &[String],
     exclude_tests: bool,
+    include_consts: bool,
 ) -> ShapeLookupOutput {
-    let mut resolved_records = Vec::with_capacity(targets.len());
-    let mut resolved_defs: Vec<&Def> = Vec::new();
-    let mut seen_type_ids: HashSet<DefId> = HashSet::new();
-    let mut not_found = Vec::new();
-
-    for raw in targets {
-        let cands = resolve_defs_on_index(index, raw, is_type_def_kind, exclude_tests);
-        if cands.is_empty() {
-            let suggestions =
-                suggest_nearest_defs(index, raw, is_type_def_kind, exclude_tests, 5);
-            resolved_records.push(ResolvedTargetRecord {
-                target: raw.clone(),
-                resolved: false,
-                candidates: Vec::new(),
-            });
-            not_found.push((raw.clone(), suggestions));
-        } else {
-            let cand_records = cands
-                .iter()
-                .map(|d| CandidateRecord {
-                    label: d.qualified.clone(),
-                    kind: def_kind_label(d.kind).to_string(),
-                    file: d.file.clone(),
-                    line: d.line,
-                })
-                .collect();
-            resolved_records.push(ResolvedTargetRecord {
-                target: raw.clone(),
-                resolved: true,
-                candidates: cand_records,
-            });
-            for d in cands {
-                if seen_type_ids.insert(d.id) {
-                    resolved_defs.push(d);
-                }
-            }
-        }
-    }
+    let resolved = resolve_shape_targets(index, targets, exclude_tests, include_consts);
+    let resolved_records = resolved.resolved_records;
+    let resolved_defs = resolved.resolved_defs;
+    let mut type_config_hits = resolved.type_config_hits;
+    let standalone_consts = resolved.standalone_consts;
+    let config_targets = resolved.config_targets;
+    let not_found = resolved.not_found;
 
     if resolved_defs.is_empty() {
         return ShapeLookupOutput {
             resolved_records,
             resolved_types: Vec::new(),
+            standalone_consts,
+            config_targets,
             not_found,
         };
     }
@@ -376,9 +363,10 @@ fn collect_shape_data(
     }
 
     let mut resolved_types = Vec::with_capacity(resolved_defs.len());
-    for type_def in resolved_defs {
+    for (type_idx, type_def) in resolved_defs.into_iter().enumerate() {
         let mut declared_fields: Vec<&Def> = Vec::new();
         let mut declared_variants: Vec<&Def> = Vec::new();
+        let mut declared_consts: Vec<&Def> = Vec::new();
         let mut method_names: Vec<String> = Vec::new();
         let mut seen_methods: HashSet<String> = HashSet::new();
 
@@ -404,6 +392,9 @@ fn collect_shape_data(
                 {
                     declared_variants.push(d);
                 }
+                DefKind::Const | DefKind::Static => {
+                    declared_consts.push(d);
+                }
                 DefKind::Method if seen_methods.insert(d.name.clone()) => {
                     method_names.push(d.name.clone());
                 }
@@ -413,6 +404,12 @@ fn collect_shape_data(
 
         declared_fields.sort_by_key(|d| d.line);
         declared_variants.sort_by_key(|d| d.line);
+        declared_consts.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.line.cmp(&b.line)));
+        let consts_data: Vec<ConstShapeData> = declared_consts
+            .into_iter()
+            .map(|d| ConstShapeData { def: d.clone() })
+            .collect();
+        let config_hits = std::mem::take(&mut type_config_hits[type_idx]);
 
         let mut fields_data = Vec::with_capacity(declared_fields.len());
         for fdef in declared_fields {
@@ -474,6 +471,8 @@ fn collect_shape_data(
             construct_places_count,
             fields: fields_data,
             variants: variants_data,
+            consts: consts_data,
+            config_hits,
             methods: method_names,
             traits,
         });
@@ -482,6 +481,8 @@ fn collect_shape_data(
     ShapeLookupOutput {
         resolved_records,
         resolved_types,
+        standalone_consts,
+        config_targets,
         not_found,
     }
 }
@@ -658,6 +659,7 @@ fn build_variant_shape(
 
     VariantShapeData {
         name: vdef.name.clone(),
+        value: vdef.value.clone(),
         attrs: vdef.attrs.clone(),
         constructs_count,
         patterns_count,

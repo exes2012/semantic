@@ -2,13 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::artifact::{extract_source_window, EvidenceRecord};
-use super::model::{DefKind, IndexStats};
-use super::resolve::{def_kind_label, format_index_footer};
+use super::model::{ConfigTok, Def, DefKind, IndexStats};
+use super::resolve::{clip_chars, def_kind_label, format_index_footer};
 use super::shape::{
     FieldShapeData, ShapeLine, ShapeLineRole, ShapeLookupOutput, ShapeParams, SiteInfo,
     VariantShapeData, AMBIG_TYPE_CUTOFF, MAX_INLINE_SITES_PER_MEMBER,
     SMALL_TYPE_INLINE_SITE_LIMIT,
 };
+use super::shape_consts::format_config_tok_label;
 
 const MAX_DEFERRED_EXACT_SITES_PER_KIND: usize = 2;
 
@@ -99,11 +100,14 @@ pub(super) fn build_evidence_and_lines(
     lookup: &ShapeLookupOutput,
     fields_only: bool,
     include_sites: bool,
+    include_consts: bool,
 ) -> (Vec<Vec<ShapeLine>>, Vec<String>, Vec<EvidenceRecord>) {
     let mut evidence: Vec<EvidenceRecord> = Vec::new();
     let mut deferred: Vec<DeferredEvidence> = Vec::new();
     let mut snippet_cache: HashMap<String, Vec<String>> = HashMap::new();
-    let mut blocks: Vec<Vec<ShapeLine>> = Vec::with_capacity(lookup.resolved_types.len());
+    let mut blocks: Vec<Vec<ShapeLine>> = Vec::with_capacity(
+        lookup.resolved_types.len() + lookup.config_targets.len() + 1,
+    );
 
     for t in &lookup.resolved_types {
         let mut lines: Vec<ShapeLine> = Vec::new();
@@ -124,8 +128,28 @@ pub(super) fn build_evidence_and_lines(
             target_context: None,
         });
 
-        let member_summary = if td.kind == DefKind::Enum && t.fields.is_empty() {
+        let member_summary = if include_consts {
+            if td.kind == DefKind::Enum && !t.variants.is_empty() && t.consts.is_empty() {
+                plural(t.variants.len(), "variant")
+            } else if !t.variants.is_empty() && !t.consts.is_empty() {
+                format!(
+                    "{} · {}",
+                    plural(t.consts.len(), "const"),
+                    plural(t.variants.len(), "variant")
+                )
+            } else {
+                plural(t.consts.len(), "const")
+            }
+        } else if td.kind == DefKind::Enum && t.fields.is_empty() {
             plural(t.variants.len(), "variant")
+        } else if t.fields.is_empty() && t.variants.is_empty() && !t.consts.is_empty() {
+            plural(t.consts.len(), "const")
+        } else if !t.consts.is_empty() {
+            format!(
+                "{} · {}",
+                plural(t.fields.len(), "field"),
+                plural(t.consts.len(), "const")
+            )
         } else {
             plural(t.fields.len(), "field")
         };
@@ -134,8 +158,9 @@ pub(super) fn build_evidence_and_lines(
         } else {
             t.variants.len()
         };
-        let show_sites =
-            !fields_only && (include_sites || member_count <= SMALL_TYPE_INLINE_SITE_LIMIT);
+        let show_sites = !fields_only
+            && !include_consts
+            && (include_sites || member_count <= SMALL_TYPE_INLINE_SITE_LIMIT);
 
         lines.push(ShapeLine {
             text: format!(
@@ -150,13 +175,23 @@ pub(super) fn build_evidence_and_lines(
             role: ShapeLineRole::Header,
         });
 
+        for c in &t.consts {
+            lines.push(render_const_line(
+                root,
+                &c.def,
+                false,
+                &mut evidence,
+                &mut snippet_cache,
+            ));
+        }
+
         let per_kind_artifact_cap = if t.fields.len() > 20 {
             MAX_DEFERRED_EXACT_SITES_PER_KIND
         } else {
             usize::MAX
         };
 
-        for f in &t.fields {
+        for f in if include_consts { &[][..] } else { &t.fields[..] } {
             let ty_part = f
                 .decl_type
                 .as_deref()
@@ -270,6 +305,11 @@ pub(super) fn build_evidence_and_lines(
         }
 
         for v in &t.variants {
+            let val_part = v
+                .value
+                .as_deref()
+                .map(|val| format!(" = {}", clip_chars(val, 60)))
+                .unwrap_or_default();
             let attr_part = if v.attrs.is_empty() {
                 String::new()
             } else {
@@ -284,7 +324,7 @@ pub(super) fn build_evidence_and_lines(
             };
             lines.push(ShapeLine {
                 text: format!(
-                    "  {}{attr_part}  c{} p{}{tail}",
+                    "  {}{val_part}{attr_part}  c{} p{}{tail}",
                     v.name, v.constructs_count, v.patterns_count
                 ),
                 role: ShapeLineRole::Variant,
@@ -346,20 +386,61 @@ pub(super) fn build_evidence_and_lines(
             }
         }
 
-        if !t.methods.is_empty() {
+        if !include_consts && !t.methods.is_empty() {
             lines.push(ShapeLine {
                 text: format!("  methods ({}): {}", t.methods.len(), t.methods.join(", ")),
                 role: ShapeLineRole::Meta,
             });
         }
-        if !t.traits.is_empty() {
+        if !include_consts && !t.traits.is_empty() {
             lines.push(ShapeLine {
                 text: format!("  impls: {}", t.traits.join(", ")),
                 role: ShapeLineRole::Meta,
             });
         }
+        for tok in &t.config_hits {
+            lines.push(render_config_hit_line(
+                root,
+                tok,
+                true,
+                &mut evidence,
+                &mut snippet_cache,
+            ));
+        }
 
         blocks.push(lines);
+    }
+
+    if !lookup.standalone_consts.is_empty() {
+        let mut const_lines = Vec::with_capacity(lookup.standalone_consts.len());
+        for c in &lookup.standalone_consts {
+            const_lines.push(render_const_line(
+                root,
+                &c.def,
+                true,
+                &mut evidence,
+                &mut snippet_cache,
+            ));
+        }
+        blocks.push(const_lines);
+    }
+
+    for cfg in &lookup.config_targets {
+        let mut cfg_lines = Vec::with_capacity(cfg.hits.len() + 1);
+        cfg_lines.push(ShapeLine {
+            text: format!("config: {}  (HEURISTIC)", cfg.target),
+            role: ShapeLineRole::Header,
+        });
+        for tok in &cfg.hits {
+            cfg_lines.push(render_config_hit_line(
+                root,
+                tok,
+                false,
+                &mut evidence,
+                &mut snippet_cache,
+            ));
+        }
+        blocks.push(cfg_lines);
     }
 
     // Append hidden & ambiguous artifact-only evidence after inline [E<n>] IDs.
@@ -397,6 +478,93 @@ pub(super) fn build_evidence_and_lines(
     }
 
     (blocks, not_found_lines, evidence)
+}
+
+fn render_const_line(
+    root: &Path,
+    def: &Def,
+    use_qualified: bool,
+    evidence: &mut Vec<EvidenceRecord>,
+    snippet_cache: &mut HashMap<String, Vec<String>>,
+) -> ShapeLine {
+    let ev_id = format!("E{}", evidence.len() + 1);
+    let ctx = extract_source_window(root, &def.file, def.line, 3, snippet_cache);
+    evidence.push(EvidenceRecord {
+        id: ev_id.clone(),
+        kind: def_kind_label(def.kind).to_string(),
+        confidence: "SYNTACTIC".to_string(),
+        label: def.qualified.clone(),
+        file: def.file.clone(),
+        line: def.line,
+        context: ctx,
+        target_file: None,
+        target_line: None,
+        target_context: None,
+    });
+    let indent = if use_qualified { "" } else { "  " };
+    let label = if use_qualified {
+        &def.qualified
+    } else {
+        &def.name
+    };
+    let ty_part = def
+        .decl_type
+        .as_deref()
+        .map(|ty| format!(": {ty}"))
+        .unwrap_or_default();
+    let val_part = def
+        .value
+        .as_deref()
+        .map(|v| format!(" = {}", clip_chars(v, 60)))
+        .unwrap_or_default();
+    let static_tag = if def.kind == DefKind::Static {
+        "  (static)"
+    } else {
+        ""
+    };
+    ShapeLine {
+        text: format!(
+            "{indent}{label}{ty_part}{val_part}  {}:{}-{}{static_tag}  [{ev_id}]",
+            def.file, def.line, def.end_line
+        ),
+        role: ShapeLineRole::Field,
+    }
+}
+
+fn render_config_hit_line(
+    root: &Path,
+    tok: &ConfigTok,
+    with_prefix: bool,
+    evidence: &mut Vec<EvidenceRecord>,
+    snippet_cache: &mut HashMap<String, Vec<String>>,
+) -> ShapeLine {
+    let ev_id = format!("E{}", evidence.len() + 1);
+    let label = format_config_tok_label(tok);
+    let ctx = extract_source_window(root, &tok.file, tok.line, 3, snippet_cache);
+    evidence.push(EvidenceRecord {
+        id: ev_id.clone(),
+        kind: "ConfigKey".to_string(),
+        confidence: "HEURISTIC".to_string(),
+        label: label.clone(),
+        file: tok.file.clone(),
+        line: tok.line,
+        context: ctx,
+        target_file: None,
+        target_line: None,
+        target_context: None,
+    });
+    let text = if with_prefix {
+        format!(
+            "  config (HEURISTIC)  {}:{}  {label}  [{ev_id}]",
+            tok.file, tok.line
+        )
+    } else {
+        format!("  {}:{}  {label}  [{ev_id}]", tok.file, tok.line)
+    };
+    ShapeLine {
+        text,
+        role: ShapeLineRole::Meta,
+    }
 }
 
 pub(super) fn render_shape_text(

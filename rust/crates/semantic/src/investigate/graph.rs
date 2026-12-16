@@ -572,6 +572,15 @@ impl ConnectGraph {
             }
         }
 
+        if cands.is_empty() && !trimmed.contains("::") {
+            let norm = normalize_ident(trimmed);
+            if norm.len() >= 2 {
+                if let Some(cfgs) = self.cfg_by_norm.get(&norm) {
+                    cands.extend(cfgs.iter().copied().take(3));
+                }
+            }
+        }
+
         dedup_node_ids(&mut cands);
         cands
     }

@@ -609,14 +609,34 @@ pub fn packet_consumer(p: &BuiltPacket) -> u32 { p.tag }
         .await;
     assert!(!peak_within.is_error(), "{}", peak_within.summary);
     let peak_text = render_compact("read", &peak_within);
+    let peak_tree = peak_text.split("\n\n").next().unwrap_or(&peak_text);
     assert!(
-        peak_text.contains("3 hops, all SYNTACTIC")
-            && !peak_text.contains("peak_short_util")
-            && !peak_text.contains("WEAK")
-            && peak_text.contains("\np_orch  src/lib.rs:")
-            && peak_text.contains("calls p_left")
-            && peak_text.contains("calls p_mid"),
+        peak_tree.contains("3 hops, all SYNTACTIC")
+            && !peak_tree.contains("peak_short_util")
+            && !peak_tree.contains("WEAK")
+            && peak_tree.contains("\np_orch  src/lib.rs:")
+            && peak_tree.contains("calls p_left")
+            && peak_tree.contains("calls p_mid")
+            && peak_text.contains("calls: peak_short_util :3"),
         "expected peak p_orch rendered first over shorter valley:\n{peak_text}"
+    );
+
+    let peak_tree_only = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "connect",
+                "targets": ["p_left", "p_right"],
+                "include": "tree"
+            }),
+        )
+        .await;
+    assert!(!peak_tree_only.is_error(), "{}", peak_tree_only.summary);
+    let peak_tree_only_text = render_compact("read", &peak_tree_only);
+    assert!(
+        !peak_tree_only_text.contains("peak_short_util")
+            && !peak_tree_only_text.contains("calls:"),
+        "include='tree' must suppress body summaries:\n{peak_tree_only_text}"
     );
 
     // (a2) Deep peak (5 hops) found via depth+2 retry instead of falling back to 2-hop valley
@@ -632,13 +652,14 @@ pub fn packet_consumer(p: &BuiltPacket) -> u32 { p.tag }
         .await;
     assert!(!deep_peak.is_error(), "{}", deep_peak.summary);
     let deep_text = render_compact("read", &deep_peak);
+    let deep_tree = deep_text.split("\n\n").next().unwrap_or(&deep_text);
     assert!(
-        deep_text.contains("5 hops, all SYNTACTIC")
-            && !deep_text.contains("d_shared_util")
-            && !deep_text.contains("WEAK")
-            && deep_text.contains("\nd_orch  src/lib.rs:")
-            && deep_text.contains("calls d_a1")
-            && deep_text.contains("calls d_b1"),
+        deep_tree.contains("5 hops, all SYNTACTIC")
+            && !deep_tree.contains("d_shared_util")
+            && !deep_tree.contains("WEAK")
+            && deep_tree.contains("\nd_orch  src/lib.rs:")
+            && deep_tree.contains("calls d_a1")
+            && deep_tree.contains("calls d_b1"),
         "expected 5-hop peak d_orch found via depth+2 over 2-hop valley:\n{deep_text}"
     );
 
@@ -934,6 +955,213 @@ public class EngineConfig
             && cs_text.contains("uses EngineConfig::MAX_AUDIO_FRAMES")
             && cs_text.contains("1 hop, all SYNTACTIC"),
         "expected C# SCREAMING_CASE TypeUse edge to MAX_AUDIO_FRAMES:\n{cs_text}"
+    );
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn connect_renders_def_spans_body_summaries_budget_and_auto_config_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"v1b_connect_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/edit.rs"),
+        r#"use std::collections::HashMap;
+use std::path::PathBuf;
+
+pub struct Session { pub dirty: bool }
+impl Session {
+    pub fn checkpoint(&self, _tag: &str) {}
+    pub fn replace(&mut self) {}
+}
+
+pub fn solve_with_profile_templates_and_catalog() {}
+pub fn step_c() {}
+pub fn step_d() {}
+pub fn step_e() {}
+pub fn step_f() {}
+pub fn step_g() {}
+pub fn step_h() {}
+pub fn step_i() {}
+pub fn classify_mutating_mcp_call() {
+    notify_local_mutation();
+}
+pub fn notify_local_mutation() {
+    cloud_push();
+}
+pub fn cloud_push() {}
+
+pub fn handle_eval(
+    args: &HashMap<String, String>,
+    session: &mut Session,
+    opt: Option<&str>,
+) -> Result<(), &'static str> {
+    let _p = PathBuf::from("x");
+    let _msg = format!("hi");
+    let _ = opt.as_ref().map(|s| s.to_owned()).unwrap_or_default();
+    let _f = args.get("file");
+    let _y = args.get("yaml");
+    let _d = &args["dry_run"];
+    let _s = args.get("strict");
+    let _pr = args.get("profile");
+    if _f.is_none() {
+        return Err("missing file");
+    }
+    session.checkpoint("before");
+    solve_with_profile_templates_and_catalog();
+    session.replace();
+    session.dirty = true;
+    session.checkpoint("after");
+    step_c();
+    step_d();
+    step_e();
+    step_f();
+    step_g();
+    step_h();
+    step_i();
+    let _inner = || -> Result<(), &'static str> {
+        return Ok(());
+    };
+    classify_mutating_mcp_call();
+    check_ok()?;
+    Ok(())
+}
+
+fn check_ok() -> Result<(), &'static str> {
+    Ok(())
+}
+
+pub enum GateKind {
+    HasWallDemo,
+}
+pub fn check_gate(g: GateKind) -> bool {
+    match g {
+        GateKind::HasWallDemo => true,
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub mod edit;\n").unwrap();
+    fs::write(
+        root.join("rules.yaml"),
+        "rules:\n  - when: [has_wall_demo]\n  - eval_profile: handle_eval\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("extra.json"),
+        "{\n  \"handleEval\": true,\n  \"other\": \"handle_eval\"\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("more.toml"),
+        "[handlers]\nhandle_eval = \"on\"\nsecond_handle_eval = true\n",
+    )
+    .unwrap();
+
+    let hub = Hub::discover(Some(root), None).unwrap();
+
+    // 1. Spans rendered (`path:start-end`), call-site `(@:line)` preserved, and full body summary
+    let res = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "connect",
+                "targets": ["handle_eval", "notify_local_mutation"],
+                "budget": 4000
+            }),
+        )
+        .await;
+    assert!(!res.is_error(), "{}", res.summary);
+    let text = render_compact("read", &res);
+    assert!(
+        text.contains("handle_eval  src/edit.rs:26-60  [E1]")
+            && text.contains("calls classify_mutating_mcp_call  src/edit.rs:18-20 (@:57)")
+            && text.contains("calls notify_local_mutation  src/edit.rs:21-23 (@:19)"),
+        "expected definition spans path:start-end + (@:line) call-site in connect:\n{text}"
+    );
+    assert!(
+        text.contains("handle_eval  src/edit.rs:26-60\n  calls: session.checkpoint :42, solve_with_profile_templates_and_catalog :43, session.replace :44, step_c :47, step_d :48, step_e :49, step_f :50, step_g :51 …")
+            && text.contains("  keys: file, yaml, dry_run, strict, profile   writes: session.dirty   exits: return ×1, ? ×1"),
+        "unexpected body summary formatting/filtering/dedup/max-8:\n{text}"
+    );
+    for trivial in ["PathBuf::from", "format!", "as_ref", "unwrap_or_default"] {
+        assert!(
+            !text.contains(trivial),
+            "trivial call {trivial} must be omitted from body summary:\n{text}"
+        );
+    }
+    // Auto config keys (HEURISTIC, max 3) attached without quoting handle_eval
+    assert!(
+        text.contains("config (HEURISTIC):")
+            && text.contains("extra.json:2")
+            && text.contains("extra.json:3")
+            && text.contains("more.toml:2")
+            && !text.contains("rules.yaml:3"),
+        "expected max 3 auto config hits for handle_eval:\n{text}"
+    );
+    let cfg_hit_count = text
+        .lines()
+        .skip_while(|l| !l.starts_with("config (HEURISTIC):"))
+        .skip(1)
+        .take_while(|l| l.starts_with("  handle_eval -> "))
+        .count();
+    assert!(
+        (1..=3).contains(&cfg_hit_count),
+        "expected <= 3 auto config hits per target, got {cfg_hit_count}:\n{text}"
+    );
+
+    // 2. Budget overflow: terminals fit BEFORE path-node summary; overflow goes to artifact
+    let tight = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "connect",
+                "targets": ["handle_eval", "notify_local_mutation"],
+                "budget": 780
+            }),
+        )
+        .await;
+    assert!(!tight.is_error(), "{}", tight.summary);
+    let tight_text = render_compact("read", &tight);
+    assert!(
+        tight_text.contains("handle_eval  src/edit.rs:26-60\n  calls:")
+            && tight_text.contains("notify_local_mutation  src/edit.rs:21-23")
+            && !tight_text.contains("classify_mutating_mcp_call  src/edit.rs:18-20\n  calls:")
+            && tight_text.contains("more in artifact"),
+        "expected terminal summaries before overflowing path-node summary:\n{tight_text}"
+    );
+    let art_handle = tight.artifact.as_deref().expect("artifact handle");
+    let art_map = render_compact("read", &hub.dispatch("read", json!({ "target": art_handle })).await);
+    assert!(
+        art_map.contains("body-summary") && art_map.contains("classify_mutating_mcp_call"),
+        "overflowed path-node summary must exist in artifact:\n{art_map}"
+    );
+
+    // 3. Unquoted config key target (`has_wall_demo`) connects to `check_gate` as HEURISTIC
+    let unquoted = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "connect",
+                "targets": ["has_wall_demo", "check_gate"]
+            }),
+        )
+        .await;
+    assert!(!unquoted.is_error(), "{}", unquoted.summary);
+    let unquoted_text = render_compact("read", &unquoted);
+    assert!(
+        unquoted_text.contains("rules.yaml:2")
+            && unquoted_text.contains("GateKind::HasWallDemo")
+            && unquoted_text.contains("HEURISTIC")
+            && unquoted_text.contains("check_gate"),
+        "expected unquoted config key connect path:\n{unquoted_text}"
     );
 
     hub.shutdown().await;

@@ -111,6 +111,25 @@ where
     .map_err(|err| format!("Investigation worker task failed: {err}"))?
 }
 
+pub(super) async fn inspect_cached_index<T, F>(root: &Path, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&FactIndex) -> T + Send + 'static,
+{
+    let entry = get_or_create_workspace_entry(root);
+    let root_buf = root.to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        let mut guard = entry.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.refreshed {
+            let _ = ensure_workspace_refreshed(&mut guard, &root_buf, false)?;
+        }
+        Ok(f(&guard.index))
+    })
+    .await
+    .map_err(|err| format!("Investigation worker task failed: {err}"))?
+}
+
 pub(super) async fn load_workspace_graph(
     root: &Path,
 ) -> Result<LoadedWorkspaceGraph, String> {

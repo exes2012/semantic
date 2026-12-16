@@ -1307,5 +1307,223 @@ public class Constants
     assert_eq!(ha.len(), 1);
     assert!(idx.def_span(ha[0].id).is_some_and(|(_, s, e)| e > s));
 
+    assert!(
+        diff_text.contains("handler_alpha: src/lib.rs:")
+            && diff_text.contains("handler_beta: src/lib.rs:"),
+        "compare headers must show path:start-end spans:\n{diff_text}"
+    );
+
+    hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn shape_consts_across_files_enum_discriminants_csharp_consts_and_auto_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("cs")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"consts_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/vst3.rs"),
+        "pub const ENGINE_CHANNELS: usize = 2;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/clap.rs"),
+        "pub const ENGINE_CHANNELS: usize = 2;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/macos.rs"),
+        r#"pub const ENGINE_CHANNELS: usize = 2;
+pub static LONG_CONST: &str = "abcdefghijklmnopqrstuvwxyz0123456789_extra_long_suffix_beyond_sixty_chars";
+pub enum AudioMode {
+    Stereo = 2,
+    Surround = 6,
+    Mono,
+}
+#[cfg(test)]
+mod t {
+    const ENGINE_CHANNELS: usize = 9;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "pub mod vst3;\npub mod clap;\npub mod macos;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("cs/AudioConsts.cs"),
+        r#"namespace Demo;
+
+public enum HostState
+{
+    Ready = 1,
+    Busy = 2,
+}
+
+public class AudioConsts
+{
+    public const int ENGINE_CHANNELS = 2;
+    public static readonly string DEFAULT_PROFILE = "exec";
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("audio.yaml"),
+        "engine:\n  engine_channels: 2\n  when: [has_wall_demo]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("audio.json"),
+        "{\n  \"engineChannels\": 2,\n  \"hasWallDemo\": true\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("audio.toml"),
+        "[audio]\nengine_channels = 2\nhas_wall_demo = true\n[extra]\nengine_channels = 4\n",
+    )
+    .unwrap();
+
+    let hub = Hub::discover(Some(root), None).unwrap();
+
+    // 1. shape on ENGINE_CHANNELS lists all 4 non-test definitions across Rust + C# + <=3 auto config hits
+    let ec = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "shape",
+                "targets": ["ENGINE_CHANNELS"],
+                "budget": 4000
+            }),
+        )
+        .await;
+    assert!(!ec.is_error(), "{}", ec.summary);
+    let ec_text = render_compact("read", &ec);
+    assert!(
+        ec_text.contains("ENGINE_CHANNELS: usize = 2  src/vst3.rs:1-1")
+            && ec_text.contains("ENGINE_CHANNELS: usize = 2  src/clap.rs:1-1")
+            && ec_text.contains("ENGINE_CHANNELS: usize = 2  src/macos.rs:1-1")
+            && ec_text.contains("AudioConsts::ENGINE_CHANNELS: int = 2  cs/AudioConsts.cs:11-11")
+            && !ec_text.contains("src/macos.rs:10"),
+        "expected all 4 prod ENGINE_CHANNELS defs (and test excluded):\n{ec_text}"
+    );
+    assert!(
+        ec_text.contains("config: ENGINE_CHANNELS  (HEURISTIC)"),
+        "expected auto config hits for ENGINE_CHANNELS:\n{ec_text}"
+    );
+    let cfg_lines = ec_text
+        .lines()
+        .skip_while(|l| !l.starts_with("config: ENGINE_CHANNELS"))
+        .skip(1)
+        .take_while(|l| l.starts_with("  "))
+        .count();
+    assert_eq!(cfg_lines, 3, "config hits must be capped at max 3:\n{ec_text}");
+
+    // 2. Long const value clipped to <= 60 chars
+    let lc = hub
+        .dispatch("read", json!({ "view": "shape", "target": "LONG_CONST" }))
+        .await;
+    assert!(!lc.is_error(), "{}", lc.summary);
+    let lc_text = render_compact("read", &lc);
+    let lc_line = lc_text
+        .lines()
+        .find(|l| l.starts_with("LONG_CONST:"))
+        .expect("LONG_CONST line");
+    let val_slice = lc_line
+        .split_once(" = ")
+        .and_then(|(_, rest)| rest.split_once("  "))
+        .map(|(v, _)| v)
+        .expect("value slice");
+    assert!(
+        val_slice.chars().count() <= 60 && val_slice.ends_with('…'),
+        "const value must be <= 60 chars: {val_slice}"
+    );
+
+    // 3. C# class consts + include='consts' + module file include='consts' + enum discriminants
+    let cs_consts = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "shape",
+                "target": "AudioConsts",
+                "include": "consts"
+            }),
+        )
+        .await;
+    assert!(!cs_consts.is_error(), "{}", cs_consts.summary);
+    let cs_text = render_compact("read", &cs_consts);
+    assert!(
+        cs_text.contains("class AudioConsts  cs/AudioConsts.cs:9-13")
+            && cs_text.contains("ENGINE_CHANNELS: int = 2  cs/AudioConsts.cs:11-11")
+            && cs_text.contains("DEFAULT_PROFILE: string = \"exec\"  cs/AudioConsts.cs:12-12"),
+        "expected C# class const + static readonly:\n{cs_text}"
+    );
+
+    let mod_consts = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "shape",
+                "target": "src/macos.rs",
+                "include": "consts"
+            }),
+        )
+        .await;
+    assert!(!mod_consts.is_error(), "{}", mod_consts.summary);
+    let mod_text = render_compact("read", &mod_consts);
+    assert!(
+        mod_text.contains("ENGINE_CHANNELS: usize = 2  src/macos.rs:1-1")
+            && mod_text.contains("LONG_CONST: &str =")
+            && mod_text.contains("AudioMode::Stereo = 2  src/macos.rs:4-4")
+            && mod_text.contains("AudioMode::Surround = 6  src/macos.rs:5-5"),
+        "expected module include='consts' output:\n{mod_text}"
+    );
+
+    let enums_res = hub
+        .dispatch(
+            "read",
+            json!({
+                "view": "shape",
+                "targets": ["AudioMode", "HostState"]
+            }),
+        )
+        .await;
+    assert!(!enums_res.is_error(), "{}", enums_res.summary);
+    let enums_text = render_compact("read", &enums_res);
+    assert!(
+        enums_text.contains("enum AudioMode  src/macos.rs:3-7")
+            && enums_text.contains("Stereo = 2")
+            && enums_text.contains("Surround = 6")
+            && enums_text.contains("enum HostState  cs/AudioConsts.cs:3-7")
+            && enums_text.contains("Ready = 1")
+            && enums_text.contains("Busy = 2"),
+        "expected enum discriminants + spans:\n{enums_text}"
+    );
+
+    // 4. Unquoted config-only target in shape
+    let cfg_only = hub
+        .dispatch(
+            "read",
+            json!({ "view": "shape", "target": "has_wall_demo" }),
+        )
+        .await;
+    assert!(!cfg_only.is_error(), "{}", cfg_only.summary);
+    let cfg_text = render_compact("read", &cfg_only);
+    assert!(
+        cfg_text.contains("config: has_wall_demo  (HEURISTIC)")
+            && cfg_text.contains("audio.yaml:3")
+            && cfg_text.contains("audio.json:3")
+            && cfg_text.contains("audio.toml:3"),
+        "expected unquoted config-only shape hits:\n{cfg_text}"
+    );
+
     hub.shutdown().await;
 }

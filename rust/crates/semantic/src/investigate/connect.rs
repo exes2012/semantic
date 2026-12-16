@@ -11,12 +11,14 @@ use super::artifact::{
     extract_source_window, store_investigation_artifact, CandidateRecord, EvidenceRecord,
     ResolvedTargetRecord,
 };
-use super::connect_verify::{verify_call_edges, VerifySummary};
-use super::graph::{ConnectGraph, EdgeConfidence, EdgeId, EdgeKind, GraphNode, NodeId};
-use super::model::IndexStats;
-use super::resolve::{
-    format_index_footer, param_bool, param_usize, DEFAULT_BUDGET, MAX_BUDGET, MIN_BUDGET,
+use super::connect_summary::{
+    append_extra_evidence, collect_connect_extras, render_connect_text, SummaryRequest,
 };
+use super::connect_verify::{verify_call_edges, VerifySummary};
+use super::graph::{
+    ConnectGraph, EdgeConfidence, EdgeId, EdgeKind, GraphNode, NodeId, NodeKind,
+};
+use super::resolve::{param_bool, param_str, param_usize, DEFAULT_BUDGET, MAX_BUDGET, MIN_BUDGET};
 use super::steiner::SteinerResult;
 use super::views::LoadedWorkspaceGraph;
 
@@ -24,30 +26,33 @@ const DEFAULT_DEPTH: usize = 4;
 const MAX_DEPTH: usize = 8;
 
 #[derive(Debug)]
-struct ConnectParams {
-    targets: Vec<String>,
-    depth: usize,
-    verify: bool,
-    exclude_tests: bool,
-    budget: usize,
+pub(super) struct ConnectParams {
+    pub(super) targets: Vec<String>,
+    pub(super) depth: usize,
+    pub(super) verify: bool,
+    pub(super) include_summary: bool,
+    pub(super) exclude_tests: bool,
+    pub(super) budget: usize,
 }
 
-struct RenderedTreeLine {
-    text: String,
-    is_edge: bool,
+pub(super) struct RenderedTreeLine {
+    pub(super) text: String,
+    pub(super) is_edge: bool,
 }
 
-struct BuiltOutput {
-    rendered_lines: Vec<RenderedTreeLine>,
-    evidence: Vec<EvidenceRecord>,
-    total_edges: usize,
-    same_node_only: bool,
-    confidence_counts: ConfidenceCounts,
-    unreachable_targets: Vec<String>,
+pub(super) struct BuiltOutput {
+    pub(super) rendered_lines: Vec<RenderedTreeLine>,
+    pub(super) evidence: Vec<EvidenceRecord>,
+    pub(super) total_edges: usize,
+    pub(super) same_node_only: bool,
+    pub(super) confidence_counts: ConfidenceCounts,
+    pub(super) unreachable_targets: Vec<String>,
+    pub(super) tree_nodes: Vec<NodeId>,
+    pub(super) tree_config_locs: HashSet<(String, usize)>,
 }
 
 #[derive(Default)]
-struct ConfidenceCounts {
+pub(super) struct ConfidenceCounts {
     proven: usize,
     syntactic: usize,
     heuristic: usize,
@@ -68,7 +73,7 @@ impl ConfidenceCounts {
         }
     }
 
-    fn summary(&self, total_edges: usize, same_node_only: bool, depth: usize) -> String {
+    pub(super) fn summary(&self, total_edges: usize, same_node_only: bool, depth: usize) -> String {
         if total_edges == 0 {
             if same_node_only {
                 return "0 hops, same node".to_string();
@@ -208,6 +213,38 @@ pub(super) async fn run_connect(params: &Value, ctx: &WorkspaceContext) -> Agent
         parsed.exclude_tests,
     );
 
+    let summary_requests = if parsed.include_summary {
+        build_summary_requests(&graph, &resolved_targets, &built.tree_nodes)
+    } else {
+        Vec::new()
+    };
+    let raw_targets_clone = parsed.targets.clone();
+    let tree_cfg_locs = built.tree_config_locs.clone();
+    let exclude_tests = parsed.exclude_tests;
+    let graph_gen = graph.generation;
+    let extras = match super::views::inspect_cached_index(&ctx.anchor().root, move |index| {
+        collect_connect_extras(
+            index,
+            graph_gen,
+            &summary_requests,
+            &raw_targets_clone,
+            &tree_cfg_locs,
+            exclude_tests,
+        )
+    })
+    .await
+    {
+        Ok(ex) => ex,
+        Err(msg) => return AgentResult::error(msg),
+    };
+    let mut extra_snippets = HashMap::new();
+    let config_lines = append_extra_evidence(
+        &ctx.anchor().root,
+        &extras,
+        &mut built.evidence,
+        &mut extra_snippets,
+    );
+
     let artifact_res = store_investigation_artifact(
         "connect",
         parsed.targets.clone(),
@@ -226,6 +263,8 @@ pub(super) async fn run_connect(params: &Value, ctx: &WorkspaceContext) -> Agent
     let (rendered, budget_truncated) = render_connect_text(
         &parsed,
         &built,
+        &extras.summaries,
+        &config_lines,
         &unresolved_targets,
         &verify_summary,
         &stats,
@@ -244,6 +283,7 @@ pub(super) async fn run_connect(params: &Value, ctx: &WorkspaceContext) -> Agent
             "targets": parsed.targets,
             "depth": parsed.depth,
             "verify": parsed.verify,
+            "include": if parsed.include_summary { "summary" } else { "tree" },
             "excludeTests": parsed.exclude_tests,
             "edges": built.total_edges,
             "truncated": budget_truncated,
@@ -259,6 +299,65 @@ pub(super) async fn run_connect(params: &Value, ctx: &WorkspaceContext) -> Agent
     );
     res.artifact = artifact_handle;
     res
+}
+
+fn push_summary_node(
+    graph: &ConnectGraph,
+    nid: NodeId,
+    is_terminal: bool,
+    seen: &mut HashSet<NodeId>,
+    out: &mut Vec<SummaryRequest>,
+) {
+    let node = &graph.nodes[nid as usize];
+    if !matches!(node.kind_label, "Fn" | "Method" | "Property") {
+        return;
+    }
+    let NodeKind::Def(def_id) = node.kind else {
+        return;
+    };
+    if !seen.insert(nid) {
+        return;
+    }
+    out.push(SummaryRequest {
+        is_terminal,
+        def_id,
+        file: node.file.clone(),
+        line: node.line,
+        qualified: node.display_name.clone(),
+    });
+}
+
+fn build_summary_requests(
+    graph: &ConnectGraph,
+    resolved_targets: &[(String, Vec<NodeId>)],
+    tree_nodes: &[NodeId],
+) -> Vec<SummaryRequest> {
+    let participating: HashSet<NodeId> = tree_nodes.iter().copied().collect();
+    let mut seen: HashSet<NodeId> = HashSet::new();
+    let mut out = Vec::new();
+
+    for (_, cands) in resolved_targets {
+        let in_tree: Vec<NodeId> = cands
+            .iter()
+            .copied()
+            .filter(|nid| participating.contains(nid))
+            .collect();
+        if !in_tree.is_empty() {
+            for nid in in_tree {
+                push_summary_node(graph, nid, true, &mut seen, &mut out);
+            }
+        } else {
+            for &nid in cands.iter().take(4) {
+                push_summary_node(graph, nid, true, &mut seen, &mut out);
+            }
+        }
+    }
+
+    for &nid in tree_nodes {
+        push_summary_node(graph, nid, false, &mut seen, &mut out);
+    }
+
+    out
 }
 
 fn parse_connect_params(params: &Value) -> Result<ConnectParams, String> {
@@ -289,6 +388,18 @@ fn parse_connect_params(params: &Value) -> Result<ConnectParams, String> {
         .unwrap_or(DEFAULT_DEPTH)
         .clamp(1, MAX_DEPTH);
     let verify = param_bool(params, "verify").unwrap_or(false);
+    let include_summary = match param_str(params, "include")
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("summary") => true,
+        Some("tree") => false,
+        Some(other) => {
+            return Err(format!(
+                "view='connect' invalid include='{other}' (expected 'summary' or 'tree')."
+            ));
+        }
+    };
     let exclude_tests = param_bool(params, "excludeTests").unwrap_or(true);
     let budget = param_usize(params, "budget")
         .unwrap_or(DEFAULT_BUDGET)
@@ -298,6 +409,7 @@ fn parse_connect_params(params: &Value) -> Result<ConnectParams, String> {
         targets,
         depth,
         verify,
+        include_summary,
         exclude_tests,
         budget,
     })
@@ -345,6 +457,8 @@ fn build_tree_and_evidence(
     let mut labeled_shared_deps: HashSet<NodeId> = HashSet::new();
     let mut total_edges = 0usize;
     let mut same_node_only = false;
+    let mut tree_nodes: Vec<NodeId> = Vec::new();
+    let mut tree_config_locs: HashSet<(String, usize)> = HashSet::new();
 
     for comp in &steiner.components {
         if comp.len() < 2 {
@@ -372,6 +486,10 @@ fn build_tree_and_evidence(
                 .is_some_and(|(_, cands)| cands.contains(&root_node))
         });
         let rnode = &graph.nodes[root_node as usize];
+        tree_nodes.push(root_node);
+        if matches!(rnode.kind, NodeKind::ConfigTok(_)) {
+            tree_config_locs.insert((rnode.file.clone(), rnode.line));
+        }
         let root_ev_id = format!("E{}", evidence.len() + 1);
         let root_ctx = extract_source_window(root, &rnode.file, rnode.line, 3, &mut snippet_cache);
         evidence.push(EvidenceRecord {
@@ -392,8 +510,9 @@ fn build_tree_and_evidence(
         });
         rendered_lines.push(RenderedTreeLine {
             text: format!(
-                "{}  {}:{}  [{root_ev_id}]",
-                rnode.display_name, rnode.file, rnode.line
+                "{}  {}  [{root_ev_id}]",
+                rnode.display_name,
+                format_node_loc(rnode)
             ),
             is_edge: false,
         });
@@ -421,6 +540,8 @@ fn build_tree_and_evidence(
             snippet_cache: &mut snippet_cache,
             confidence_counts: &mut confidence_counts,
             total_edges: &mut total_edges,
+            tree_nodes: &mut tree_nodes,
+            tree_config_locs: &mut tree_config_locs,
         };
         render_dfs(root_node, 1, &mut dfs_ctx);
     }
@@ -432,6 +553,8 @@ fn build_tree_and_evidence(
         same_node_only,
         confidence_counts,
         unreachable_targets,
+        tree_nodes,
+        tree_config_locs,
     }
 }
 
@@ -450,6 +573,8 @@ struct TreeRenderCtx<'a> {
     snippet_cache: &'a mut HashMap<String, Vec<String>>,
     confidence_counts: &'a mut ConfidenceCounts,
     total_edges: &'a mut usize,
+    tree_nodes: &'a mut Vec<NodeId>,
+    tree_config_locs: &'a mut HashSet<(String, usize)>,
 }
 
 fn render_dfs(curr: NodeId, depth: usize, ctx: &mut TreeRenderCtx<'_>) {
@@ -470,6 +595,11 @@ fn render_dfs(curr: NodeId, depth: usize, ctx: &mut TreeRenderCtx<'_>) {
         let edge = &ctx.graph.edges[eid as usize];
         let parent_node = &ctx.graph.nodes[curr as usize];
         let child_node = &ctx.graph.nodes[child_id as usize];
+        ctx.tree_nodes.push(child_id);
+        if matches!(child_node.kind, NodeKind::ConfigTok(_)) {
+            ctx.tree_config_locs
+                .insert((child_node.file.clone(), child_node.line));
+        }
 
         let conf = if ctx.steiner.weak_edges.contains(&eid) {
             EdgeConfidence::Weak
@@ -540,7 +670,7 @@ fn render_dfs(curr: NodeId, depth: usize, ctx: &mut TreeRenderCtx<'_>) {
             target_context: target_ctx,
         });
 
-        let loc = format_edge_location(edge.kind, edge.site_file.as_str(), edge.site_line, child_node, reversed);
+        let loc = format_edge_location(edge.kind, edge.site_file.as_str(), edge.site_line, child_node);
         let branch = if idx + 1 < count { '├' } else { '└' };
         let indent = " ".repeat(depth);
         let line_text = match shared_dep_name {
@@ -566,119 +696,29 @@ fn render_dfs(curr: NodeId, depth: usize, ctx: &mut TreeRenderCtx<'_>) {
     }
 }
 
+fn format_node_loc(node: &GraphNode) -> String {
+    if matches!(node.kind, NodeKind::Def(_)) {
+        format!("{}:{}-{}", node.file, node.line, node.end_line)
+    } else {
+        format!("{}:{}", node.file, node.line)
+    }
+}
+
 fn format_edge_location(
     kind: EdgeKind,
     site_file: &str,
     site_line: usize,
     child: &GraphNode,
-    reversed: bool,
 ) -> String {
-    if kind == EdgeKind::KeyMatch || (child.file == site_file && child.line == site_line) {
-        return format!("{}:{}", child.file, child.line);
-    }
-    if reversed {
-        return format!("{site_file}:{site_line}");
+    let child_loc = format_node_loc(child);
+    if kind == EdgeKind::KeyMatch
+        || (child.file == site_file && child.line == site_line && child.end_line == site_line)
+    {
+        return child_loc;
     }
     if child.file == site_file {
-        format!("{}:{} (@:{site_line})", child.file, child.line)
+        format!("{child_loc} (@:{site_line})")
     } else {
-        format!("{}:{} (@{site_file}:{site_line})", child.file, child.line)
+        format!("{child_loc} (@{site_file}:{site_line})")
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_connect_text(
-    params: &ConnectParams,
-    built: &BuiltOutput,
-    unresolved_targets: &[String],
-    verify_summary: &VerifySummary,
-    stats: &IndexStats,
-    elapsed_ms: u64,
-    artifact_handle: Option<&str>,
-    artifact_err: Option<&str>,
-) -> (String, bool) {
-    let mut header = format!(
-        "{}   ({})",
-        params.targets.join(" -> "),
-        built
-            .confidence_counts
-            .summary(built.total_edges, built.same_node_only, params.depth)
-    );
-    if !verify_summary.dropped_edges.is_empty() {
-        header.push_str(&format!(
-            "; verify: {} unconfirmed call edge(s) dropped",
-            verify_summary.dropped_edges.len()
-        ));
-    }
-    if verify_summary.unavailable_count > 0 {
-        let reason = verify_summary
-            .unavailable_reason
-            .as_deref()
-            .unwrap_or("backend unavailable/timed out");
-        header.push_str(&format!(
-            "; verify: {} edge(s) unverified ({reason}; kept syntactic labels)",
-            verify_summary.unavailable_count
-        ));
-    }
-
-    let mut tail_lines: Vec<String> = Vec::new();
-    if !built.unreachable_targets.is_empty() {
-        tail_lines.push(format!(
-            "unreachable: {} (no path within depth {})",
-            built.unreachable_targets.join(", "),
-            params.depth
-        ));
-    }
-    if !unresolved_targets.is_empty() {
-        tail_lines.push(format!(
-            "unresolved: {} (not found in index)",
-            unresolved_targets.join(", ")
-        ));
-    }
-    tail_lines.extend(format_index_footer(
-        stats,
-        elapsed_ms,
-        artifact_handle,
-        artifact_err,
-    ));
-
-    let tail_block = tail_lines.join("\n");
-    let trunc_reserve = 48usize;
-    let fixed_len = header.len() + 1 + tail_block.len() + 1;
-
-    let mut out = String::new();
-    out.push_str(&header);
-
-    let mut included_edges = 0usize;
-    let mut truncated = false;
-    let mut line_iter = built.rendered_lines.iter().enumerate();
-
-    for (idx, line) in &mut line_iter {
-        let needed = 1 + line.text.len();
-        let has_more_after = idx + 1 < built.rendered_lines.len();
-        let reserve = if has_more_after {
-            tail_block.len() + 1 + trunc_reserve
-        } else {
-            tail_block.len() + 1
-        };
-        if out.len() + needed + reserve > params.budget && idx > 0 {
-            truncated = true;
-            let remaining_edges = built.total_edges.saturating_sub(included_edges).max(1);
-            out.push_str(&format!("\n... +{remaining_edges} more edges in artifact"));
-            break;
-        }
-        out.push('\n');
-        out.push_str(&line.text);
-        if line.is_edge {
-            included_edges += 1;
-        }
-    }
-
-    if !truncated && out.len() + 1 + tail_block.len() > params.budget && fixed_len > params.budget {
-        truncated = true;
-    }
-
-    out.push('\n');
-    out.push_str(&tail_block);
-    (out, truncated)
 }

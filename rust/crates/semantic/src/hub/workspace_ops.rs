@@ -669,7 +669,7 @@ impl WorkspaceContext {
                 "backends": crate::normalize::capabilities_backends_json(),
                 "investigation": {
                     "views": [
-                        { "name": "connect", "required": ["targets"], "optional": ["depth", "verify", "excludeTests", "budget"] },
+                        { "name": "connect", "required": ["targets"], "optional": ["depth", "verify", "include", "excludeTests", "budget"] },
                         { "name": "shape", "required": ["targets|target"], "optional": ["include", "excludeTests", "budget"] },
                         { "name": "compare", "required": ["targets"], "optional": ["include", "excludeTests", "budget"] },
                         { "name": "timeline", "required": ["target"], "optional": ["events", "excludeTests", "budget"] }
