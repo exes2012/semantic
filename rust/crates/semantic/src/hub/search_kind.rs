@@ -201,6 +201,35 @@ pub(super) fn prepare_sync_fast_search(params: &Value) -> Option<(Value, Option<
     None
 }
 
+/// Parses an optional leading `symbol:` | `text:` | `regex:` | `file:` kind prefix
+/// (case-insensitive, exact word) from a batch search query string.
+/// Trims at most one leading space after `:`. Never treats `std::fs`, `Type::method`,
+/// `regex::Regex`, or Windows drive paths (`C:/x`) as a kind prefix.
+pub(super) fn parse_batch_query_prefix(raw: &str) -> (Option<String>, &str) {
+    let trimmed = raw.trim();
+    for (prefix, kind) in [
+        ("symbol:", "symbol"),
+        ("text:", "text"),
+        ("regex:", "regex"),
+        ("file:", "file"),
+    ] {
+        if let Some(head) = trimmed.get(..prefix.len()) {
+            if head.eq_ignore_ascii_case(prefix) {
+                let after = &trimmed[prefix.len()..];
+                if after.starts_with(':') {
+                    return (None, trimmed);
+                }
+                let q = after.strip_prefix(' ').unwrap_or(after);
+                if !q.trim().is_empty() {
+                    return (Some(kind.to_string()), q);
+                }
+                return (None, trimmed);
+            }
+        }
+    }
+    (None, trimmed)
+}
+
 pub(super) fn extract_batch_queries(params: &Value) -> Option<Vec<BatchSearchQuery>> {
     let arr = params
         .get("queries")
@@ -209,9 +238,10 @@ pub(super) fn extract_batch_queries(params: &Value) -> Option<Vec<BatchSearchQue
     let mut list = Vec::new();
     for item in arr {
         if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            let (kind, query) = parse_batch_query_prefix(s);
             list.push(BatchSearchQuery {
-                query: s.to_string(),
-                kind: None,
+                query: query.to_string(),
+                kind,
                 scope: None,
             });
         } else if let Some(obj) = item.as_object() {
@@ -224,12 +254,17 @@ pub(super) fn extract_batch_queries(params: &Value) -> Option<Vec<BatchSearchQue
             else {
                 continue;
             };
-            let kind = obj
+            let explicit_kind = obj
                 .get("kind")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_ascii_lowercase);
+            let (kind, query) = if explicit_kind.is_some() {
+                (explicit_kind, q)
+            } else {
+                parse_batch_query_prefix(q)
+            };
             let scope = obj
                 .get("scope")
                 .and_then(Value::as_str)
@@ -237,7 +272,7 @@ pub(super) fn extract_batch_queries(params: &Value) -> Option<Vec<BatchSearchQue
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
             list.push(BatchSearchQuery {
-                query: q.to_string(),
+                query: query.to_string(),
                 kind,
                 scope,
             });
@@ -775,5 +810,58 @@ mod tests {
         assert_eq!(ident.effective_query, "BSRA_MCP_NAMESPACE");
         assert!(ident.allow_text_fallback);
         assert_eq!(classify_search_query("Vec<String>", &empty).kind, ResolvedSearchKind::Symbol);
+    }
+
+    #[test]
+    fn batch_query_prefix_parsing_handles_four_kinds_case_and_false_positives() {
+        let cases = [
+            ("symbol:Foo", Some("symbol"), "Foo"),
+            ("text:HasExited", Some("text"), "HasExited"),
+            ("regex:a|b", Some("regex"), "a|b"),
+            ("file:*.rs", Some("file"), "*.rs"),
+            ("TEXT: foo", Some("text"), "foo"),
+            ("Symbol: Type::method", Some("symbol"), "Type::method"),
+            ("ReGeX:\\bfoo\\b", Some("regex"), "\\bfoo\\b"),
+            ("FiLe: src/*.rs", Some("file"), "src/*.rs"),
+            ("text:  indented", Some("text"), " indented"),
+            ("std::fs", None, "std::fs"),
+            ("Type::method", None, "Type::method"),
+            (r"C:\path\to\file.rs", None, r"C:\path\to\file.rs"),
+            ("C:/x", None, "C:/x"),
+            ("regex::Regex", None, "regex::Regex"),
+            ("text_extra:foo", None, "text_extra:foo"),
+            ("text:", None, "text:"),
+        ];
+        for (input, expected_kind, expected_query) in cases {
+            let (kind, query) = parse_batch_query_prefix(input);
+            assert_eq!(kind.as_deref(), expected_kind, "kind mismatch for {input:?}");
+            assert_eq!(query, expected_query, "query mismatch for {input:?}");
+        }
+    }
+
+    #[test]
+    fn extract_batch_queries_parses_prefixes_and_keeps_object_items() {
+        let params = json!({
+            "queries": [
+                "text:HasExited",
+                "Symbol: Foo",
+                "std::fs",
+                { "query": "Bar", "kind": "regex", "scope": "src" },
+                { "query": "file:*.rs" }
+            ]
+        });
+        let parsed = extract_batch_queries(&params).expect("expected parsed batch queries");
+        assert_eq!(parsed.len(), 5);
+        assert_eq!(parsed[0].query, "HasExited");
+        assert_eq!(parsed[0].kind.as_deref(), Some("text"));
+        assert_eq!(parsed[1].query, "Foo");
+        assert_eq!(parsed[1].kind.as_deref(), Some("symbol"));
+        assert_eq!(parsed[2].query, "std::fs");
+        assert_eq!(parsed[2].kind, None);
+        assert_eq!(parsed[3].query, "Bar");
+        assert_eq!(parsed[3].kind.as_deref(), Some("regex"));
+        assert_eq!(parsed[3].scope.as_deref(), Some("src"));
+        assert_eq!(parsed[4].query, "*.rs");
+        assert_eq!(parsed[4].kind.as_deref(), Some("file"));
     }
 }

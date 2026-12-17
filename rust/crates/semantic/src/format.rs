@@ -61,13 +61,21 @@ fn render_search(data: &Value, out: &mut String) {
         if let Some(items) = data.get("items").and_then(Value::as_array) {
             for (idx, entry) in items.iter().enumerate() {
                 let query = entry.get("query").and_then(Value::as_str).unwrap_or("?");
+                let kind = entry.get("kind").and_then(Value::as_str).filter(|k| !k.is_empty());
                 let status = entry
                     .get("status")
                     .and_then(Value::as_str)
                     .unwrap_or("ok")
                     .to_ascii_uppercase();
                 let summary = entry.get("summary").and_then(Value::as_str).unwrap_or("");
-                out.push_str(&format!("\n=== [{}] {query} ({status}: {summary}) ===", idx + 1));
+                match kind {
+                    Some(k) if !summary.starts_with("auto:") => {
+                        out.push_str(&format!("\n=== [{}] {query} [{k}] ({status}: {summary}) ===", idx + 1));
+                    }
+                    _ => {
+                        out.push_str(&format!("\n=== [{}] {query} ({status}: {summary}) ===", idx + 1));
+                    }
+                }
                 if let Some(inner) = entry.get("data") {
                     if !inner.is_null() && inner.get("budgetSkipped").and_then(Value::as_bool) != Some(true) {
                         render_search(inner, out);

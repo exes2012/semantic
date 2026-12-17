@@ -58,12 +58,20 @@ impl WorkspaceContext {
             .unwrap_or_else(|| crate::client_budget::current_budget().search);
         let default_per_query_limit = (24 / deduped.len().max(1)).clamp(5, 15);
         let sem = Arc::new(Semaphore::new(8));
-        let mut set: JoinSet<(usize, String, AgentResult)> = JoinSet::new();
+        let mut set: JoinSet<(usize, String, Option<String>, AgentResult)> = JoinSet::new();
+        let top_kind = str_param(base_params, "kind")
+            .map(str::to_ascii_lowercase)
+            .filter(|k| k != "auto");
 
         for (idx, item) in deduped.into_iter().enumerate() {
             let ctx = Arc::clone(ctx_arc);
             let permit_sem = Arc::clone(&sem);
             let display_query = item.query.clone();
+            let requested_kind = match item.kind.as_deref() {
+                Some("auto") => None,
+                Some(k) => Some(k.to_string()),
+                None => top_kind.clone(),
+            };
             let mut single = base_params.clone();
             if let Value::Object(ref mut map) = single {
                 map.remove("queries");
@@ -81,32 +89,46 @@ impl WorkspaceContext {
             }
             set.spawn(async move {
                 let _permit = permit_sem.acquire_owned().await.ok();
-                (idx, display_query, ctx.handle_search_single(&ctx, single).await)
+                (idx, display_query, requested_kind, ctx.handle_search_single(&ctx, single).await)
             });
         }
 
-        let mut ordered: Vec<(usize, String, AgentResult)> = Vec::new();
+        let mut ordered: Vec<(usize, String, Option<String>, AgentResult)> = Vec::new();
         while let Some(joined) = set.join_next().await {
             if let Ok(item) = joined {
                 ordered.push(item);
             }
         }
-        ordered.sort_by_key(|(idx, _, _)| *idx);
+        ordered.sort_by_key(|(idx, _, _, _)| *idx);
 
         let mut ok_count = 0usize;
         let mut used_chars = 0usize;
         let mut truncated = false;
         let mut items: Vec<Value> = Vec::with_capacity(ordered.len());
 
-        for (_, q, res) in ordered {
+        for (_, q, requested_kind, res) in ordered {
             if !res.is_error() {
                 ok_count += 1;
             }
+            let effective_kind = res
+                .data
+                .as_ref()
+                .and_then(|d| {
+                    if d.get("regexFallback").and_then(Value::as_bool) == Some(true) {
+                        Some("regex")
+                    } else {
+                        d.get("kind").and_then(Value::as_str)
+                    }
+                })
+                .map(str::to_string)
+                .or(requested_kind)
+                .unwrap_or_else(|| "symbol".to_string());
             let approx_len = crate::format::render_compact("search", &res).len();
             if !items.is_empty() && used_chars + approx_len > total_budget {
                 truncated = true;
                 items.push(json!({
                     "query": q,
+                    "kind": effective_kind,
                     "status": "ok",
                     "summary": "Skipped payload due to shared batch search budget; query directly if needed.",
                     "data": { "budgetSkipped": true },
@@ -117,6 +139,7 @@ impl WorkspaceContext {
             used_chars += approx_len;
             items.push(json!({
                 "query": q,
+                "kind": effective_kind,
                 "status": res.status,
                 "summary": res.summary,
                 "data": res.data,

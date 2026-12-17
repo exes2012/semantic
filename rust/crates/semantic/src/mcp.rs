@@ -417,8 +417,8 @@ pub fn tool_schemas() -> Value {
                     "query": { "type": "string", "description": "Symbol name, text literal, regex pattern, or file name/glob (required unless queries=[...] is given)." },
                     "queries": {
                         "type": "array",
-                        "items": { "type": "string", "description": "Query string or {query, kind?} object to mix kinds." },
-                        "description": "Batch list of up to 12 independent search queries (strings or {query, kind?} objects to mix symbol/text/regex/file) executed in parallel in 1 call within a shared 8.8 KB budget; omitting kind applies per-query auto routing."
+                        "items": { "type": "string", "description": "Search query string. Optional leading prefix 'symbol:', 'text:', 'regex:', or 'file:' (e.g. 'text:HasExited', 'regex:a|b', 'symbol:Foo', 'file:*.rs') sets that query's kind; no prefix uses auto routing (or top-level kind)." },
+                        "description": "Batch list of up to 12 independent search query strings executed in parallel in 1 call within a shared 8.8 KB budget. Use optional per-query kind prefix: \"text:HasExited\", \"regex:a|b\", \"symbol:Foo\", \"file:*.rs\"; no prefix applies top-level kind or per-query auto routing."
                     },
                     "kind": { "type": "string", "description": "auto when omitted (classifies text/regex/declaration-keyword->symbol and falls back to wholeWord text on 0 symbol hits) | symbol | text | regex | file" },
                     "scope": { "type": "string", "description": "Optional unit alias, 'alias::folder/**', subfolder path, or stored build log handle ('artifact://build/<id>')." },
@@ -685,10 +685,17 @@ mod tests {
         }
 
         let search = tools.iter().find(|t| t["name"] == "search").unwrap();
-        assert_eq!(
-            search["inputSchema"]["properties"]["queries"]["items"]["type"],
-            "string"
-        );
+        let queries_schema = &search["inputSchema"]["properties"]["queries"];
+        assert_eq!(queries_schema["items"]["type"], "string");
+        let q_desc = queries_schema["description"].as_str().unwrap();
+        let item_desc = queries_schema["items"]["description"].as_str().unwrap();
+        for desc in [q_desc, item_desc] {
+            assert!(!desc.contains("{query, kind"), "unexpected object promise: {desc}");
+            assert!(desc.contains("text:HasExited"), "missing text prefix example: {desc}");
+            assert!(desc.contains("regex:a|b"), "missing regex prefix example: {desc}");
+            assert!(desc.contains("symbol:Foo"), "missing symbol prefix example: {desc}");
+            assert!(desc.contains("file:*.rs"), "missing file prefix example: {desc}");
+        }
 
         let refactor = tools.iter().find(|t| t["name"] == "refactor").unwrap();
         let ref_args = &refactor["inputSchema"]["properties"]["arguments"]["properties"];

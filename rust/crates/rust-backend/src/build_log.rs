@@ -17,8 +17,10 @@ use serde_json::{json, Value};
 
 use crate::AgentResult;
 
-const MAX_ARTIFACTS_TO_KEEP: usize = 200;
+const MIN_ARTIFACT_KEEP_SECS: u64 = 48 * 3600;
 const MAX_ARTIFACT_AGE_SECS: u64 = 14 * 24 * 3600;
+const MAX_ARTIFACT_DIR_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_YOUNG_ARTIFACT_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_TOC_ENTRIES: usize = 20;
 const DEFAULT_LOG_READ_BUDGET: usize = 8_500;
 const MAX_LOG_READ_BUDGET: usize = 32_000;
@@ -593,7 +595,10 @@ fn search_build_log_content(
 
 fn read_log_file_bounded(path: &Path) -> Result<String, String> {
     let meta = fs::metadata(path).map_err(|_| {
-        format!("Build log not found on disk: '{}'.", path.file_name().unwrap_or_default().to_string_lossy())
+        format!(
+            "Build log not found on disk: '{}'. Build logs are kept 48 h (up to 14 days within 512 MB); re-run the build to get a new handle.",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        )
     })?;
     if !meta.is_file() {
         return Err(format!("Build log path is not a file: '{}'.", path.display()));
@@ -618,32 +623,90 @@ pub fn next_log_id() -> String {
     format!("{nanos:016x}{pid:06x}{seq:04x}")
 }
 
-fn prune_old_logs(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let cutoff = SystemTime::now()
+/// Selects artifact files to delete under the age- and size-based retention policy:
+/// - Keep every file younger than 48 h, unless young files alone exceed 1 GB (delete oldest first).
+/// - Delete every file older than 14 days.
+/// - Between 48 h and 14 days, keep newest-first while total directory size stays <= 512 MB.
+pub fn select_files_to_prune(files: &[(PathBuf, SystemTime, u64)], now: SystemTime) -> Vec<PathBuf> {
+    let min_keep_cutoff = now
+        .checked_sub(Duration::from_secs(MIN_ARTIFACT_KEEP_SECS))
+        .unwrap_or(UNIX_EPOCH);
+    let max_age_cutoff = now
         .checked_sub(Duration::from_secs(MAX_ARTIFACT_AGE_SECS))
         .unwrap_or(UNIX_EPOCH);
 
-    let mut files: Vec<(PathBuf, SystemTime)> = entries
+    let mut young: Vec<(&PathBuf, SystemTime, u64)> = Vec::new();
+    let mut middle: Vec<(&PathBuf, SystemTime, u64)> = Vec::new();
+    let mut to_prune: Vec<PathBuf> = Vec::new();
+
+    for (path, mtime, size) in files {
+        if *mtime >= min_keep_cutoff {
+            young.push((path, *mtime, *size));
+        } else if *mtime < max_age_cutoff {
+            to_prune.push(path.clone());
+        } else {
+            middle.push((path, *mtime, *size));
+        }
+    }
+
+    // Keep young files (< 48 h) newest-first up to the 1 GB hard safety cap.
+    young.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut kept_bytes: u64 = 0;
+    let mut young_cap_hit = false;
+    for (path, _, size) in young {
+        if !young_cap_hit && kept_bytes.saturating_add(size) <= MAX_YOUNG_ARTIFACT_BYTES {
+            kept_bytes = kept_bytes.saturating_add(size);
+        } else {
+            young_cap_hit = true;
+            to_prune.push(path.clone());
+        }
+    }
+
+    // Keep middle-band files (48 h .. 14 d) newest-first while total size stays <= 512 MB.
+    middle.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut dir_cap_hit = false;
+    for (path, _, size) in middle {
+        if !dir_cap_hit && kept_bytes.saturating_add(size) <= MAX_ARTIFACT_DIR_BYTES {
+            kept_bytes = kept_bytes.saturating_add(size);
+        } else {
+            dir_cap_hit = true;
+            to_prune.push(path.clone());
+        }
+    }
+
+    to_prune
+}
+
+/// Prunes matching artifact files in `dir` according to `select_files_to_prune`.
+pub fn prune_artifacts_with(dir: &Path, log_tag: &str, matches: impl Fn(&Path) -> bool) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let files: Vec<(PathBuf, SystemTime, u64)> = entries
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("log")))
+        .filter(|p| matches(p))
         .filter_map(|p| {
-            let mtime = fs::metadata(&p).ok()?.modified().ok()?;
-            Some((p, mtime))
+            let meta = fs::metadata(&p).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let mtime = meta.modified().ok()?;
+            Some((p, mtime, meta.len()))
         })
         .collect();
 
-    files.sort_by_key(|(_, mtime)| std::cmp::Reverse(*mtime));
-    for (idx, (path, mtime)) in files.into_iter().enumerate() {
-        if idx >= MAX_ARTIFACTS_TO_KEEP || mtime < cutoff {
-            if let Err(e) = fs::remove_file(&path) {
-                eprintln!("[build-log] prune skipped '{}': {e}", path.display());
-            }
+    for path in select_files_to_prune(&files, SystemTime::now()) {
+        if let Err(e) = fs::remove_file(&path) {
+            eprintln!("[{log_tag}] prune skipped '{}': {e}", path.display());
         }
     }
+}
+
+fn prune_old_logs(dir: &Path) {
+    prune_artifacts_with(dir, "build-log", |p| {
+        p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("log"))
+    });
 }
 
 pub fn is_valid_log_id(id: &str) -> bool {
@@ -759,5 +822,88 @@ mod tests {
             .contains("panicked at"));
 
         let _ = fs::remove_file(&stored.path);
+    }
+
+    #[test]
+    fn select_files_to_prune_keeps_all_young_files_regardless_of_count() {
+        let now = UNIX_EPOCH + Duration::from_secs(30 * 24 * 3600);
+        let files: Vec<(PathBuf, SystemTime, u64)> = (0..500)
+            .map(|i| {
+                let age = Duration::from_secs((i % 47) as u64 * 3600 + 60);
+                (PathBuf::from(format!("young_{i}.log")), now - age, 1024)
+            })
+            .collect();
+        let pruned = select_files_to_prune(&files, now);
+        assert!(pruned.is_empty(), "expected 0 young files pruned, got {}", pruned.len());
+    }
+
+    #[test]
+    fn select_files_to_prune_deletes_older_than_14_days() {
+        let now = UNIX_EPOCH + Duration::from_secs(30 * 24 * 3600);
+        let files = vec![
+            (PathBuf::from("keep_13d.log"), now - Duration::from_secs(13 * 24 * 3600), 1024),
+            (PathBuf::from("prune_14d_1s.log"), now - Duration::from_secs(14 * 24 * 3600 + 1), 64),
+            (PathBuf::from("prune_30d.log"), now - Duration::from_secs(29 * 24 * 3600), 64),
+        ];
+        let pruned = select_files_to_prune(&files, now);
+        assert_eq!(
+            pruned,
+            vec![PathBuf::from("prune_14d_1s.log"), PathBuf::from("prune_30d.log")]
+        );
+    }
+
+    #[test]
+    fn select_files_to_prune_trims_middle_band_newest_first_by_512mb_dir_budget() {
+        let now = UNIX_EPOCH + Duration::from_secs(30 * 24 * 3600);
+        let mb = 1024 * 1024;
+        // 100 MB young + 200 MB (3d) + 200 MB (5d) = 500 MB <= 512 MB; 100 MB (7d) pushes to 600 MB.
+        let files = vec![
+            (PathBuf::from("mid_7d.log"), now - Duration::from_secs(7 * 24 * 3600), 100 * mb),
+            (PathBuf::from("young_1h.log"), now - Duration::from_secs(3600), 100 * mb),
+            (PathBuf::from("mid_5d.log"), now - Duration::from_secs(5 * 24 * 3600), 200 * mb),
+            (PathBuf::from("mid_9d.log"), now - Duration::from_secs(9 * 24 * 3600), 10 * mb),
+            (PathBuf::from("mid_3d.log"), now - Duration::from_secs(3 * 24 * 3600), 200 * mb),
+        ];
+        let pruned = select_files_to_prune(&files, now);
+        assert_eq!(
+            pruned,
+            vec![PathBuf::from("mid_7d.log"), PathBuf::from("mid_9d.log")]
+        );
+
+        // If young files (< 48 h) already exceed 512 MB (while staying < 1 GB), all middle files prune.
+        let heavy_young = vec![
+            (PathBuf::from("young_heavy.log"), now - Duration::from_secs(3600), 600 * mb),
+            (PathBuf::from("mid_small.log"), now - Duration::from_secs(3 * 24 * 3600), mb),
+        ];
+        assert_eq!(
+            select_files_to_prune(&heavy_young, now),
+            vec![PathBuf::from("mid_small.log")]
+        );
+    }
+
+    #[test]
+    fn select_files_to_prune_enforces_1gb_young_safety_cap_oldest_first() {
+        let now = UNIX_EPOCH + Duration::from_secs(30 * 24 * 3600);
+        let mb = 1024 * 1024;
+        // 400 + 400 + 400 = 1200 MB (> 1 GB): keeps newest two (800 MB), prunes oldest (30h).
+        let files = vec![
+            (PathBuf::from("young_30h.log"), now - Duration::from_secs(30 * 3600), 400 * mb),
+            (PathBuf::from("young_1h.log"), now - Duration::from_secs(3600), 400 * mb),
+            (PathBuf::from("young_10h.log"), now - Duration::from_secs(10 * 3600), 400 * mb),
+        ];
+        let pruned = select_files_to_prune(&files, now);
+        assert_eq!(pruned, vec![PathBuf::from("young_30h.log")]);
+    }
+
+    #[test]
+    fn missing_build_log_error_includes_retention_policy_hint() {
+        let res = read_build_log("artifact://build/missing_retention_001", None, None, None, 2, None);
+        assert_eq!(res.status, "error");
+        assert!(res.summary.contains("Build log not found on disk"), "{}", res.summary);
+        assert!(
+            res.summary.contains("Build logs are kept 48 h (up to 14 days within 512 MB); re-run the build to get a new handle."),
+            "{}",
+            res.summary
+        );
     }
 }

@@ -202,10 +202,13 @@ pub fn foo_beta() {}
         .iter()
         .find(|t| t["name"] == "search")
         .unwrap();
-    let q_desc = search_schema["inputSchema"]["properties"]["queries"]["description"]
-        .as_str()
-        .unwrap();
-    assert!(q_desc.contains("{query, kind?}"), "schema description: {q_desc}");
+    let q_schema = &search_schema["inputSchema"]["properties"]["queries"];
+    assert_eq!(q_schema["items"]["type"], "string");
+    let q_desc = q_schema["description"].as_str().unwrap();
+    let item_desc = q_schema["items"]["description"].as_str().unwrap();
+    assert!(!q_desc.contains("{query, kind"), "schema description: {q_desc}");
+    assert!(!item_desc.contains("{query, kind"), "items description: {item_desc}");
+    assert!(q_desc.contains("text:HasExited"), "schema description: {q_desc}");
 
     let hub = Hub::discover(Some(root), None).unwrap();
 
@@ -254,6 +257,90 @@ pub fn foo_beta() {}
         .unwrap()
         .iter()
         .any(|it| it["text"].is_string()));
+
+    hub.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn batch_search_per_query_kind_prefixes_override_top_kind_and_avoid_false_positives() {
+    rust_backend::scope_test_disable_ra(true, async {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    create_rust_fixture(root, "f1_batch_prefixes");
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"// std::fs Type::method C:\path\to\file
+pub fn handle_workspace() -> &'static str { "partial" }
+pub fn foo_alpha() {}
+pub fn foo_beta() {}
+"#,
+    )
+    .unwrap();
+
+    let hub = Hub::discover(Some(root), None).unwrap();
+
+    // 1. All 4 prefixes + case-insensitive + single space trim + unprefixed verbatim false-positive checks.
+    let res = hub
+        .dispatch(
+            "search",
+            json!({
+                "queries": [
+                    "symbol:handle_workspace",
+                    "TEXT: handle_workspace",
+                    "ReGeX:foo_alpha|foo_beta",
+                    "FILE:*.rs",
+                    "std::fs",
+                    "Type::method",
+                    r"C:\path\to\file"
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(res.status, "ok", "prefix batch failed: {}", res.summary);
+    let items = res.data.as_ref().unwrap()["items"].as_array().unwrap();
+    assert_eq!(items.len(), 7);
+    assert_eq!(items[0]["query"], "handle_workspace");
+    assert_eq!(items[0]["kind"], "symbol");
+    assert!(items[0]["data"]["items"].as_array().unwrap().iter().any(|it| it["shortName"] == "handle_workspace"));
+    assert_eq!(items[1]["query"], "handle_workspace");
+    assert_eq!(items[1]["kind"], "text");
+    assert!(items[1]["data"]["items"].as_array().unwrap().iter().any(|it| it["text"].is_string()));
+    assert_eq!(items[2]["query"], "foo_alpha|foo_beta");
+    assert_eq!(items[2]["kind"], "regex");
+    assert!(items[2]["data"]["total"].as_u64().unwrap_or(0) >= 2);
+    assert_eq!(items[3]["query"], "*.rs");
+    assert_eq!(items[3]["kind"], "file");
+    assert!(items[3]["data"]["items"].as_array().unwrap().iter().any(|it| it.as_str() == Some("src/lib.rs")));
+    assert_eq!(items[4]["query"], "std::fs");
+    assert_eq!(items[5]["query"], "Type::method");
+    assert_eq!(items[6]["query"], r"C:\path\to\file");
+
+    let compact = render_compact("search", &res);
+    assert!(compact.contains("=== [1] handle_workspace [symbol]"), "compact:\n{compact}");
+    assert!(compact.contains("=== [2] handle_workspace [text]"), "compact:\n{compact}");
+    assert!(compact.contains("=== [3] foo_alpha|foo_beta [regex]"), "compact:\n{compact}");
+    assert!(compact.contains("=== [4] *.rs [file]"), "compact:\n{compact}");
+
+    // 2. Per-query prefix wins over top-level `kind`.
+    let override_res = hub
+        .dispatch(
+            "search",
+            json!({
+                "kind": "text",
+                "queries": ["symbol:handle_workspace", "regex:foo_alpha|foo_beta", "partial"]
+            }),
+        )
+        .await;
+    assert_eq!(override_res.status, "ok", "override batch failed: {}", override_res.summary);
+    let o_items = override_res.data.as_ref().unwrap()["items"].as_array().unwrap();
+    assert_eq!(o_items[0]["kind"], "symbol");
+    assert!(o_items[0]["data"]["items"].as_array().unwrap().iter().any(|it| it["shortName"] == "handle_workspace"));
+    assert_eq!(o_items[1]["kind"], "regex");
+    assert!(o_items[1]["data"]["total"].as_u64().unwrap_or(0) >= 2);
+    assert_eq!(o_items[2]["kind"], "text");
+    assert!(o_items[2]["data"]["total"].as_u64().unwrap_or(0) >= 1);
 
     hub.shutdown().await;
     })

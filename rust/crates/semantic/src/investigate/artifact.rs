@@ -1,17 +1,14 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use rust_backend::build_log::{artifacts_dir, is_valid_log_id, next_log_id};
+use rust_backend::build_log::{artifacts_dir, is_valid_log_id, next_log_id, prune_artifacts_with};
 
 use crate::types::AgentResult;
 
-const MAX_ARTIFACTS_TO_KEEP: usize = 200;
-const MAX_ARTIFACT_AGE_SECS: u64 = 14 * 24 * 3600;
 const MAX_INVESTIGATION_ARTIFACT_BYTES: usize = 256 * 1024;
 const MAX_READ_ARTIFACT_BYTES: u64 = 1024 * 1024;
 const DEFAULT_READ_BUDGET: usize = 8_500;
@@ -342,8 +339,11 @@ fn artifact_path(dir: &Path, id: &str) -> PathBuf {
 }
 
 fn load_artifact_file(path: &Path, handle: &str) -> Result<InvestigationArtifact, String> {
-    let meta = fs::metadata(path)
-        .map_err(|_| format!("Investigation artifact not found: '{handle}'."))?;
+    let meta = fs::metadata(path).map_err(|_| {
+        format!(
+            "Investigation artifact not found: '{handle}'. Artifacts are kept 48 h (up to 14 days within 512 MB); re-run the investigation view to get a new handle."
+        )
+    })?;
     if !meta.is_file() {
         return Err(format!("Investigation artifact path is not a file: '{handle}'."));
     }
@@ -391,38 +391,11 @@ fn encode_bounded_artifact(doc: &mut InvestigationArtifact) -> Result<Vec<u8>, S
 }
 
 fn prune_old_investigation_artifacts(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let cutoff = SystemTime::now()
-        .checked_sub(Duration::from_secs(MAX_ARTIFACT_AGE_SECS))
-        .unwrap_or(UNIX_EPOCH);
-
-    let mut files: Vec<(PathBuf, SystemTime)> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("inv-") && n.ends_with(".json"))
-        })
-        .filter_map(|p| {
-            let mtime = fs::metadata(&p).ok()?.modified().ok()?;
-            Some((p, mtime))
-        })
-        .collect();
-
-    files.sort_by_key(|(_, mtime)| std::cmp::Reverse(*mtime));
-    for (idx, (path, mtime)) in files.into_iter().enumerate() {
-        if idx >= MAX_ARTIFACTS_TO_KEEP || mtime < cutoff {
-            if let Err(e) = fs::remove_file(&path) {
-                eprintln!(
-                    "[investigate] artifact prune skipped '{}': {e}",
-                    path.display()
-                );
-            }
-        }
-    }
+    prune_artifacts_with(dir, "investigate", |p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("inv-") && n.ends_with(".json"))
+    });
 }
 
 fn normalize_evidence_id(raw: &str) -> Option<String> {
