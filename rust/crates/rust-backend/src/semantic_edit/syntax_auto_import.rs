@@ -1,4 +1,4 @@
-//! Syntax-index auto-import fallback for Rust edits while `rust-analyzer` is warming or unavailable.
+//! Syntax-index auto-import fallback for Rust edits while `rust-analyzer` is warming, unavailable, or busy.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -7,9 +7,15 @@ use crate::backend::RustWorkspaceBackend;
 use crate::diff::collect_inserted_line_numbers;
 use crate::lsp::RustLspClient;
 use crate::move_items::insert::insert_use_lines;
+use crate::protocol::RustDiagnostic;
 use crate::uri::path_key;
 
 use super::crate_def_index::{crate_module_segments_for_file, find_crate_root, CrateDefIndex};
+use super::lsp_budget::{
+    LspEditBudget, AUTO_IMPORT_PARTIAL_BUSY, AUTO_IMPORT_SKIPPED_BUSY,
+    AUTO_IMPORT_SKIPPED_UNAVAILABLE,
+};
+use super::post_edit::collect_changed_line_numbers;
 use super::rust_scope_walk::collect_unresolved_changed_line_idents;
 use super::spec::WorkingFile;
 
@@ -139,6 +145,41 @@ pub(super) struct SyntaxAutoImportApplyStats {
     pub(super) unresolved_external: Vec<String>,
 }
 
+/// Why the syntax-index auto-import fallback ran for this edit batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SyntaxFallbackReason {
+    Warming,
+    Busy,
+}
+
+impl SyntaxFallbackReason {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Warming => "RA warming",
+            Self::Busy => "RA busy",
+        }
+    }
+}
+
+pub(super) fn syntax_fallback_reason(skipped_reason: Option<&str>) -> Option<SyntaxFallbackReason> {
+    match skipped_reason {
+        Some(AUTO_IMPORT_SKIPPED_UNAVAILABLE) => Some(SyntaxFallbackReason::Warming),
+        Some(AUTO_IMPORT_SKIPPED_BUSY) | Some(AUTO_IMPORT_PARTIAL_BUSY) => {
+            Some(SyntaxFallbackReason::Busy)
+        }
+        _ => None,
+    }
+}
+
+/// Mutable post-edit batch context shared across per-file RA + syntax auto-import runs.
+pub(super) struct PostEditImportTargets<'a> {
+    pub(super) lsp_budget: LspEditBudget,
+    pub(super) import_state: &'a mut AutoImportBatchState,
+    pub(super) reusable_lsp_diags: &'a mut HashMap<String, Vec<RustDiagnostic>>,
+    pub(super) checks_skipped: &'a mut Vec<String>,
+    pub(super) hints: &'a mut Vec<String>,
+}
+
 /// Shared accumulator for RA and syntax-index auto-import results across edited files.
 #[derive(Default)]
 pub(super) struct AutoImportBatchState {
@@ -147,6 +188,7 @@ pub(super) struct AutoImportBatchState {
     pub(super) syntax_added_imports: Vec<String>,
     pub(super) ambiguous_imports: Vec<String>,
     pub(super) unresolved_external: Vec<String>,
+    fallback_reason: Option<SyntaxFallbackReason>,
     seen_added: HashSet<String>,
     seen_ambig: HashSet<String>,
 }
@@ -171,8 +213,12 @@ impl AutoImportBatchState {
     pub(super) fn record_syntax(
         &mut self,
         stats: &SyntaxAutoImportApplyStats,
+        reason: SyntaxFallbackReason,
         hints: &mut Vec<String>,
     ) {
+        if self.fallback_reason.is_none() || reason == SyntaxFallbackReason::Busy {
+            self.fallback_reason = Some(reason);
+        }
         for a in &stats.added {
             if self.seen_added.insert(a.clone()) {
                 self.added_imports.push(a.clone());
@@ -198,15 +244,22 @@ impl AutoImportBatchState {
         }
     }
 
+    pub(super) fn fallback_label(&self) -> &'static str {
+        self.fallback_reason
+            .unwrap_or(SyntaxFallbackReason::Warming)
+            .label()
+    }
+
     pub(super) fn format_import_note(&self) -> String {
+        let label = self.fallback_label();
         if !self.syntax_added_imports.is_empty() && self.ra_added_imports.is_empty() {
             format!(
-                " auto-import (syntax index, RA warming): added {}.",
+                " auto-import (syntax index, {label}): added {}.",
                 self.syntax_added_imports.join(", ")
             )
         } else if !self.syntax_added_imports.is_empty() {
             format!(
-                " Auto-imported: {} (syntax index, RA warming: added {}).",
+                " Auto-imported: {} (syntax index, {label}: added {}).",
                 self.ra_added_imports.join(", "),
                 self.syntax_added_imports.join(", ")
             )
@@ -214,6 +267,18 @@ impl AutoImportBatchState {
             format!(" Auto-imported: {}.", self.added_imports.join(", "))
         } else {
             String::new()
+        }
+    }
+
+    pub(super) fn unresolved_skipped_note(&self) -> Option<String> {
+        if self.unresolved_external.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "auto-import (syntax index, {}): external symbol(s) not indexed ({})",
+                self.fallback_label(),
+                self.unresolved_external.join(", ")
+            ))
         }
     }
 }
@@ -254,9 +319,87 @@ impl RustWorkspaceBackend {
         }
         if !would_add.is_empty() {
             checks_skipped.push(format!(
-                "auto-import (syntax index, RA warming): would add {}",
+                "auto-import (syntax index, {}): would add {}",
+                SyntaxFallbackReason::Warming.label(),
                 would_add.join(", ")
             ));
+        }
+    }
+
+    /// Runs budgeted RA auto-import for one file and falls back to the syntax index on unavailable/busy outcomes.
+    pub(super) async fn auto_import_edited_file(
+        &self,
+        client: &RustLspClient,
+        file_key: &str,
+        wf: &WorkingFile,
+        current_text: &mut String,
+        ctx: &mut PostEditImportTargets<'_>,
+    ) {
+        let changed_line_nums = collect_changed_line_numbers(&wf.original, current_text);
+        let outcome = self
+            .bounded_auto_import_in_file(
+                client,
+                &wf.full_path,
+                current_text,
+                &changed_line_nums,
+                ctx.lsp_budget,
+            )
+            .await;
+
+        let fallback_reason = syntax_fallback_reason(outcome.skipped_reason.as_deref());
+        if fallback_reason.is_none() {
+            if let Some(ref reason) = outcome.skipped_reason {
+                if !ctx.checks_skipped.iter().any(|s| s == reason) {
+                    ctx.checks_skipped.push(reason.clone());
+                }
+            }
+        }
+
+        if outcome.text != *current_text {
+            match self
+                .write_files_atomically(
+                    &[(wf.full_path.clone(), outcome.text.clone())],
+                    &[(wf.full_path.clone(), current_text.clone())],
+                    Some(client),
+                )
+                .await
+            {
+                Ok(()) => {
+                    *current_text = outcome.text;
+                    ctx.import_state.record_ra(outcome.added, outcome.ambiguous);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[rust-backend] auto-import write failed for '{}': {err}",
+                        wf.full_path.display()
+                    );
+                    if let Some(diags) = outcome.fresh_diags {
+                        ctx.reusable_lsp_diags.insert(file_key.to_string(), diags);
+                    }
+                    ctx.import_state.record_ra(Vec::new(), outcome.ambiguous);
+                }
+            }
+        } else {
+            if let Some(diags) = outcome.fresh_diags {
+                ctx.reusable_lsp_diags.insert(file_key.to_string(), diags);
+            }
+            ctx.import_state.record_ra(Vec::new(), outcome.ambiguous);
+        }
+
+        if let Some(reason) = fallback_reason {
+            let stats = self
+                .apply_syntax_auto_import_in_file(
+                    &wf.full_path,
+                    &wf.original,
+                    current_text,
+                    Some(client),
+                )
+                .await;
+            if !stats.added.is_empty() {
+                *current_text = stats.text.clone();
+                ctx.reusable_lsp_diags.remove(file_key);
+            }
+            ctx.import_state.record_syntax(&stats, reason, ctx.hints);
         }
     }
 

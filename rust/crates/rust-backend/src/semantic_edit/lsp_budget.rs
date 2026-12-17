@@ -25,9 +25,29 @@ use super::post_edit::{extract_import_candidate_idents, is_unresolved_rust_diag}
 pub const DEFAULT_EDIT_LSP_BUDGET_MS: u64 = 1_500;
 const MAX_AUTO_IMPORT_PROBES_PER_FILE: usize = 8;
 const MAX_AUTO_IMPORT_PASSES: usize = 4;
+pub(super) const AUTO_IMPORT_SKIPPED_BUSY: &str = "auto-import skipped (LSP busy)";
+pub(super) const AUTO_IMPORT_PARTIAL_BUSY: &str = "auto-import partial (LSP busy)";
+pub(super) const AUTO_IMPORT_SKIPPED_UNAVAILABLE: &str = "auto-import skipped (LSP unavailable)";
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_EDIT_LSP_BUDGET_MS: Option<u64>;
+}
+
+#[cfg(test)]
+pub(super) async fn scope_test_edit_lsp_budget_ms<F: std::future::Future>(
+    ms: Option<u64>,
+    fut: F,
+) -> F::Output {
+    TEST_EDIT_LSP_BUDGET_MS.scope(ms, fut).await
+}
 
 /// Resolves the post-edit LSP wall-clock budget (`SEMANTIC_EDIT_LSP_BUDGET_MS`, default 1500 ms).
 pub fn resolve_edit_lsp_budget() -> Duration {
+    #[cfg(test)]
+    if let Some(ms) = TEST_EDIT_LSP_BUDGET_MS.try_with(|v| *v).ok().flatten() {
+        return Duration::from_millis(ms);
+    }
     let ms = std::env::var("SEMANTIC_EDIT_LSP_BUDGET_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -102,7 +122,7 @@ impl RustWorkspaceBackend {
                     break;
                 }
                 Err(_) => {
-                    skipped_reason = Some("auto-import skipped (LSP unavailable)".to_string());
+                    skipped_reason = Some(AUTO_IMPORT_SKIPPED_UNAVAILABLE.to_string());
                     break;
                 }
             };
@@ -276,9 +296,9 @@ impl RustWorkspaceBackend {
 
 fn auto_import_busy_msg(had_partial: bool) -> String {
     if had_partial {
-        "auto-import partial (LSP busy)".to_string()
+        AUTO_IMPORT_PARTIAL_BUSY.to_string()
     } else {
-        "auto-import skipped (LSP busy)".to_string()
+        AUTO_IMPORT_SKIPPED_BUSY.to_string()
     }
 }
 

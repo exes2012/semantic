@@ -32,14 +32,16 @@ pub(crate) use self::spec::insert_rust_mod_declaration;
 use self::lsp_budget::{resolve_edit_lsp_budget, LspEditBudget};
 use self::patch::{append_to_file, apply_line_range_edit, apply_rust_node_edit};
 use self::patch_diag::apply_scoped_text_patch_with_context;
-use self::post_edit::{collect_changed_line_numbers, parse_verify_timeout_secs};
+use self::post_edit::parse_verify_timeout_secs;
 use crate::lsp::LspError;
 use crate::protocol::RustDiagnostic;
 use self::spec::{
     parse_bool_arg, parse_semantic_edit_specs, parse_verify_mode, VerifyMode, WorkingFile,
 };
 use self::stage::PendingModRegistration;
-use self::syntax_auto_import::AutoImportBatchState;
+use self::syntax_auto_import::{
+    AutoImportBatchState, PostEditImportTargets, SyntaxFallbackReason,
+};
 
 impl RustWorkspaceBackend {
     /// Surgical symbol/range semantic editing for Rust (`refactor(operation="edit"|"apply_patch"|"add_member"|"create_file")`),
@@ -350,72 +352,20 @@ impl RustWorkspaceBackend {
 
         if let Some(ref c) = client {
             for k in &changed_keys {
-                let (full_path, orig_snapshot, mut current_text) = {
+                let (full_path, mut current_text) = {
                     let wf = &working[k];
-                    (wf.full_path.clone(), wf.original.clone(), wf.current.clone())
+                    (wf.full_path.clone(), wf.current.clone())
                 };
                 if auto_import {
-                    let changed_line_nums = collect_changed_line_numbers(&orig_snapshot, &current_text);
-                    let outcome = self
-                        .bounded_auto_import_in_file(
-                            c,
-                            &full_path,
-                            &current_text,
-                            &changed_line_nums,
-                            lsp_budget,
-                        )
+                    let mut ctx = PostEditImportTargets {
+                        lsp_budget,
+                        import_state: &mut import_state,
+                        reusable_lsp_diags: &mut reusable_lsp_diags,
+                        checks_skipped: &mut checks_skipped,
+                        hints: &mut hints,
+                    };
+                    self.auto_import_edited_file(c, k, &working[k], &mut current_text, &mut ctx)
                         .await;
-                    if outcome.skipped_reason.as_deref() == Some("auto-import skipped (LSP unavailable)")
-                        && outcome.added.is_empty()
-                    {
-                        let stats = self
-                            .apply_syntax_auto_import_in_file(
-                                &full_path,
-                                &orig_snapshot,
-                                &current_text,
-                                Some(c),
-                            )
-                            .await;
-                        current_text = stats.text.clone();
-                        if !stats.added.is_empty() {
-                            reusable_lsp_diags.remove(k);
-                        }
-                        import_state.record_syntax(&stats, &mut hints);
-                    } else {
-                        if let Some(reason) = outcome.skipped_reason {
-                            push_skipped(reason, &mut checks_skipped);
-                        }
-                        if outcome.text != current_text {
-                            match self
-                                .write_files_atomically(
-                                    &[(full_path.clone(), outcome.text.clone())],
-                                    &[(full_path.clone(), current_text.clone())],
-                                    Some(c),
-                                )
-                                .await
-                            {
-                                Ok(()) => {
-                                    current_text = outcome.text;
-                                    import_state.record_ra(outcome.added, outcome.ambiguous);
-                                }
-                                Err(err) => {
-                                    eprintln!(
-                                        "[rust-backend] auto-import write failed for '{}': {err}",
-                                        full_path.display()
-                                    );
-                                    if let Some(diags) = outcome.fresh_diags {
-                                        reusable_lsp_diags.insert(k.clone(), diags);
-                                    }
-                                    import_state.record_ra(Vec::new(), outcome.ambiguous);
-                                }
-                            }
-                        } else {
-                            if let Some(diags) = outcome.fresh_diags {
-                                reusable_lsp_diags.insert(k.clone(), diags);
-                            }
-                            import_state.record_ra(Vec::new(), outcome.ambiguous);
-                        }
-                    }
                 }
 
                 if format_doc {
@@ -467,19 +417,12 @@ impl RustWorkspaceBackend {
                 if let Some(wf) = working.get_mut(k) {
                     wf.current = stats.text.clone();
                 }
-                import_state.record_syntax(&stats, &mut hints);
+                import_state.record_syntax(&stats, SyntaxFallbackReason::Warming, &mut hints);
             }
-            if import_state.syntax_added_imports.is_empty()
-                && !import_state.unresolved_external.is_empty()
-            {
-                push_skipped(
-                    format!(
-                        "auto-import (syntax index, RA warming): external symbol(s) not indexed ({})",
-                        import_state.unresolved_external.join(", ")
-                    ),
-                    &mut checks_skipped,
-                );
-            }
+        }
+
+        if let Some(note) = import_state.unresolved_skipped_note() {
+            push_skipped(note, &mut checks_skipped);
         }
 
         let undo_id = self.store_undo_with_created(label.clone(), undo_originals, created_files);
