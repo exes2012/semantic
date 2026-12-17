@@ -72,6 +72,27 @@ def unwrap_mcp_args(args: dict[str, Any]) -> dict[str, Any]:
     return inner if isinstance(inner, dict) else {}
 
 
+# Newer Antigravity builds call MCP tools directly as `mcp_<server>_<tool>` (for example
+# `mcp_mcp-roslyn_read`) instead of `call_mcp_tool`, and word the spill notice differently.
+DIRECT_MCP_SERVERS = ("mcp-roslyn", "fastsh")
+SPILL_MARKERS = (
+    "The output was large and was saved to:",
+    "output was truncated due to being too long",
+)
+
+
+def normalize_tool_call(tc: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Return (name, args) with direct `mcp_<server>_<tool>` calls mapped onto `call_mcp_tool`."""
+    name = str(tc.get("name") or "")
+    args = parse_args_dict(tc)
+    for srv in DIRECT_MCP_SERVERS:
+        prefix = f"mcp_{srv}_"
+        if name.startswith(prefix):
+            inner = {k: v for k, v in args.items() if k != "toolSummary"}
+            return "call_mcp_tool", {"ServerName": srv, "ToolName": name[len(prefix):], "Arguments": inner}
+    return name, args
+
+
 def is_code_path(path_str: str) -> bool:
     if not path_str:
         return False
@@ -106,7 +127,7 @@ def audit_transcript(path: Path) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     with path.open("r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
-            s = line.strip()
+            s = line.strip().strip("\x00")
             if not s:
                 continue
             try:
@@ -138,8 +159,7 @@ def audit_transcript(path: Path) -> dict[str, Any]:
             j += 1
 
         for k, tc in enumerate(tcs):
-            name = str(tc.get("name") or "")
-            args = parse_args_dict(tc)
+            name, args = normalize_tool_call(tc)
             resp = resps[k] if k < len(resps) else {}
             body = strip_step_header(str((resp or {}).get("content") or ""))
             err = str((resp or {}).get("error") or "")
@@ -149,7 +169,7 @@ def audit_transcript(path: Path) -> dict[str, Any]:
                 or "Encountered error" in body[:160]
             )
 
-            if "The output was large and was saved to:" in body:
+            if any(marker in body for marker in SPILL_MARKERS):
                 stats["spills"] += 1
 
             if name == "call_mcp_tool":
